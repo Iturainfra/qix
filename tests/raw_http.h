@@ -22,13 +22,17 @@ struct RawResponse {
   std::string head;
   std::string body;
   double elapsed_ms = 0;
+  bool closed = false; // with wait_close: the server closed the connection after the response
 };
 
 // Sends `request` and reads until one complete response (status line, headers,
 // Content-Length bytes of body) has arrived or `timeout_ms` has passed. The
 // socket stays open while reading, as curl's does, so a server that waits for
-// EOF before answering shows up as a timeout.
-inline RawResponse raw_http(int port, const std::string &request, int timeout_ms) {
+// EOF before answering shows up as a timeout. With `wait_close`, reading goes on
+// after the response, until the server closes the connection (`closed`) or the
+// deadline passes.
+inline RawResponse raw_http(int port, const std::string &request, int timeout_ms,
+                            bool wait_close = false) {
   RawResponse out;
   const auto t0 = std::chrono::steady_clock::now();
   const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -86,6 +90,22 @@ inline RawResponse raw_http(int port, const std::string &request, int timeout_ms
       const size_t body_at = out.head.size() + 4;
       out.body = buf.substr(body_at, want - body_at);
       out.complete = true;
+      break;
+    }
+  }
+  while (out.complete && wait_close) {
+    const int left = timeout_ms - static_cast<int>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count());
+    if (left <= 0)
+      break;
+    pollfd p{fd, POLLIN, 0};
+    if (::poll(&p, 1, left) <= 0)
+      break;
+    char tmp[4096];
+    const ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+    if (n <= 0) {
+      out.closed = true; // EOF, or a reset of a connection whose body was not read
       break;
     }
   }

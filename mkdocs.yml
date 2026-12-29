@@ -41,6 +41,7 @@ nav:
       - Linux packages (apt, dnf): linux-packages.md
       - Check a machine: doctor.md
       - Quickstart: quickstart.md
+      - Mac: mac.md
       - Container: container.md
       - Cloud images: cloud-images.md
       - Build from source: build-from-source.md

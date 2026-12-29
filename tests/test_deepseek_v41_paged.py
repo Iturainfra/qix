@@ -25,9 +25,11 @@ What is pinned:
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import sys
 import unittest
+from unittest import mock
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _HERE)
@@ -39,6 +41,101 @@ except ImportError:  # pragma: no cover
     torch = None
 
 BS = 16
+_ROW_EINSUMS = frozenset({
+    "bsgd,grd->bsgr",
+    "bshd,btd->bsht",
+    "bmhd,bmkd->bmhk",
+    "bmhk,bmkd->bmhd",
+})
+
+
+@contextlib.contextmanager
+def _rowwise_cpu_gemms():
+    """Run CPU ``F.linear`` and sequence-batched V4.1 ``torch.einsum`` contractions
+    one query row at a time so batch row-count rounding does not mask addressing
+    differences against ``B=1`` eager steps."""
+    orig_linear = torch.nn.functional.linear
+    orig_einsum = torch.einsum
+
+    def _linear(x, weight, bias=None):
+        if x.device.type != "cpu" or x.dim() < 2:
+            return orig_linear(x, weight, bias)
+        x2 = x.reshape(-1, x.shape[-1])
+        if x2.shape[0] == 0:
+            return orig_linear(x, weight, bias)
+        if x2.shape[0] == 1:
+            return orig_linear(x2, weight, bias).reshape(*x.shape[:-1], weight.shape[0])
+        return torch.cat(
+            [orig_linear(x2[i:i + 1], weight, bias) for i in range(x2.shape[0])],
+            dim=0,
+        ).reshape(*x.shape[:-1], weight.shape[0])
+
+    def _einsum(eq, *ops):
+        if (eq not in _ROW_EINSUMS or len(ops) != 2
+                or not all(torch.is_tensor(t) for t in ops)
+                or ops[0].device.type != "cpu"):
+            return orig_einsum(eq, *ops)
+        a, b = ops
+        if a.shape[0] == 0 or a.shape[1] == 0:
+            return orig_einsum(eq, a, b)
+        if eq == "bsgd,grd->bsgr":
+            return torch.cat([
+                torch.cat([
+                    orig_einsum(eq, a[bi:bi + 1, si:si + 1], b)
+                    for si in range(a.shape[1])
+                ], dim=1)
+                for bi in range(a.shape[0])
+            ], dim=0)
+        if eq == "bshd,btd->bsht":
+            if b.shape[1] == 0:
+                return orig_einsum(eq, a, b)
+            return torch.cat([
+                torch.cat([
+                    torch.cat([
+                        orig_einsum(eq, a[bi:bi + 1, si:si + 1], b[bi:bi + 1, ti:ti + 1])
+                        for ti in range(b.shape[1])
+                    ], dim=3)
+                    for si in range(a.shape[1])
+                ], dim=1)
+                for bi in range(a.shape[0])
+            ], dim=0)
+        return torch.cat([
+            torch.cat([
+                orig_einsum(eq, a[bi:bi + 1, mi:mi + 1], b[bi:bi + 1, mi:mi + 1])
+                for mi in range(a.shape[1])
+            ], dim=1)
+            for bi in range(a.shape[0])
+        ], dim=0)
+
+    with mock.patch.object(torch.nn.functional, "linear", _linear), \
+            mock.patch.object(torch, "einsum", _einsum):
+        yield
+
+
+def _topk_per_row(s, n_ent, k):
+    """Per-row top-k over each sequence's own entries (avoids padded -inf ties)."""
+    out = torch.full((s.shape[0], k), 10 ** 9, dtype=torch.long, device=s.device)
+    for b in range(s.shape[0]):
+        n = int(n_ent[b])
+        kk = min(k, n)
+        if kk:
+            out[b, :kk] = s[b, :n].topk(kk, sorted=False).indices.sort().values
+    return out
+
+
+def _candidate_blocks_per_row(s, lens, topk_blocks, block_size):
+    """`select_candidate_blocks` at decode, each row at its own width. Where two blocks score
+    the same, ``topk`` picks by width, and a batch pads a short row to the longest one."""
+    from tnd.models.deepseek_v41_layers import select_candidate_blocks
+    if s.shape[1] != 1:                                    # a prompt: its own width already
+        return select_candidate_blocks(s, lens, topk_blocks, block_size)
+    out = torch.zeros_like(s, dtype=torch.bool)
+    for b in range(s.shape[0]):
+        n = int(lens[b])
+        if n:
+            out[b:b + 1, :, :n] = select_candidate_blocks(s[b:b + 1, :, :n], lens[b:b + 1],
+                                                          topk_blocks, block_size)
+    return out
 
 
 def _slots(bt_row, positions):
@@ -152,6 +249,39 @@ class PagedRunner(unittest.TestCase):
             torch.testing.assert_close(got[b][1], want[1], rtol=0, atol=1e-5)
             self.assertEqual([int(t.argmax()) for t in got[b]],
                              [int(t.argmax()) for t in want], f"seq {b} tokens")
+
+    def test_a_batch_equals_each_sequence_bit_for_bit_with_per_row_arithmetic(self):
+        # Row-wise GEMMs and per-row picks take out batch rounding and top-k ties, the two
+        # ways a batch differs from one sequence without an addressing error. Without the
+        # per-row block pick, sequence 1 differs at step 7 on macOS arm64: blocks 0 and 2
+        # both score 0.0, and width 47 keeps another one than width 30.
+        import tnd.models.deepseek_v41_paged as paged
+        lens = [40, 23, 9]
+        seqs = [torch.randint(0, self.args.vocab_size, (n,), generator=self.g) for n in lens]
+        bt = torch.tensor([[1, 2, 3, 4], [6, 7, 8, 0], [10, 11, 0, 0]], dtype=torch.int32)
+        steps = 8
+        r_exact = self.make()
+        with _rowwise_cpu_gemms(), torch.inference_mode():
+            with mock.patch.object(paged.V41PagedRunner, "_topk_entries",
+                                   staticmethod(_topk_per_row)), \
+                    mock.patch.object(paged, "select_candidate_blocks", _candidate_blocks_per_row):
+                qsl = [0, 40, 63, 72]
+                lg = r_exact(torch.cat(seqs), torch.cat([torch.arange(n) for n in lens]),
+                             slot_mapping=torch.cat([_slots(bt[b], range(n)) for b, n in enumerate(lens)]),
+                             block_table=bt, query_start_loc=torch.tensor(qsl))
+                got_exact = [[lg[qsl[b + 1] - 1]] for b in range(3)]
+                for k in range(steps):
+                    cur = torch.stack([got_exact[b][-1].argmax() for b in range(3)])
+                    p = [lens[b] + k for b in range(3)]
+                    lg = r_exact(cur, torch.tensor(p),
+                                 slot_mapping=torch.cat([_slots(bt[b], [p[b]]) for b in range(3)]),
+                                 block_table=bt, query_start_loc=torch.arange(4))
+                    for b in range(3):
+                        got_exact[b].append(lg[b])
+            for b in range(3):
+                want_exact = self._eager(seqs[b], steps)
+                for k, (a, w) in enumerate(zip(got_exact[b], want_exact)):
+                    self.assertTrue(torch.equal(a, w), f"seq {b} step {k}")
 
     def test_a_block_size_that_splits_a_group_is_refused(self):
         from tnd.models.deepseek_v41_paged import V41PagedRunner

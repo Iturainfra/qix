@@ -20,7 +20,7 @@ Where the `qix` command is installed, `qix doctor` runs the same check with the 
 
 | Check | PASS when | Fix it names on WARN or FAIL |
 |---|---|---|
-| OS and CPU | Linux on x86_64 | use a Linux x86_64 machine; a Mac or an ARM machine is refused |
+| OS and CPU | Linux on x86_64 | use a Linux x86_64 machine; an ARM machine is refused. On a Mac use `qix-cli doctor` ([mac.md](mac.md)) |
 | glibc | 2.28 or newer (the wheel's tag is `manylinux_2_28`) | Ubuntu 20.04+, Debian 10+, RHEL/Rocky/Alma 8+, or the container image |
 | engine modules | `tnd._paged_core` loads in this Python | a pip install: `pip install --force-reinstall` the distribution that owns `tnd`; the DEB: `apt install --reinstall tensor-native-driver`; a source build: rebuild and `cmake --install` with this Python |
 | NVIDIA driver | the driver answers and is at least the floor for the build's CUDA series: 570 for CUDA 12.8, 575 for 12.9, 580 for 13.0. Below that floor but at or above the CUDA minor-version compatibility floor (525.60.13 for any 12.x build, 580 for 13.x) is a `WARN`: the build should run, but no qix run on such a driver is recorded. A B200 or RTX 50-series GPU needs 570 or newer whatever the build: its architecture is new in CUDA 12.8. A B300 (and a DGX Spark GB10, 12.1) needs 575 or newer: its architecture is new in CUDA 12.9. No driver and no GPU is a `FAIL`: CPU-only hosts are not supported | install that driver branch and reboot; in a container, start it with `--gpus all` |

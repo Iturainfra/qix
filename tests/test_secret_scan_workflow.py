@@ -10,7 +10,11 @@ that same binary and config on two temporary directories:
 Two allowlist entries were too wide (review of #1075, recorded in #1090): one hid
 `TND_ROUTER_KEY = "<value>"`, the other hid `api_key == "<literal>"`. The near-miss tests
 plant both shapes and require a finding; the false-positive tests keep the code shapes
-those entries exist for passing. The workflow-shape tests require the scan to run on every
+those entries exist for passing. The recorded-checksum tests do the same for the three
+entries that cover checksums in result files: each line passes under `results/`, and is
+reported outside it, in a result file of another kind, with a value that is not exactly that
+checksum, or under another key.
+The workflow-shape tests require the scan to run on every
 push to `develop` and every pull request into `develop`, with one read-only checkout, and the
 tree scan to run from the repository root, where the allowlist's root-anchored paths match
 (#1132). The `.gitleaksignore` test plants a token plus its fingerprint and requires the
@@ -61,6 +65,36 @@ def _fake_api_value() -> str:
     # 28 distinct letters and digits cut from the alphabet: high entropy, the value of
     # nothing. generic-api-key wants a digit in the value, so the digits are mixed in.
     return string.ascii_letters[3:15] + string.digits + string.ascii_letters[40:46]
+
+
+# Hex digits in an order with no run and no repeat, so gitleaks' entropy floor and word
+# list let the value through: a test line with it must be reported unless an entry hides it.
+_HEX = "7c1e9a5f3b0d8264"
+_DIGEST = _HEX * 4      # the length of a SHA-256
+_REQUEST_HASH = _HEX[:12]
+_REQUEST_ID = _HEX * 2  # the 32 hex digits of an X-Request-Id the server made
+
+
+def _record_line(value: str, key: str = "tokenizer_sha256") -> str:
+    return f'{{\n  "{key}": "{value}",\n  "vocab": 512\n}}\n'
+
+
+def _cache_line(value: str, key: str = "tnd/tokenizer.py", extra: str = "") -> str:
+    # A start-up cache entry is one line, whatever it holds.
+    return f'{{"key": {{"code": {{"tnd/serve.py": "{_DIGEST}", "{key}": "{value}"}}{extra}}}}}\n'
+
+
+def _router_line(value: str, key: str = "key", end: str = "ok") -> str:
+    return (f"[TND-NODE] done copy=1 {key}={value} status=200 attempts=1 ttfb_ms=101 "
+            f"total_ms=1003 end={end}\n")
+
+
+def _router_line_with_id(value: str) -> str:
+    return _router_line(value, end=f"ok request_id={_REQUEST_ID}")
+
+
+def _router_line_with_retries(value: str) -> str:
+    return _router_line(value, end=f"ok connect_retries=2 request_id={_REQUEST_ID}")
 
 
 def _scan(directory: Path, *extra: str, config: Path = CONFIG) -> int:
@@ -253,6 +287,106 @@ class PlantedSecretTest(unittest.TestCase):
              "--no-banner", "--log-level", "error", "--exit-code", "1"],
             cwd=nested, capture_output=True, text=True, timeout=120)
         self.assertNotEqual(prefixed.returncode, 0, "a root-anchored path matched under a prefix")
+
+    def _reported(self, rel: str, text: str) -> bool:
+        """Whether a tree holding only `rel` with `text` fails the scan, as CI scans it."""
+        tree = Path(tempfile.mkdtemp(dir=self.tmp))
+        (tree / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tree / rel).write_text(text)
+        code = _scan(tree, "--ignore-gitleaks-allow")
+        self.assertIn(code, (0, 1))
+        return code == 1
+
+    RECORDED = (
+        ("results/run/result.json", _record_line, _DIGEST),
+        ("results/run/startup_cache/entry.json", _cache_line, _DIGEST),
+        ("results/run/tnd_paged_core_tests.log", _router_line, _REQUEST_HASH),
+    )
+
+    # The other places each recorded line is found in, and places close to them.
+    ALSO_RECORDED = (
+        ("results/run/build.log", _record_line, _DIGEST),
+        ("results/run/step.out", _record_line, _DIGEST),
+        (f"results/run/startup_cache/memory_probe/{_DIGEST}.json", _cache_line, _DIGEST),
+        ("results/run/b300_pricing/review_fixes/entry_copy.json", _cache_line, _DIGEST),
+        ("results/run/tnd_paged_core_tests.log", _router_line_with_id, _REQUEST_HASH),
+        ("results/run/tnd_paged_core_tests.log", _router_line_with_retries, _REQUEST_HASH),
+    )
+    NOT_RECORDED = (
+        ("results/run/notes.txt", _record_line, _DIGEST),
+        ("results/run/notes.txt", _cache_line, _DIGEST),
+        ("results/run/entry.json", _cache_line, _DIGEST),
+        ("results/run/old_startup_cache/entry.json", _cache_line, _DIGEST),
+        ("results/run/startup_cache/entry.log", _cache_line, _DIGEST),
+        ("results/run/startup_cache/memory_probe/notes.json", _cache_line, _DIGEST),
+        (f"results/run/startup_cache/a/b/{_DIGEST}.json", _cache_line, _DIGEST),
+        ("results/run/review_fixes/entry_copy.json", _cache_line, _DIGEST),
+        ("results/run/b300_pricing/review_fixes/report.json", _cache_line, _DIGEST),
+        ("results/run/notes.txt", _router_line, _REQUEST_HASH),
+        ("results/run/server.log", _router_line, _REQUEST_HASH),
+    )
+
+    def test_recorded_checksums_pass_in_every_kind_of_file_that_holds_them(self):
+        for rel, line, value in self.ALSO_RECORDED:
+            with self.subTest(rel):
+                self.assertFalse(self._reported(rel, line(value)))
+
+    def test_a_recorded_checksum_in_another_result_file_is_reported(self):
+        for rel, line, value in self.NOT_RECORDED:
+            with self.subTest(rel, line=line.__name__):
+                self.assertTrue(self._reported(rel, line(value)))
+
+    def test_recorded_checksums_pass_under_results_and_nowhere_else(self):
+        for rel, line, value in self.RECORDED:
+            with self.subTest(rel):
+                self.assertFalse(self._reported(rel, line(value)))
+                # The same text one level up is reported, so the entry needs its path and
+                # the line above did not pass because the rule never fired on it.
+                self.assertTrue(self._reported("notes/" + rel, line(value)))
+
+    def test_a_value_that_is_not_the_checksum_is_reported(self):
+        for rel, line, value in self.RECORDED:
+            bad_values = [_fake_api_value(), value + "a", value[:-1] + "B", value[:-1] + "z",
+                          value[:-1] + "-"]
+            if value == _DIGEST:  # 11 hex digits are under gitleaks' own entropy floor
+                bad_values.append(value[:-1])
+            for bad in bad_values:
+                with self.subTest(rel, shape=(len(bad), bad[-1])):
+                    self.assertTrue(self._reported(rel, line(bad)))
+
+    def test_another_key_with_a_checksum_shaped_value_is_reported(self):
+        for rel, line, value in self.RECORDED:
+            for key in ("api_key", "auth_token", "client_secret"):
+                with self.subTest(rel, key=key):
+                    self.assertTrue(self._reported(rel, line(value, key=key)))
+        # Names close to the covered one: each entry covers one name, not a family.
+        record, cache, router = (rel for rel, _, _ in self.RECORDED)
+        near = (
+            (record, _record_line(_DIGEST, key="tokenizer_secret")),
+            (cache, _cache_line(_DIGEST, key="tnd/api_key.py")),
+            (cache, _cache_line(_DIGEST, key="api_key_tokenizer.py")),
+            (router, f"door key={_REQUEST_HASH} opened\n"),  # not a router line
+        )
+        for case, (rel, text) in enumerate(near):
+            with self.subTest(rel, near=case):
+                self.assertTrue(self._reported(rel, text))
+
+    def test_a_credential_beside_a_recorded_checksum_is_reported(self):
+        secret = _fake_api_value()
+        beside = (
+            (self.RECORDED[0][0], _record_line(_DIGEST) + f'"api_key": "{secret}"\n'),
+            (self.RECORDED[0][0], f'"tokenizer_sha256": "{_DIGEST}", "api_key": "{secret}"\n'),
+            (self.RECORDED[0][0], f'"api_key": "{secret}", "tokenizer_sha256": "{_DIGEST}"\n'),
+            # The whole entry is one line: an entry that looked at the line would hide this.
+            (self.RECORDED[1][0], _cache_line(_DIGEST, extra=f', "env": {{"api_key": "{secret}"}}')),
+            (self.RECORDED[2][0], _router_line(_REQUEST_HASH, end=f"ok api_key={secret}")),
+            (self.RECORDED[2][0], f"api_key={secret} " + _router_line(_REQUEST_HASH)),
+            (self.RECORDED[2][0], _router_line_with_id(_REQUEST_HASH).rstrip() + f" api_key={secret}\n"),
+            (self.RECORDED[2][0], _router_line(_REQUEST_HASH, end=f"ok request_id={secret}")),
+        )
+        for case, (rel, text) in enumerate(beside):
+            with self.subTest(rel, case=case):
+                self.assertTrue(self._reported(rel, text))
 
     def test_a_clean_directory_passes_the_scan(self):
         (self.tmp / "README.md").write_text("A clean tree: no credentials here.\n")

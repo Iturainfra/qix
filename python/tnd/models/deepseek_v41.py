@@ -30,12 +30,14 @@ from typing import Any, Mapping
 
 __all__ = [
     "ARCHITECTURE",
+    "KV_FP4_ENV",
     "MODEL_TYPE",
     "LayerRole",
     "TndDeepseekV41ForCausalLM",
     "V41Config",
     "is_deepseek_v4",
     "is_deepseek_v41",
+    "kv_fp4_enabled",
     "layer_roles",
     "missing_capabilities",
     "refuse_deepseek_v41",
@@ -48,11 +50,22 @@ PLAN = ""  # the port's plan; this repository's own builds name it in the refusa
 # TND_V41_SERVE=1 serves V4.1 through tnd.models.deepseek_v41_serve instead of
 # refusing it (V4.1 serving, Phase B).
 SERVE_ENV = "TND_V41_SERVE"
+# TND_V41_KV_FP4=1 stores compressed KV as packed FP4_E4M3 (288 B/entry at D=512)
+# and index keys as packed MXFP4 (68 B/entry at D_idx=128): the A/B override of
+# `tnd.config.v41_kv_fp4_decision`, which keeps bf16 until a GPU run measures it.
+KV_FP4_ENV = "TND_V41_KV_FP4"
 
 
 def serve_enabled(env: Mapping[str, str] | None = None) -> bool:
     """True when ``TND_V41_SERVE=1``. Off by default: V4.1 is refused."""
     return (os.environ if env is None else env).get(SERVE_ENV, "0") == "1"
+
+
+def kv_fp4_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Whether the arenas store packed FP4: `tnd.config.v41_kv_fp4_decision` (off unless
+    ``TND_V41_KV_FP4=1``; any value but ``0``/``1`` is refused). Read at load, not per step."""
+    from tnd.config import v41_kv_fp4_decision
+    return v41_kv_fp4_decision(env)[0]
 
 
 def _archs(architectures: Any) -> list[str]:
@@ -402,9 +415,9 @@ def missing_capabilities(cfg: V41Config) -> list[tuple[str, str]]:
     `deepseek_v41_serve.py`). What is left changes speed and memory, not whether it serves.
     """
     out: list[tuple[str, str]] = [(
-        "FP4 compressed KV (E4M3 scale per 16) and FP4 index keys (E8M0 scale per 32)",
-        "values take the FP4 round trip, but compressed entries and index keys are stored "
-        "bf16 (deepseek_v41_budget.py), about 4x the bytes the model card gives (890 B/token)")]
+        "FP4 compressed KV (E4M3 scale per 16) and FP4 index keys (E8M0 scale per 32) by default",
+        "packed FP4_E4M3 / MXFP4 arenas (890 B/token) are implemented; auto-config keeps bf16 "
+        f"until a GPU run measures them ({KV_FP4_ENV}=1 is the A/B override)")]
     if cfg.n_mtp_layers and cfg.dspark_block_size:
         out.append((
             f"DSpark drafting ({cfg.n_mtp_layers} stages, {cfg.dspark_block_size} "

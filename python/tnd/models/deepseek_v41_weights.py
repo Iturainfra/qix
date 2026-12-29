@@ -51,7 +51,7 @@ __all__ = ["SKIP_DRAFT", "SKIP_OTHER_RANK", "load_v41_checkpoint", "load_v41_sta
 SKIP_DRAFT = "DSpark draft stage (not built in this tree)"
 SKIP_OTHER_RANK = "routed expert owned by another EP rank"
 _FP8_BLOCK = 32
-_EXPERT = re.compile(r"^(layers\.\d+)\.ffn\.experts\.(\d+)\.(w[123])\.(weight|scale)$")
+_EXPERT = re.compile(r"^((?:layers|mtp)\.\d+)\.ffn\.experts\.(\d+)\.(w[123])\.(weight|scale)$")
 
 
 def _dequant_fp8(w: torch.Tensor, scale: torch.Tensor, key: str) -> torch.Tensor:
@@ -125,10 +125,12 @@ def load_v41_state(model: nn.Module, keys: Iterable[str],
             st.assign(e - first, m.group(3), get(k), get(sk))
             assigned.add((m.group(1), e - first, m.group(3)))
             continue
-        if k.startswith("mtp.") and k not in params:
-            skipped[SKIP_DRAFT] += 1
-            continue
         owner = k.rsplit(".", 1)[0]
+        if k.startswith("mtp.") and k not in params and owner not in fp8:
+            wp = scale_partner(k)
+            if not (wp is not None and wp in params and wp in key_set):
+                skipped[SKIP_DRAFT] += 1
+                continue
         if owner in fp8:
             if k.endswith(".scale"):
                 continue                      # read with its weight below

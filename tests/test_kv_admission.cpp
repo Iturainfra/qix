@@ -2072,6 +2072,427 @@ TEST(RequestCtxCacheKey, DifferentKeysNeverShareAPrefix) {
     EXPECT_EQ(d.first_cached[4], 0) << "no key: nothing shared with a keyed request";
 }
 
+// Opt-in GPU-fit row-bound starvation (plan §19): disabled by default so
+// baseline behavior is unchanged; when opted in via
+// set_kv_gpu_fit_arrival_order(true), in_play > max_num_seqs and est_tokens <=
+// pool_tokens switches seat_order() to kArrival even without a host tier,
+// slashing p99 wait without losing prefix hits. When in_play <= max_num_seqs
+// without a host tier, kStaySet stays on even when opted in.
+TEST(StaySet, GpuFitRowBoundSwitchesToArrivalOrderWithoutHostTier) {
+    // Default OFF preserves kStaySet even when row-bound and GPU-fit.
+    {
+        BlockManager bm(512, kBs, 8, true);
+        SchedulerCore sched(bm, 4096, 8, kBs, true);
+        default_admission(sched, true);
+        EXPECT_FALSE(sched.kv_gpu_fit_arrival_order());
+        EXPECT_FALSE(sched.kv_row_bound_aging());
+        EXPECT_FALSE(sched.lpm_linear_aging());
+        for (int i = 0; i < 16; ++i)
+            sched.add_request(static_cast<uint64_t>(i + 1),
+                              tokens(1000 + i * 200, 64).data(), 64, 4);
+        EXPECT_EQ(sched.seat_order(), SchedulerCore::SeatOrder::kStaySet);
+    }
+
+    // Non-row-bound (in_play <= max_num_seqs) without host tier stays kStaySet.
+    {
+        BlockManager bm(256, kBs, 8, true);
+        SchedulerCore sched(bm, 2048, 8, kBs, true);
+        default_admission(sched, true);
+        sched.set_kv_gpu_fit_arrival_order(true);
+        sched.add_request(1, tokens(100, 64).data(), 64, 4);
+        EXPECT_EQ(sched.seat_order(), SchedulerCore::SeatOrder::kStaySet);
+    }
+
+    // Row-bound GPU-fit: 24 conversations x 4 turns on 8 decode rows, pool 512
+    // blocks (8,192 tokens >> 24 * ~208 tokens), no host tier.
+    auto run = [](bool gpu_fit_on, bool row_aging_on) {
+        constexpr int kConv = 24, kMaxSeqs = 8, kTurns = 4, kOut = 12;
+        BlockManager bm(512, kBs, kMaxSeqs, true);
+        SchedulerCore sched(bm, 4096, kMaxSeqs, kBs, true);
+        default_admission(sched, true);
+        sched.set_kv_gpu_fit_arrival_order(gpu_fit_on);
+        sched.set_kv_row_bound_aging(row_aging_on);
+        sched.set_lpm_linear_aging(row_aging_on);
+        Driver d(sched);
+        std::vector<std::vector<int32_t>> prompt(kConv);
+        std::vector<int> turn(kConv, 0);
+        std::map<uint64_t, std::pair<int, int>> submit_info;  // id -> (conv, submit_step)
+        uint64_t next_id = 1;
+        auto submit = [&](int c) {
+            const uint64_t id = next_id++;
+            submit_info[id] = {c, d.step};
+            d.add(id, prompt[c], kOut);
+        };
+        for (int c = 0; c < kConv; ++c) {
+            prompt[c] = tokens(1000 + c * 200, 96);
+            submit(c);
+        }
+        EXPECT_EQ(sched.seat_order(),
+                  gpu_fit_on ? SchedulerCore::SeatOrder::kArrival
+                             : SchedulerCore::SeatOrder::kStaySet);
+        std::vector<int> waits;
+        std::set<uint64_t> done_seen;
+        int64_t t2_prompt = 0, t2_cached = 0;
+        const auto reply = tokens(90000, kOut);
+        while (static_cast<int>(done_seen.size()) < kConv * kTurns && d.step < 2000) {
+            d.run();
+            for (uint64_t id : d.done) {
+                if (!done_seen.insert(id).second) continue;
+                const auto [c, sub] = submit_info[id];
+                waits.push_back(d.first_step.at(id) - sub);
+                if (turn[c] > 0) {
+                    t2_prompt += static_cast<int64_t>(prompt[c].size());
+                    t2_cached += d.first_cached.at(id);
+                }
+                ++turn[c];
+                if (turn[c] < kTurns) {
+                    prompt[c] = concat(concat(prompt[c], reply),
+                                       tokens(50000 + turn[c] * 100 + c, 16));
+                    submit(c);
+                }
+            }
+        }
+        EXPECT_EQ(static_cast<int>(done_seen.size()), kConv * kTurns);
+        std::sort(waits.begin(), waits.end());
+        const int p99 = waits[static_cast<size_t>(0.99 * double(waits.size() - 1))];
+        const auto st = sched.stay_set_stats();
+        return std::tuple{d.step, p99, waits.back(),
+                          100.0 * double(t2_cached) / double(std::max<int64_t>(1, t2_prompt)),
+                          st.arrival_order_steps, st.due_admissions};
+    };
+    const auto [steps_on, p99_on, max_on, hit_on, arr_steps, due_on] = run(true, false);
+    const auto [steps_off, p99_off, max_off, hit_off, arr_off, due_off] = run(false, true);
+    const auto [steps_base, p99_base, max_base, hit_base, arr_base, due_base] = run(false, false);
+    EXPECT_GT(arr_steps, 0);
+    EXPECT_EQ(arr_off, 0);
+    EXPECT_EQ(arr_base, 0);
+    EXPECT_EQ(due_base, 0) << "default OFF preserves baseline (no row-bound aging)";
+    EXPECT_GT(due_off, 0) << "opt-in row-bound aging activates with m_eff when arrival order is off";
+    EXPECT_LT(p99_on, p99_off) << "opt-in GPU-fit kArrival cuts p99 wait further";
+    EXPECT_NEAR(hit_on, hit_off, 1.0) << "opt-in GPU-fit kArrival keeps the prefix hits";
+    (void)steps_on; (void)steps_off; (void)steps_base;
+    (void)max_on; (void)max_off; (void)max_base;
+    (void)due_on; (void)p99_base; (void)hit_base;
+}
+
+// Opt-in row-bound aging uses m_eff = min(m_kv, max_num_seqs) in
+// stay_bound_steps() and stationary linear LPM aging lets an aging uncached
+// request overtake a smaller fresh cache hit before hitting the hard B cap.
+TEST(FairAdmission, RowBoundEffectiveConcurrencyAndSmoothLinearDecay) {
+    // (a) Default OFF leaves bound_steps = -1 on GPU-fit demand <= pool; opt-in
+    // activates m_eff = min(m_kv, max_num_seqs) and derives B > 0.
+    {
+        BlockManager bm(512, kBs, 4, true);
+        SchedulerCore sched(bm, 2048, 4, kBs, true);
+        default_admission(sched, true);
+        Driver d(sched);
+        for (int i = 0; i < 16; ++i)
+            d.add(static_cast<uint64_t>(i + 1), tokens(1000 + i * 200, 64), 4);
+        for (int s = 0; s < 5; ++s) d.run();
+        EXPECT_EQ(sched.stay_set_stats().bound_steps, -1)
+            << "default OFF must not activate row-bound aging when demand <= pool";
+
+        sched.set_kv_row_bound_aging(true);
+        const auto st = sched.stay_set_stats();
+        EXPECT_GT(st.bound_steps, 0) << "opt-in row-bound demand <= pool must derive B > 0";
+        EXPECT_LE(st.share_resident, 4.0) << "m_eff must be capped by max_num_seqs";
+    }
+
+    // (b) Stationary linear aging over [0, B): with max_num_seqs = 2,
+    // age_steps = 10, max hit = 8 blocks (req 5), and a fresh smaller hit = 2
+    // blocks (req 6), an uncached request (req 4) queued 4 steps earlier
+    // (score 0 - 0.8*0 = 0.0 vs req 6's 2 - 0.8*4 = -1.2 vs req 5's 8 - 0.8*4 = 4.8)
+    // is seated in the second slot ahead of the 2-block hit BEFORE hitting the
+    // hard cap at step 10, while the 8-block hit takes the first slot.
+    {
+        BlockManager bm(64, kBs, 2, true);
+        SchedulerCore sched(bm, 512, 2, kBs, true);
+        sched.enable_lpm_scheduling(true);
+        sched.set_lpm_age_steps(10);
+        sched.set_lpm_linear_aging(true);
+        Driver d(sched);
+        const auto big = tokens(100, 128);    // 8 blocks cached
+        const auto small = tokens(5000, 32);  // 2 blocks cached
+        d.add(1, big, 1);
+        d.add(2, small, 1);
+        d.run();
+        ASSERT_TRUE(d.done.count(1) && d.done.count(2));
+
+        // Occupy both rows for 5 steps while an uncached request (req 4) waits.
+        d.add(3, tokens(9000, 16), 5);
+        d.add(30, tokens(9500, 16), 5);
+        d.add(4, tokens(11000, 32), 1);  // uncached waiter
+        for (int s = 0; s < 4; ++s) d.run();
+        ASSERT_TRUE(d.running(3) && d.running(30));
+        ASSERT_EQ(sched.get_request(4).status, RequestState::WAITING);
+
+        // Queue a fresh 8-block hit (req 5) and a fresh 2-block hit (req 6).
+        // When rows 3 & 30 finish on the next step, both slots open simultaneously.
+        d.add(5, concat(big, tokens(20000, 16)), 1);
+        d.add(6, concat(small, tokens(30000, 16)), 1);
+        d.run_until_done({3, 30, 4, 5, 6});
+        EXPECT_EQ(d.first_step.at(5), d.first_step.at(4))
+            << "max-size hit and aged uncached waiter share the 2 freed slots";
+        EXPECT_LT(d.first_step.at(4), d.first_step.at(6))
+            << "aging uncached waiter smoothly overtakes smaller hit before hard B cap";
+    }
+}
+
+// With the §19 policies off (the default), Phase 1.5 is develop's loop: an aged
+// waiting request with no block hash is re-keyed ahead of the hits but not
+// counted, so tnd_lpm_reorders_total keeps develop's meaning. With linear aging
+// on, the same request is counted.
+TEST(FairAdmission, PoliciesOffKeepDevelopsReorderCount) {
+    for (const bool linear : {false, true}) {
+        BlockManager bm(64, kBs, 1, true);
+        SchedulerCore sched(bm, 512, 1, kBs, true);
+        sched.enable_lpm_scheduling(true);
+        sched.set_lpm_age_steps(2);
+        if (linear)
+            sched.set_lpm_linear_aging(true);
+        Driver d(sched);
+        d.add(1, tokens(1000, 64), 50);  // holds the only row
+        d.run();
+        d.add(2, tokens(2000, 8), 1);    // under one block: no hash
+        for (int s = 0; s < 6; ++s)
+            d.run();
+        EXPECT_FALSE(d.running(2)) << "the row is still taken";
+        if (linear)
+            EXPECT_GT(sched.lpm_reorders(), 0) << "linear aging counts the re-key";
+        else
+            EXPECT_EQ(sched.lpm_reorders(), 0) << "develop re-keys an unhashed waiter uncounted";
+        EXPECT_EQ(sched.stay_set_stats().arrival_order_flips, 0);
+    }
+}
+
+// F6 steady-queue contract with opt-in linear LPM aging: stationary keys
+// score(r) = eff_cached(r) - (M / B) * (q_r - epoch) keep lpm_reorders() flat
+// (0 reorders/step) on a steady queue while still letting aged waiters outrank
+// fresh low-cache waiters and cross the hard kAgedBase cap at age_steps.
+TEST(FairAdmission, LinearLpmAgingSteadyQueueZeroReorders) {
+    BlockManager bm(128, kBs, 2, true);
+    SchedulerCore sched(bm, 512, 2, kBs, true);
+    sched.enable_lpm_scheduling(true);
+    sched.set_lpm_age_steps(80);
+    sched.set_lpm_linear_aging(true);
+    Driver d(sched);
+
+    const auto big = tokens(100, 128);    // 8 blocks cached
+    const auto small = tokens(5000, 32);  // 2 blocks cached
+    d.add(1, big, 1);
+    d.add(2, small, 1);
+    d.run();
+    ASSERT_TRUE(d.done.count(1) && d.done.count(2));
+
+    // Occupy both decode rows first so waiters 4, 5, 6 remain queued past B=80.
+    d.add(3, tokens(9000, 16), 95);
+    d.add(30, tokens(9500, 16), 95);
+    d.run();
+    ASSERT_TRUE(d.running(3) && d.running(30));
+
+    d.add(4, tokens(11000, 32), 1);                // uncached waiter (oldest)
+    d.add(5, concat(big, tokens(20000, 16)), 1);   // 8-block hit
+    d.add(6, concat(small, tokens(30000, 16)), 1); // 2-block hit
+    d.run();
+    ASSERT_TRUE(d.running(3) && d.running(30));
+
+    // Run 60 steady-queue steps (all three waiters stay queued and below B=80).
+    const int64_t reorders_after_first = sched.lpm_reorders();
+    for (int s = 0; s < 60; ++s) {
+        d.run();
+        ASSERT_EQ(sched.get_request(4).status, RequestState::WAITING);
+        ASSERT_EQ(sched.get_request(5).status, RequestState::WAITING);
+        ASSERT_EQ(sched.get_request(6).status, RequestState::WAITING);
+    }
+    EXPECT_EQ(sched.lpm_reorders(), reorders_after_first)
+        << "stationary linear aging must cause 0 heap reorders per step on a steady queue (F6)";
+
+    // Advance past B = 80: waiter 4, 5, 6 cross into kAgedBase (1 reorder each),
+    // and then stay flat again until rows 3 & 30 finish.
+    const int64_t before_cap = sched.lpm_reorders();
+    for (int s = 0; s < 25; ++s) d.run();
+    EXPECT_EQ(sched.lpm_reorders() - before_cap, 3)
+        << "each waiter crosses the hard B cap exactly once";
+    const int64_t after_cap = sched.lpm_reorders();
+    for (int s = 0; s < 3; ++s) d.run();
+    EXPECT_EQ(sched.lpm_reorders(), after_cap)
+        << "aged waiters remain steady at kAgedBase with 0 reorders";
+
+    // Also verify priority order after crossing B: req 4 (oldest FCFS) is seated
+    // alongside req 5 (or ahead of req 6) when slots open.
+    d.run_until_done({3, 30, 4, 5, 6});
+    EXPECT_LE(d.first_step.at(4), d.first_step.at(5));
+    EXPECT_LE(d.first_step.at(4), d.first_step.at(6));
+
+    // Verify linear overtaking before B (separate test with fresh arrivals):
+    // waiter 40 queued 40 steps before fresh 2-block hit 60 outranks it while
+    // both remain strictly below B=80, and max-hit 50 still outranks both when
+    // all three compete for 2 freed slots simultaneously.
+    {
+        BlockManager bm2(128, kBs, 2, true);
+        SchedulerCore sched2(bm2, 512, 2, kBs, true);
+        sched2.enable_lpm_scheduling(true);
+        sched2.set_lpm_age_steps(80);
+        sched2.set_lpm_linear_aging(true);
+        Driver d2(sched2);
+        d2.add(1, big, 1);
+        d2.add(2, small, 1);
+        d2.run();
+        d2.add(10, tokens(9000, 16), 50);
+        d2.add(11, tokens(9500, 16), 50);
+        d2.run();
+        d2.add(40, tokens(11000, 32), 1);  // uncached oldest waiter
+        for (int s = 0; s < 40; ++s) d2.run();
+        d2.add(50, concat(big, tokens(20000, 16)), 1);    // fresh 8-block hit
+        d2.add(60, concat(small, tokens(30000, 16)), 1);  // fresh 2-block hit
+        d2.run();
+        const int64_t r0 = sched2.lpm_reorders();
+        for (int s = 0; s < 5; ++s) d2.run();
+        EXPECT_EQ(sched2.lpm_reorders(), r0)
+            << "0 reorders after new waiters settle into stationary keys";
+        d2.run_until_done({10, 11, 40, 50, 60});
+        EXPECT_EQ(d2.first_step.at(50), d2.first_step.at(40));
+        EXPECT_LT(d2.first_step.at(40), d2.first_step.at(60));
+    }
+
+    // Verify mid-flight set_lpm_linear_aging(false) resets empty-hash waiter
+    // keys cleanly (no stale stationary-aging key left behind).
+    {
+        BlockManager bm3(128, kBs, 1, true);
+        SchedulerCore sched3(bm3, 512, 1, kBs, true);
+        sched3.enable_lpm_scheduling(true);
+        sched3.set_lpm_age_steps(80);
+        sched3.set_lpm_linear_aging(true);
+        Driver d3(sched3);
+        d3.add(1, big, 1);
+        d3.run();
+        d3.add(10, tokens(9000, 16), 20);
+        d3.run();
+        // Queue an empty-hash/uncached waiter (req 20), let linear aging assign
+        // a stationary key, then toggle linear aging OFF and queue a newer
+        // 1-block-free uncached waiter (req 21) -> FCFS must seat 20 before 21.
+        d3.add(20, tokens(11000, 8), 1);  // < 1 block (16 tokens) -> empty block_hash_lo!
+        d3.run();
+        d3.add(21, tokens(12000, 8), 1);  // < 1 block -> empty block_hash_lo!
+        d3.add(22, concat(big, tokens(20000, 16)), 1);  // ensures max_eff_cached > 0!
+        d3.run();
+        sched3.set_lpm_linear_aging(false);
+        d3.run_until_done({10, 20, 21, 22});
+        // After 22 (cached hit), unhashed req 20 must precede unhashed req 21 (FCFS).
+        EXPECT_LT(d3.first_step.at(20), d3.first_step.at(21))
+            << "toggling linear aging off mid-flight must reset empty-hash waiter keys";
+    }
+}
+
+// Hysteresis on opt-in seat_order() Case 2 (plan §19): oscillation around
+// max_num_seqs_ or pool_tokens must NOT flip seat order every step or
+// repeatedly unpin the stay set, while a genuine drop past the exit deadband
+// after kGpuFitMinHoldSteps exits cleanly back to kStaySet.
+TEST(StaySet, GpuFitCase2HysteresisPreventsPerStepFlipping) {
+    // (a) Oscillate in_play across max_num_seqs_ (8 <-> 9) for 30 steps.
+    {
+        constexpr int kMaxSeqs = 8;
+        BlockManager bm(512, kBs, kMaxSeqs, true);
+        SchedulerCore sched(bm, 4096, kMaxSeqs, kBs, true);
+        default_admission(sched, true);
+        sched.set_kv_gpu_fit_arrival_order(true);
+        Driver d(sched);
+
+        // Seat 8 long-running requests + 1 queued waiter -> in_play = 9 > 8.
+        for (int i = 0; i < 8; ++i)
+            d.add(static_cast<uint64_t>(i + 1), tokens(1000 + i * 200, 32), 60);
+        uint64_t next_id = 100;
+        for (int step = 0; step < 30; ++step) {
+            if (step % 2 == 0) {
+                d.add(next_id++, tokens(20000 + step * 100, 32), 1);  // in_play -> 9
+            }
+            d.run();
+            if (step % 2 == 0) {
+                // Cancel the waiter before the next step so in_play drops back to 8.
+                sched.abort_request(next_id - 1);
+            }
+            EXPECT_EQ(sched.seat_order(), SchedulerCore::SeatOrder::kArrival)
+                << "oscillation 8 <-> 9 at step " << step << " must not flip back to kStaySet";
+        }
+        EXPECT_EQ(sched.stay_set_stats().arrival_order_flips, 1)
+            << "must enter kArrival once and never flip during 8 <-> 9 oscillation";
+
+        // Genuine drop below exit deadband (exit_rows = 8 - ceil(0.15*8) = 6):
+        // abort 3 running requests so in_play = 5 <= 6 (past hold steps).
+        sched.abort_request(6);
+        sched.abort_request(7);
+        sched.abort_request(8);
+        d.run();
+        EXPECT_EQ(sched.seat_order(), SchedulerCore::SeatOrder::kStaySet);
+        EXPECT_EQ(sched.stay_set_stats().arrival_order_flips, 2);
+    }
+
+    // (b) Oscillate est_tokens across pool_tokens (0.9875x <-> 1.0375x) for 30 steps.
+    {
+        constexpr int kMaxSeqs = 4;
+        // 100 blocks x 16 = 1,600 pool tokens (1.05x exit deadband = 1,680).
+        BlockManager bm(100, kBs, kMaxSeqs, true);
+        SchedulerCore sched(bm, 2048, kMaxSeqs, kBs, true);
+        default_admission(sched, true);
+        sched.set_kv_gpu_fit_arrival_order(true);
+        Driver d(sched);
+
+        // 4 running @ 256 prompt + 48 max_out (fit in 4 * 19 = 76 <= 100 blocks).
+        // With no returning conversations yet, seat_order_eval_ extrapolates
+        // est_tokens = 5 * waiter_prompt (seen_convs = 1, in_play = 5):
+        //   even step: 5 * 316 = 1,580 <= 1,600 (0.9875x pool)
+        //   odd step:  5 * 332 = 1,660 > 1,600, <= 1,680 (1.0375x pool, inside deadband)
+        for (int i = 0; i < 4; ++i)
+            d.add(static_cast<uint64_t>(i + 1), tokens(1000 + i * 400, 256), 48);
+        uint64_t next_id = 200;
+        for (int step = 0; step < 30; ++step) {
+            const int32_t prompt_len = (step % 2 == 0) ? 316 : 332;
+            d.add(next_id++, tokens(40000 + step * 2000, prompt_len), 1);
+            d.run();
+            EXPECT_EQ(sched.seat_order(), SchedulerCore::SeatOrder::kArrival)
+                << "pool-boundary oscillation at step " << step << " must stay kArrival";
+            sched.abort_request(next_id - 1);
+        }
+        EXPECT_EQ(sched.stay_set_stats().arrival_order_flips, 1)
+            << "must not flip during oscillation inside the 1.05x pool deadband";
+
+        // Genuine overflow above 1.05x pool_tokens (5 * 360 = 1,800 > 1,680) exits
+        // on the SAME step via unified sync_seat_order_latch_(false) inside Phase 1.5.
+        d.add(next_id++, tokens(900000, 360), 1);
+        d.run();
+        EXPECT_EQ(sched.seat_order(), SchedulerCore::SeatOrder::kStaySet);
+        EXPECT_EQ(sched.stay_set_stats().arrival_order_flips, 2);
+    }
+
+    // (c) max_num_seqs_ == 1 exits cleanly at in_play <= 1 after hold steps,
+    // and set_kv_gpu_fit_arrival_order(true) latches immediately when queued.
+    {
+        BlockManager bm(64, kBs, 1, true);
+        SchedulerCore sched(bm, 1024, 1, kBs, true);
+        default_admission(sched, true);
+        Driver d(sched);
+        d.add(1, tokens(1000, 32), 20);
+        d.add(2, tokens(2000, 32), 1);
+        sched.set_kv_gpu_fit_arrival_order(true);
+        EXPECT_EQ(sched.seat_order(), SchedulerCore::SeatOrder::kArrival);
+        EXPECT_EQ(sched.stay_set_stats().arrival_order_flips, 1)
+            << "enabling Case 2 with row-bound requests queued latches immediately";
+        // First kGpuFitMinHoldSteps - 1 runs end with clock() in [1, 7] -> keep kArrival.
+        // The kGpuFitMinHoldSteps-th run ticks clock() to 8, so Phase 1.5's
+        // sync_seat_order_latch_(false) exits cleanly on the SAME step.
+        sched.abort_request(2);
+        for (int s = 0; s < SchedulerCore::kGpuFitMinHoldSteps - 1; ++s) {
+            d.run();
+            EXPECT_EQ(sched.seat_order(), SchedulerCore::SeatOrder::kArrival)
+                << "hold step " << s << " must keep kArrival";
+        }
+        d.run();
+        EXPECT_EQ(sched.seat_order(), SchedulerCore::SeatOrder::kStaySet)
+            << "max_num_seqs_ == 1 must exit cleanly when in_play <= 1 at hold boundary";
+        EXPECT_EQ(sched.stay_set_stats().arrival_order_flips, 2);
+    }
+}
+
 // OutputReserve (csrc/core/output_reserve.h): the fit cap's output reserve per row.
 // Before any finish it is the old rule's start value, 2 x kFitOutInitTokens, for any
 // row count. The first finish sets the spread to the mean (the prior).

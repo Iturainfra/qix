@@ -22,7 +22,10 @@ from tnd.attention import decode_attention, prefill_attention, write_kv_cache
 from tnd.config import tp_shard_dims, tp_wiring_requested
 from tnd.kernels.rmsnorm import add_rmsnorm, rmsnorm
 from tnd.kv_cache import PagedKVCache
-from tnd.rotary_embedding import RotaryEmbedding, get_rope, resolve_rope_theta
+from tnd.rotary_embedding import (
+    RotaryEmbedding, get_rope, interleaved_row_order, resolve_partial_rotary_factor,
+    resolve_rope_theta,
+)
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
@@ -251,6 +254,27 @@ class RMSNorm(nn.Module):
         return rmsnorm(x, self.weight, self.eps)
 
 
+def _is_glm4_config(config) -> bool:
+    """GLM-4 / GLM-Edge (`GlmForCausalLM`, model_type ``glm``). Not GLM-5.2 (`glm_moe_dsa`),
+    which is a DeepSeek-family model with its own class."""
+    if getattr(config, "model_type", None) == "glm":
+        return True
+    return "GlmForCausalLM" in (getattr(config, "architectures", None) or ())
+
+
+def _refuse_glm4_rope_scaling(config, rope_scaling) -> None:
+    """GLM-4 with a position scaling (llama3, yarn, ...) is not built: no released GLM-4
+    checkpoint has one, and combining the two is unmeasured."""
+    rope_type = None
+    for source in (rope_scaling, getattr(config, "rope_parameters", None)):
+        if isinstance(source, dict):
+            rope_type = rope_type or source.get("rope_type", source.get("type"))
+    if rope_type not in (None, "default"):
+        raise NotImplementedError(
+            f"GlmForCausalLM with rope_type {rope_type!r} is not supported: GLM-4's partial "
+            "interleaved rotation is built for the default rope_type only")
+
+
 # RotaryEmbedding moved to python/tnd/rotary_embedding.py (A5) so the
 # rope_scaling-aware variants (llama3 / yarn / linear / dynamic) and the
 # memoized get_rope() factory live in one place. Imported above; the
@@ -442,6 +466,17 @@ class LlamaAttention(nn.Module):
         # (Qwen2, Mistral) keeps bias=True: Qwen2 loads a real bias, and a
         # checkpoint without one leaves it zero, as before.
         qkv_bias = getattr(config, "attention_bias", None) is not False
+        # True when the bias built here is one the checkpoint family does not carry, so it
+        # stays zero by design. Only Mistral: of the families that build this attention,
+        # the transformers 5.27.1 configs of Mistral and Qwen2 have no `attention_bias`
+        # key; Qwen2 checkpoints carry a real bias, and Llama, Qwen3, Qwen3-MoE,
+        # Qwen3.5-MoE, gpt-oss and GLM-4 configs have the key. Another family without the
+        # key is not excused: its unfilled bias is reported. The weight loader reads this
+        # so that it does not report Mistral's bias as a parameter the checkpoint failed
+        # to fill (`parameters_zero_by_design`).
+        self.qkv_bias_zero_by_design = (
+            getattr(config, "attention_bias", None) is None
+            and str(getattr(config, "model_type", "") or "").lower() == "mistral")
         self.qkv_fused = _qkv_fusion_enabled()
         if tp is not None and tp.world > 1 and not self.qkv_fused:
             # model_loader.shard_tensor slices q/k/v by FUSION ROLE; the
@@ -623,6 +658,36 @@ class LlamaAttention(nn.Module):
             # rank's heads), so `out` is a partial sum over the head slice.
             out = self._tp_all_reduce(self._tp_group, out)
         return out
+
+    def reorder_qk_head_rows(self, order: list[int]) -> None:
+        """Reorder the output rows of every q head and every k head: new row ``i`` of a head
+        is its old row ``order[i]`` (weight and bias). Runs once; a second call is refused,
+        because applying the order twice is a different order."""
+        if getattr(self, "_qk_rows_reordered", False):
+            raise RuntimeError("reorder_qk_head_rows ran twice on one attention block")
+        if self.qk_norm:
+            raise NotImplementedError(
+                "reordering q/k rows with a q/k norm would need the norm weights reordered too")
+        if sorted(order) != list(range(self.head_dim)):
+            raise ValueError(f"row order {order} is not a reordering of head_dim {self.head_dim}")
+
+        def reorder(linear: nn.Linear, rows: int) -> None:
+            """The first ``rows`` output rows of ``linear``, head by head; the rest stay."""
+            dev = linear.weight.device
+            index = torch.arange(linear.weight.shape[0], device=dev)
+            in_head = torch.tensor(order, device=dev)
+            index[:rows] = index[:rows].view(-1, self.head_dim)[:, in_head].reshape(-1)
+            with torch.no_grad():
+                linear.weight.copy_(linear.weight.index_select(0, index))
+                if linear.bias is not None:
+                    linear.bias.copy_(linear.bias.index_select(0, index))
+
+        if self.qkv_fused:
+            reorder(self.qkv_proj, self.q_size + self.kv_size)      # rows are [q; k; v]
+        else:
+            reorder(self.q_proj, self.q_size)
+            reorder(self.k_proj, self.kv_size)
+        self._qk_rows_reordered = True
 
     def _fused_rope_default(self, device) -> bool:
         """Whether this model runs `fused_qkv_rope_split` with TND_FUSED_ROPE unset.
@@ -928,6 +993,19 @@ class TndLlamaForCausalLM(nn.Module):
     # the dense Llama layers are never built only to be replaced.
     _decoder_layer_cls = None
 
+    def parameters_zero_by_design(self) -> frozenset[str]:
+        """Names of the parameters this model builds that its checkpoint does not carry,
+        and that are zero on purpose: the q/k/v bias of a family whose config has no
+        `attention_bias` key and whose checkpoints have no such bias (Mistral). The
+        weight loader does not count these as parameters left unfilled."""
+        names = set()
+        for mod_name, mod in self.named_modules():
+            if getattr(mod, "qkv_bias_zero_by_design", False):
+                for proj in ("qkv_proj", "q_proj", "k_proj", "v_proj"):
+                    if getattr(getattr(mod, proj, None), "bias", None) is not None:
+                        names.add(f"{mod_name}.{proj}.bias")
+        return frozenset(names)
+
     def kv_cache_spec(self, block_size: int, *, dtype, kv_dtype=None, num_kv_heads=None,
                       head_dim=None, num_layers=None, **_unused):
         """This model's KV lanes (`tnd.kv_spec.family_default_spec`): keys and values of every layer in the model dtype (or the engine's fp8 under ``--kv-cache-dtype fp8_e4m3fn``). The
@@ -986,7 +1064,37 @@ class TndLlamaForCausalLM(nn.Module):
         rope_theta = resolve_rope_theta(config)
         max_pos = getattr(config, "max_position_embeddings", 131072)
         rope_scaling = getattr(config, "rope_scaling", None)
-        self.rotary = get_rope(self.head_dim, max_pos, rope_theta, rope_scaling)
+        # GLM-4 (`GlmForCausalLM`) rotates other pairs of a head than Llama, and only
+        # part of the head. Its table and the row order that goes with it
+        # are in tnd.rotary_embedding; `finish_weight_load` applies the row order.
+        self._qk_row_order = None
+        if _is_glm4_config(config):
+            _refuse_glm4_rope_scaling(config, rope_scaling)
+            # 0.5 when the config names no factor: the value transformers' GlmConfig
+            # sets by default (`configuration_glm.py`, `kwargs.setdefault(
+            # "partial_rotary_factor", 0.5)`, checked on transformers 5.27.1).
+            rotary_dim = int(self.head_dim * resolve_partial_rotary_factor(config, default=0.5))
+            self.rotary = get_rope(self.head_dim, max_pos, rope_theta,
+                                   interleaved_rotary_dim=rotary_dim)
+            self._qk_row_order = interleaved_row_order(self.head_dim, rotary_dim)
+        else:
+            self.rotary = get_rope(self.head_dim, max_pos, rope_theta, rope_scaling)
+
+    def finish_weight_load(self) -> None:
+        """Called once by `model_loader.load_model`, after every parameter has its tensor.
+
+        GLM-4 only: reorder the rows of each head of the q and k projections
+        (`_qk_row_order`), so the head's rotation pairs sit where the rotary table and the
+        kernels rotate them. q and k get the same order, so every q . k is unchanged; v and
+        o_proj are not touched. Under tensor parallelism a rank holds whole heads, so the
+        same per-head order applies. A model built without `load_model` (random weights in a
+        test) has no checkpoint order to convert and does not need this.
+        """
+        order = getattr(self, "_qk_row_order", None)
+        if order is None:
+            return
+        for layer in self.layers:
+            layer.self_attn.reorder_qk_head_rows(order)
 
     def attach_tp_group(self, group) -> None:
         """Attach this process's ``TpGroup`` so the forward's collectives fire.

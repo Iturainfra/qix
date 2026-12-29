@@ -28,6 +28,7 @@
 #include "csrc/distributed/node_router_fds.h"
 #include "csrc/server/http_empty_body.h"
 #include "csrc/server/identity_stage.h"
+#include "csrc/server/static_key.h"
 
 namespace tnd {
 namespace distributed {
@@ -1864,9 +1865,10 @@ struct ClientRef {
 } // namespace
 
 struct NodeRouter::Impl {
-  // ClientSocketServer: a worker can peek at its own client's socket, which the
-  // plain httplib::Server does not allow before a content provider exists.
-  ClientSocketServer srv;
+  // ClientSocketServer, or ClientSocketTlsServer with --ssl-certfile: a worker
+  // can peek at its own client's socket, which the plain httplib::Server does
+  // not allow before a content provider exists. Set once in the constructor.
+  std::unique_ptr<httplib::Server> srv;
   std::vector<std::pair<std::string, int>> ups;
   int bound_port = -1;
   InflightCuts cuts;
@@ -2015,6 +2017,15 @@ httplib::Headers end_to_end_headers(const httplib::Request &req) {
       h.emplace(kv.first, kv.second);
   if (!req.remote_addr.empty())
     h.emplace("X-Forwarded-For", req.remote_addr);
+  return h;
+}
+
+// The client's Authorization alone: what a copy that holds the same --api-key
+// needs on the /v1/models and /metrics calls the router makes for the client.
+httplib::Headers authorization_only(const httplib::Request &req) {
+  httplib::Headers h;
+  if (req.has_header("Authorization"))
+    h.emplace("Authorization", req.get_header_value("Authorization"));
   return h;
 }
 
@@ -2396,22 +2407,53 @@ NodeRouter::NodeRouter(NodeRouterConfig cfg)
   // fills the identity stage, or when the plugin host was never loaded.
   identity_ = static_cast<const tnd_admission_v1 *>(
       tnd_ph_admission(TND_ADMIT_STAGE_IDENTITY, &identity_ctx_));
+  if (!cfg_.api_key.empty()) {
+    const std::string why = tnd::server::static_key_problem(cfg_.api_key);
+    if (!why.empty())
+      throw std::invalid_argument("node router: --api-key / QIX_API_KEY " + why);
+  }
+
+  // TLS on the router's listener (--ssl-certfile, --ssl-keyfile). The calls to
+  // the copies stay plain HTTP on loopback. A file that does not load stops the
+  // start; nothing falls back to plain HTTP.
+  if (cfg_.ssl_certfile.empty() != cfg_.ssl_keyfile.empty())
+    throw std::invalid_argument("node router: --ssl-certfile and --ssl-keyfile go together; only "
+                                "one was given");
+  if (!cfg_.ssl_certfile.empty()) {
+#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
+    auto tls = std::make_unique<ClientSocketTlsServer>(cfg_.ssl_certfile, cfg_.ssl_keyfile);
+    if (!tls->is_valid())
+      throw std::invalid_argument("node router: TLS: " + tls->load_error());
+    impl_->srv = std::move(tls);
+#else
+    throw std::invalid_argument("node router: --ssl-certfile: this build has no TLS (it was built "
+                                "without OpenSSL: CMake TND_HTTP_TLS found none)");
+#endif
+  } else {
+    impl_->srv = std::make_unique<ClientSocketServer>();
+  }
 
   const int threads = cfg_.http_threads > 0 ? cfg_.http_threads : kNodeRouterHttpThreads;
   // F2.3: the hold cap is this pool minus kHoldReserve minus active forwards.
   policy_.set_hold_limits(threads);
-  impl_->srv.new_task_queue = [threads] { return new httplib::ThreadPool(threads); };
+  impl_->srv->new_task_queue = [threads] { return new httplib::ThreadPool(threads); };
   // cpp-httplib takes whole seconds plus microseconds. A `static_cast<time_t>` of 0.5 s is
   // (0 s, 0 us), which httplib polls with a zero timeout: a request whose bytes are not in
   // the socket yet fails to parse and the router answers 400. The duration overload keeps
   // the fraction (as `set_timeouts` does for the client side).
   const std::chrono::duration<double> io(cfg_.io_timeout_s);
-  impl_->srv.set_read_timeout(io);
-  impl_->srv.set_write_timeout(io);
+  impl_->srv->set_read_timeout(io);
+  impl_->srv->set_write_timeout(io);
   // A bare POST (no Content-Length, not chunked) has an empty body; httplib would read until EOF.
   // The same call gives every request an id and every response its X-Request-Id header
   // (request_id_http.h). The router's `done` line carries the id, so no second line is asked for.
-  tnd::server::install_request_id(impl_->srv);
+  // --api-key (static_key.h): a POST without the key whose body is large or chunked is refused
+  // before cpp-httplib reads the body; a smaller one is refused by the route's own check below.
+  tnd::server::install_request_id(
+      *impl_->srv, nullptr, [this](const httplib::Request &req, httplib::Response &res) {
+        return identity_ == nullptr &&
+               tnd::server::static_key_refuses_before_body(cfg_.api_key, req, res);
+      });
 
   auto proxy = [this](RouterRouteIndex route, const httplib::Request &req,
                       httplib::Response &res) {
@@ -2421,6 +2463,14 @@ NodeRouter::NodeRouter(NodeRouterConfig cfg)
     // Both carry one router-side req_id, never 0; a first call that returns
     // REJECT (or fails) owes no release, any other verdict owes exactly one.
     std::shared_ptr<RouterIdentity> identity;
+    // --api-key (static_key.h), only with no identity provider. cpp-httplib has
+    // read the body by now, but at most kStaticKeyRefusedBodyMaxBytes of it for a
+    // client without the key: a larger or chunked one was refused before the read
+    // (install_request_id above). A refused client never reaches the parser or a copy.
+    if (identity_ == nullptr && !cfg_.api_key.empty() &&
+        !tnd::server::static_key_admits(cfg_.api_key, kRouterRoutes[route].route_class,
+                                        kRouterRoutes[route].path, req, res))
+      return;
     if (identity_ != nullptr) {
       const uint64_t id = next_req_id_.fetch_add(1, std::memory_order_relaxed) + 1;
       tnd_request_ctx rctx = host_ctx(id);
@@ -2961,14 +3011,17 @@ NodeRouter::NodeRouter(NodeRouterConfig cfg)
             // While no chunk comes (the copy is queueing or prefilling the
             // request), look at the client every kClientCheckMs: one
             // non-blocking peek at its socket. A client that closed is
-            // abandoned here, not at the copy's next byte.
+            // abandoned here, not at the copy's next byte. Under TLS the
+            // sink's peek sees a client's unread close_notify alert as a live
+            // byte, so client_connected() (tls_client_alive, client_socket.h)
+            // is asked too.
             while (st->chunks.empty() && !st->done) {
               if (st->cv.wait_for(lk, std::chrono::milliseconds(kClientCheckMs)) !=
                       std::cv_status::timeout ||
                   !st->chunks.empty() || st->done)
                 continue;
               lk.unlock();
-              const bool connected = sink.is_writable();
+              const bool connected = sink.is_writable() && client_connected();
               lk.lock();
               if (!connected) {
                 st->write_failed = true;
@@ -3024,7 +3077,7 @@ NodeRouter::NodeRouter(NodeRouterConfig cfg)
     reply_error(res, 502, "no copy accepted the request");
   };
   for (const RouterRouteIndex i : {kRouterChat, kRouterCompletions})
-    impl_->srv.Post(kRouterRoutes[i].path,
+    impl_->srv->Post(kRouterRoutes[i].path,
                     [proxy, i](const httplib::Request &req, httplib::Response &res) {
                       proxy(i, req, res);
                     });
@@ -3032,13 +3085,17 @@ NodeRouter::NodeRouter(NodeRouterConfig cfg)
   // A route that is not an inference route: one identity call, req_id 0, no
   // release (admission.h), then the handler.
   auto add_get = [this](RouterRouteIndex i, httplib::Server::Handler h) {
-    impl_->srv.Get(kRouterRoutes[i].path, [this, i, h = std::move(h)](const httplib::Request &req,
+    impl_->srv->Get(kRouterRoutes[i].path, [this, i, h = std::move(h)](const httplib::Request &req,
                                                                       httplib::Response &res) {
       if (identity_ != nullptr) {
         tnd_request_ctx rctx = host_ctx(0);
         if (!tnd::server::identity_stage_admits(identity_, identity_ctx_, kRouterRoutes[i], req,
                                                 res, &rctx, nullptr, nullptr))
           return;
+      } else if (!cfg_.api_key.empty() &&
+                 !tnd::server::static_key_admits(cfg_.api_key, kRouterRoutes[i].route_class,
+                                                 kRouterRoutes[i].path, req, res)) {
+        return; // --api-key: 401, before the handler
       }
       h(req, res);
     });
@@ -3143,8 +3200,11 @@ NodeRouter::NodeRouter(NodeRouterConfig cfg)
       httplib::Client cli(impl_->ups[i].first, impl_->ups[i].second);
       set_timeouts(cli, cfg_.connect_timeout_s, cfg_.probe_timeout_s);
       // With an identity provider the copy's stage sees the client's credential.
+      // With --api-key the copy holds the same key and needs the client's
+      // Authorization.
       auto r = identity_ != nullptr ? cli.Get("/v1/models", end_to_end_headers(req))
-                                    : cli.Get("/v1/models");
+               : !cfg_.api_key.empty() ? cli.Get("/v1/models", authorization_only(req))
+                                       : cli.Get("/v1/models");
       if (r && r->status == 200) {
         res.set_content(r->body, "application/json");
         return;
@@ -3163,8 +3223,12 @@ NodeRouter::NodeRouter(NodeRouterConfig cfg)
     const size_t n = impl_->ups.size();
     std::vector<CopyMetrics> got(n);
     // With an identity provider each copy's stage sees the client's credential.
-    const bool pass = identity_ != nullptr;
-    const httplib::Headers client = pass ? end_to_end_headers(req) : httplib::Headers();
+    // With --api-key only the client's Authorization goes on (the copies hold
+    // the same key).
+    const bool pass = identity_ != nullptr || !cfg_.api_key.empty();
+    const httplib::Headers client = identity_ != nullptr ? end_to_end_headers(req)
+                                    : pass               ? authorization_only(req)
+                                                         : httplib::Headers();
     const auto scrape = [this, &got, pass, &client](size_t i) {
       httplib::Client cli(impl_->ups[i].first, impl_->ups[i].second);
       set_timeouts(cli, cfg_.connect_timeout_s, cfg_.probe_timeout_s);
@@ -3261,7 +3325,7 @@ int NodeRouter::bind() {
     return impl_->bound_port;
   // SO_REUSEADDR only (tnd_httplib.h): a port another router still listens on
   // fails here instead of splitting the connections between the two.
-  impl_->bound_port = tnd::http::bind_server(impl_->srv, cfg_.host, cfg_.port, &bind_error_);
+  impl_->bound_port = tnd::http::bind_server(*impl_->srv, cfg_.host, cfg_.port, &bind_error_);
   return impl_->bound_port;
 }
 
@@ -3322,7 +3386,7 @@ void NodeRouter::serve() {
     }
   });
   life.unlock();
-  impl_->srv.listen_after_bind();
+  impl_->srv->listen_after_bind();
   listening_.store(false);
 }
 
@@ -3347,8 +3411,8 @@ void NodeRouter::stop() {
     const auto give_up = std::chrono::steady_clock::now() + budget;
     for (;;) {
       // httplib::Server::stop() asserts that the socket is still open, so it runs once.
-      if (impl_->srv.is_running() && !server_stop_sent_.exchange(true))
-        impl_->srv.stop();
+      if (impl_->srv->is_running() && !server_stop_sent_.exchange(true))
+        impl_->srv->stop();
       impl_->cuts.cut_all();
       if (!listening_.load() && impl_->cuts.size() == 0)
         break;

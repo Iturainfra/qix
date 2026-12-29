@@ -49,6 +49,10 @@ _LOADER = os.path.join(_PYTHON_DIR, "tnd", "model_loader.py")
 # the wrong mechanism -- not a gap.
 # `q_proj` is NOT here: in models/deepseek.py it is MLA's direct query projection
 # (no q_lora_rank), which builds no fused qkv and so carries no role.
+# `gate_up_proj` has a second way in: a checkpoint that stores it already fused
+# (GLM-4) carries NO role. `shard_tensor` then splits it into its gate and up
+# halves and slices each by the role rule (`_TP_FUSED_GATE_UP_SUFFIX`);
+# `FusedGateUpFromTheCheckpointTest` below pins that.
 _COVERED_BY_FUSE_ROLE = {
     "k_proj": "k",
     "v_proj": "v",
@@ -259,6 +263,75 @@ class GlmGeometryTest(unittest.TestCase):
         wrong = torch.zeros(64 * (192 + 64) * 2, 2048)   # twice what geometry says
         with self.assertRaises(RuntimeError):
             shard_tensor("layers.0.self_attn.q_b_proj.weight", None, wrong, tp)
+
+
+class FusedGateUpFromTheCheckpointTest(unittest.TestCase):
+    """GLM-4 stores `mlp.gate_up_proj.weight` already fused, rows [gate; up], so it reaches
+    `shard_tensor` with no fuse role. With no rule the whole tensor met a parameter
+    half its size at TP=2: the sharded walk refused the load, the other walks dropped it."""
+
+    KEY = "layers.0.mlp.gate_up_proj.weight"
+
+    @staticmethod
+    def _tp(world: int, rank: int):
+        import types
+        from unittest import mock
+        from tnd.config import tp_shard_dims
+        cfg = types.SimpleNamespace(
+            hidden_size=32, num_attention_heads=4, num_key_value_heads=2, head_dim=8,
+            intermediate_size=12, vocab_size=64)
+        env = {"TND_TP_WORLD_SIZE": str(world), "TND_TP_RANK": str(rank)}
+        with mock.patch.dict(os.environ, env):
+            return tp_shard_dims(cfg)
+
+    @staticmethod
+    def _fused(inter: int = 12, hidden: int = 4):
+        """Row r of the gate half holds r, row r of the up half holds 100 + r."""
+        import torch
+        gate = torch.arange(inter, dtype=torch.float32)[:, None].expand(-1, hidden)
+        return torch.cat([gate, gate + 100.0], dim=0).clone()
+
+    def test_each_rank_gets_its_gate_rows_then_its_up_rows(self):
+        import torch
+        from tnd.model_loader import shard_tensor, tp_shard_axis
+        w = self._fused()
+        self.assertEqual(0, tp_shard_axis(self.KEY, None))
+        for world in (2, 4):
+            local = 12 // world
+            for rank in range(world):
+                tp = self._tp(world, rank)
+                self.assertEqual(local, tp.intermediate_size)
+                out = shard_tensor(self.KEY, None, w, tp)
+                self.assertEqual((2 * local, 4), tuple(out.shape))
+                rows = list(range(rank * local, (rank + 1) * local))
+                self.assertEqual(rows + [100 + r for r in rows], out[:, 0].tolist(),
+                                 f"world {world} rank {rank}")
+
+    def test_it_equals_slicing_the_two_halves_by_their_roles(self):
+        """The same rows a checkpoint with separate gate_proj / up_proj gives after fusion."""
+        import torch
+        from tnd.model_loader import shard_tensor
+        w = self._fused()
+        gate, up = w.chunk(2, dim=0)
+        tp = self._tp(2, 1)
+        want = torch.cat([shard_tensor(self.KEY, "gate", gate, tp),
+                          shard_tensor(self.KEY, "up", up, tp)], dim=0)
+        self.assertTrue(torch.equal(want, shard_tensor(self.KEY, None, w, tp)))
+
+    def test_one_rank_returns_the_tensor_unchanged(self):
+        from tnd.model_loader import shard_tensor
+        w = self._fused()
+        self.assertIs(w, shard_tensor(self.KEY, None, w, None))
+
+    def test_a_tensor_the_geometry_does_not_describe_is_refused(self):
+        import torch
+        from tnd.model_loader import shard_tensor
+        tp = self._tp(2, 0)
+        for bad in (torch.zeros(2 * 12 + 1, 4),     # odd rows: no two halves
+                    torch.zeros(2 * 16, 4),         # halves of 16 rows, the config says 12
+                    torch.zeros(3, 2 * 12, 4)):     # stacked experts are not a Linear weight
+            with self.assertRaises(RuntimeError):
+                shard_tensor(self.KEY, None, bad, tp)
 
 
 if __name__ == "__main__":

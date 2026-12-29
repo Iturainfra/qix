@@ -996,6 +996,18 @@ set(HTTPLIB_REQUIRE_OPENSSL OFF CACHE BOOL "" FORCE)
 set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "")
 
 FetchContent_MakeAvailable(abseil-cpp xxHash tokenizers-cpp xgrammar json)
+# tokenizers-cpp v0.1.0 and its bundled sentencepiece omit <cstdint> in
+# tokenizers_cpp.h (int32_t) and sentencepiece_processor.h (uint32_t), which
+# GCC 16 / libstdc++ 16 no longer expose transitively.
+foreach(_tnd_cstdint_target sentencepiece-static tokenizer_cpp_objs)
+    if(TARGET ${_tnd_cstdint_target})
+        if(MSVC)
+            target_compile_options(${_tnd_cstdint_target} PRIVATE /FIcstdint)
+        else()
+            target_compile_options(${_tnd_cstdint_target} PRIVATE -include cstdint)
+        endif()
+    endif()
+endforeach()
 # cpp-httplib and minja are header-only; populate for the include path only.
 FetchContent_GetProperties(httplib)
 if(NOT httplib_POPULATED)
@@ -1027,6 +1039,37 @@ target_include_directories(tnd_httplib INTERFACE ${httplib_SOURCE_DIR})
 target_compile_definitions(tnd_httplib INTERFACE
     CPPHTTPLIB_USE_POLL
     CPPHTTPLIB_LISTEN_BACKLOG=4096)
+# TND_HTTP_TLS: TLS on the public HTTP listener (--ssl-certfile, --ssl-keyfile;
+# csrc/server/client_socket.h ClientSocketTlsServer). ON by default when
+# OpenSSL 3 is found; cpp-httplib 0.18.3 needs OpenSSL 3.0 or later. Without
+# OpenSSL the build still succeeds and both servers refuse --ssl-certfile at
+# start with a plain message. Every httplib user gets the same define through
+# this target, so no binary mixes the two builds of the header.
+# HTTPLIB_REQUIRE_OPENSSL stays OFF (above): the decision is made here.
+option(TND_HTTP_TLS "TLS on the public HTTP listener (needs OpenSSL 3)" ON)
+# TND_REQUIRE_HTTP_TLS: a shipping build (debian/rules, the engine wheel job)
+# stops at configure when OpenSSL 3 is not found, so no package ships with TLS
+# silently off. OFF by default, so a developer build without OpenSSL still works.
+option(TND_REQUIRE_HTTP_TLS "Stop the configure when TLS cannot be built" OFF)
+set(TND_HTTP_TLS_ACTIVE OFF)
+if(TND_HTTP_TLS)
+    find_package(OpenSSL 3.0 QUIET)
+    if(OpenSSL_FOUND)
+        target_compile_definitions(tnd_httplib INTERFACE CPPHTTPLIB_OPENSSL_SUPPORT)
+        target_link_libraries(tnd_httplib INTERFACE OpenSSL::SSL OpenSSL::Crypto)
+        set(TND_HTTP_TLS_ACTIVE ON)
+        message(STATUS "HTTP TLS: ON (OpenSSL ${OPENSSL_VERSION})")
+    elseif(TND_REQUIRE_HTTP_TLS)
+        message(FATAL_ERROR "HTTP TLS: TND_REQUIRE_HTTP_TLS is ON but no OpenSSL 3 was found "
+                            "(install libssl-dev, or openssl3-devel on manylinux_2_28)")
+    else()
+        message(STATUS "HTTP TLS: OFF (no OpenSSL 3 found; --ssl-certfile is refused at start)")
+    endif()
+elseif(TND_REQUIRE_HTTP_TLS)
+    message(FATAL_ERROR "HTTP TLS: TND_REQUIRE_HTTP_TLS is ON but TND_HTTP_TLS is OFF")
+else()
+    message(STATUS "HTTP TLS: OFF (TND_HTTP_TLS=OFF)")
+endif()
 FetchContent_GetProperties(minja)
 if(NOT minja_POPULATED)
     FetchContent_Populate(minja)
@@ -1088,6 +1131,7 @@ set(TND_PAGED_CORE_SOURCES
     csrc/core/prefix_hash_map.cpp
     csrc/core/block_manager.cpp
     csrc/core/spec_proposer.cpp
+    csrc/core/spec_budget.cpp
     csrc/core/scheduler_core.cpp
     csrc/core/batch_assembler.cpp
     # CUDA-graph planner
@@ -1835,6 +1879,7 @@ add_library(tnd_server_core STATIC
     csrc/server/autotune.cpp
     csrc/server/nb_log.cpp
     csrc/server/prom_render.cpp
+    csrc/server/kv_events.cpp
     csrc/server/harmony_stream.cpp
     csrc/server/tool_calls.cpp
     csrc/server/sleep_control.cpp
@@ -1851,7 +1896,8 @@ tnd_pin_cxx11_abi(tnd_server_core)
 # host-only engine directly. Defined unconditionally (outside the pybind guard)
 # so the gtest suite can drive it with a stub forward callback.
 # Design: docs/design/cpp_openai_server.md §4.3–4.5.
-add_library(tnd_server_engine STATIC
+# One source list: tnd_server_engine_testing below compiles the same files.
+set(TND_SERVER_ENGINE_SOURCES
     csrc/server/serve_loop.cpp
     # Structured output: the process-wide XGrammar compiler. Here,
     # not in tnd_server_core, because it needs xgrammar (through tnd_paged_core).
@@ -1860,7 +1906,11 @@ add_library(tnd_server_engine STATIC
     # compile lanes (short, long) that decide which compile runs next.
     csrc/server/grammar_cost.cpp
     csrc/server/grammar_compile_lanes.cpp
+    # A plugin's work-budget table (tnd/plugin/work_budget.h) bound to the
+    # compile gate; nothing is installed with no such plugin.
+    csrc/server/work_budget_binding.cpp
 )
+add_library(tnd_server_engine STATIC ${TND_SERVER_ENGINE_SOURCES})
 target_include_directories(tnd_server_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(tnd_server_engine PUBLIC tnd_paged_core tnd_server_core)
 tnd_pin_cxx11_abi(tnd_server_engine)
@@ -1995,6 +2045,7 @@ if(TND_BUILD_TESTS)
         tests/test_free_block_list.cpp
         tests/test_prefix_hash_map.cpp
         tests/test_block_manager.cpp
+        tests/test_block_manager_kv_events.cpp
         tests/test_kv_eviction_lrfu.cpp
         tests/test_kv_admission.cpp
         tests/test_kv_host_tier.cpp
@@ -2003,6 +2054,7 @@ if(TND_BUILD_TESTS)
         tests/test_scheduler_spec_fold.cpp
         tests/test_scheduler_spec_overlap.cpp
         tests/test_spec_proposer.cpp
+        tests/test_spec_budget.cpp
         tests/bench_scheduler_step.cpp
         tests/test_batch_assembler_async_spec.cpp
         tests/test_serve_loop_async_spec.cpp
@@ -2024,6 +2076,7 @@ if(TND_BUILD_TESTS)
         tests/test_server_autotune.cpp
         tests/test_server_nb_log.cpp
         tests/test_server_prom_render.cpp
+        tests/test_server_kv_events.cpp
         tests/test_server_engine_metrics_loop.cpp
         tests/test_server_http_metrics.cpp
         tests/test_server_request_id.cpp
@@ -2141,10 +2194,11 @@ if(TND_BUILD_TESTS)
     # The plugin host's tests and their fixture plugins (tests/plugins/fixture_plugin.c,
     # one C99 source built once per mode).
     set(TND_TEST_PLUGIN_DIR ${CMAKE_CURRENT_BINARY_DIR}/test_plugins)
-    foreach(_fx KERNELS ABI2 MS_OK MS_DENY INIT_FAIL ALLOC_A ALLOC_B EVERY_KIND
+    foreach(_fx KERNELS ABI2 MS_OK MS_DENY INIT_FAIL ALLOC_A ALLOC_B EVERY_KIND EV_POST
             BAD_VERSION BUILTIN_NAME SMALL_TABLE MS_NO_OPEN WIDE_STRIDE
             ADM_BAD_STAGE ADM_ID_A ADM_ID_B ADM_ID_C ADM_QUOTA ADM_QUOTA_B WORKSPACE EV_NO_PERIOD
-            CHAN EV_BLOCK EV_FAIL_CLOSED)
+            ADM_QUOTA_WB ADM_QUOTA_WB_BAD ADM_ID_WB ADM_QUOTA_V10
+            CHAN EV_BLOCK EV_FAIL_CLOSED GATE)
         string(TOLOWER ${_fx} _fx_lower)
         add_library(tnd_fx_${_fx_lower} MODULE tests/plugins/fixture_plugin.c)
         target_compile_definitions(tnd_fx_${_fx_lower} PRIVATE FX_${_fx})
@@ -2153,6 +2207,8 @@ if(TND_BUILD_TESTS)
             C_EXTENSIONS OFF C_VISIBILITY_PRESET hidden PREFIX "lib" LIBRARY_OUTPUT_DIRECTORY ${TND_TEST_PLUGIN_DIR})
         target_compile_options(tnd_fx_${_fx_lower} PRIVATE -Wall -Wextra -pedantic -Werror
             -Wno-unused-const-variable -Wno-unused-function)
+        # FX_GATE looks up an engine symbol with dlsym (the re-entrant call check).
+        target_link_libraries(tnd_fx_${_fx_lower} PRIVATE ${CMAKE_DL_LIBS})
         add_dependencies(tnd_paged_core_tests tnd_fx_${_fx_lower})
     endforeach()
     target_sources(tnd_paged_core_tests PRIVATE tests/test_plugin_host.cpp)
@@ -2197,6 +2253,26 @@ if(TND_BUILD_TESTS)
     target_include_directories(tnd_convoy_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     tnd_pin_cxx11_abi(tnd_convoy_tests)
     gtest_discover_tests(tnd_convoy_tests DISCOVERY_MODE PRE_TEST)
+
+    # TEST-ONLY: the ServeLoop sources recompiled with TND_TESTING, the same
+    # switch tnd_server_http_testing uses, so ServeLoop calls the fault hook
+    #. Production tnd_server_engine has no hook code.
+    add_library(tnd_server_engine_testing STATIC ${TND_SERVER_ENGINE_SOURCES})
+    target_include_directories(tnd_server_engine_testing PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_definitions(tnd_server_engine_testing PUBLIC TND_TESTING)
+    target_link_libraries(tnd_server_engine_testing PUBLIC tnd_paged_core tnd_server_core)
+    tnd_pin_cxx11_abi(tnd_server_engine_testing)
+
+    # 2-rank CPU rank-failure fault-injection rig: SIGKILL process
+    # groups at between_steps / before_exchange / in_prefill / rank 0, SIGSTOP
+    # detection, and FaultTcpProxy drop/delay. GPU-free POSIX host rig.
+    add_executable(tnd_fault_tests
+        tests/fault/test_fault_injectors.cpp
+    )
+    target_link_libraries(tnd_fault_tests PRIVATE tnd_paged_core tnd_server_core tnd_server_engine_testing GTest::gtest_main)
+    target_include_directories(tnd_fault_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    tnd_pin_cxx11_abi(tnd_fault_tests)
+    gtest_discover_tests(tnd_fault_tests DISCOVERY_MODE PRE_TEST)
 
     # TP Phase 0 rank-0 control-plane host rig (plan-tp-phase0-dense T4): frame
     # round-trip over TCP loopback, missing-rank loud abort naming the rank,
@@ -2814,6 +2890,20 @@ endif()
 set(CPACK_OUTPUT_FILE_PREFIX "${CMAKE_BINARY_DIR}")
 
 include(CPack)
+
+# =========================================================================
+# Metal backend and the native engine (macOS only, off by default)
+# =========================================================================
+option(TND_ENABLE_METAL "Build the Metal backend and qix-engine (macOS only)" OFF)
+if(TND_ENABLE_METAL)
+    if(NOT APPLE)
+        message(FATAL_ERROR "TND_ENABLE_METAL=ON needs macOS")
+    endif()
+    add_subdirectory(csrc/metal)
+    if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/csrc/engine/CMakeLists.txt)
+        add_subdirectory(csrc/engine)
+    endif()
+endif()
 
 # =========================================================================
 # Summary

@@ -1,5 +1,7 @@
 """Configuration dataclasses for the paged attention engine."""
 
+import contextlib
+import contextvars
 import functools
 import logging
 import math
@@ -101,6 +103,97 @@ def mtp_under_ep_refusal(entry: str, mtp_on: bool, ep_world: int, built: bool,
     return None
 
 
+_V41_SPEC_VERIFY_NO_CALLER = (
+    "the ratio-2 compressor pend rollback (`V41ServeModel.commit_verify_accepted`) has no "
+    "serving caller: after a partial accept the rejected draft tokens stay in the pending "
+    "rows and the next tokens are wrong (tests/test_v41_verify_paged.py shows the divergence)")
+
+
+def v41_spec_verify_decision() -> tuple[bool, str]:
+    """``(on, reason)``: whether `V41ServeModel` accepts speculative verify rows (DSpark plan
+    D2, PR #1417). Read once when the model is built, never per step.
+
+    Always off in serving: the pend rollback has no serving caller. ``TND_V41_SPEC_VERIFY=1``
+    is refused at start with ``ValueError`` rather than served wrong; ``0`` or unset keeps
+    develop's refusal of verify rows. The verify forward itself is a library path
+    (`V41PagedRunner.enable_spec_verify`) for the CPU oracle tests and
+    ``benchmarks/bench_v41_spec_verify.py``. It flips to a measured rule once
+    ``model_runner`` calls ``commit_verify_accepted`` after every accept and the per-row host
+    reads (``.tolist()``, ``int()``) leave the step."""
+    raw = os.environ.get("TND_V41_SPEC_VERIFY", "").strip()
+    if raw not in ("", "0", "1"):
+        raise ValueError(f"TND_V41_SPEC_VERIFY={raw!r}; expected '0' or '1'")
+    if raw == "1":
+        raise ValueError(f"TND_V41_SPEC_VERIFY=1 is refused: {_V41_SPEC_VERIFY_NO_CALLER}. "
+                         "Unset it to serve DeepSeek-V4.1 without speculative verify rows")
+    return False, f"off: {_V41_SPEC_VERIFY_NO_CALLER}"
+
+
+def v41_dspark_decision() -> tuple[bool, str]:
+    """``(on, reason)``: whether `V41Model` builds the DSpark draft stages (``mtp.*``) when
+    the caller passes no ``load_dspark`` (DSpark plan D3, PR #1418). The serve loader
+    (`load_v41_for_serving`) reads it once, before the fit check and before any weight.
+
+    Off: no serving caller drafts with the stages, and the launcher's fit check
+    (``serve._v41_rank_budget``) does not pass ``rank_budget(dspark=True)``, so their 8.56 GB
+    per rank (V4.1-Flash at EP8, `rank_weight_bytes(dspark=True)`) would come out of the KV pool
+    unpriced. ``TND_DSPARK=1`` is refused with ``ValueError``; a library caller passes
+    ``load_dspark=True``."""
+    raw = os.environ.get("TND_DSPARK", "").strip()
+    if raw not in ("", "0", "1"):
+        raise ValueError(f"TND_DSPARK={raw!r}; expected '0' or '1'")
+    why = ("no serving caller drafts with DSpark, and the serve fit check does not count the "
+           "draft stages' 8.56 GB per rank")
+    if raw == "1":
+        raise ValueError(f"TND_DSPARK=1 is refused: {why}. Unset it; a library caller passes "
+                         "V41Model(load_dspark=True)")
+    return False, f"off: {why}"
+
+
+def dspark_flashinfer_accept_decision() -> tuple[bool, str]:
+    """``(on, reason)``: whether `tnd.spec_accept.accept_speculative_batch` tries FlashInfer's
+    ``chain_speculative_sampling`` when the caller passes no ``use_flashinfer`` (DSpark plan
+    D4, PR #1418). Read once per process (`tnd.spec_accept`), never per step.
+
+    ``TND_DSPARK_FLASHINFER_ACCEPT`` (``0``/``1``) is the explicit A/B override. Otherwise
+    off: no serving caller runs the acceptance, and FlashInfer's chain accept against the
+    torch road is UNMEASURED (a B200 A/B of accept ms per step would flip it)."""
+    raw = os.environ.get("TND_DSPARK_FLASHINFER_ACCEPT", "").strip()
+    if raw not in ("", "0", "1"):
+        raise ValueError(f"TND_DSPARK_FLASHINFER_ACCEPT={raw!r}; expected '0' or '1'")
+    if raw:
+        return raw == "1", "TND_DSPARK_FLASHINFER_ACCEPT (explicit A/B override)"
+    return False, ("off: no serving caller; FlashInfer chain accept against the torch road "
+                   "is UNMEASURED")
+
+
+_V41_SPEC_MAX_K_FLOOR_UNMEASURED = 5
+"""Smallest draft length the pend shadow is sized for when the checkpoint's
+``dspark_block_size`` is smaller (PR #1417). UNMEASURED: no acceptance-length
+measurement on V4.1 sets it; a DSpark or n-gram acceptance histogram would."""
+
+
+def v41_spec_max_k_decision(dspark_block_size: int) -> tuple[int, str]:
+    """``(max_k, reason)``: the longest draft the V4.1 pend shadow is sized for when the caller
+    gives no ``max_gamma`` (`V41PagedRunner.alloc_pend_shadow`). Read once per runner.
+
+    ``TND_V41_SPEC_MAX_K`` (a non-negative integer) is the explicit A/B override. Otherwise the
+    checkpoint's ``dspark_block_size``, at least ``_V41_SPEC_MAX_K_FLOOR_UNMEASURED``."""
+    raw = os.environ.get("TND_V41_SPEC_MAX_K", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+        except ValueError:
+            raise ValueError(f"TND_V41_SPEC_MAX_K={raw!r}; expected a non-negative integer") from None
+        if val < 0:
+            raise ValueError(f"TND_V41_SPEC_MAX_K={val} must be non-negative")
+        return val, "TND_V41_SPEC_MAX_K (explicit A/B override)"
+    k = max(int(dspark_block_size or 0), _V41_SPEC_MAX_K_FLOOR_UNMEASURED)
+    return k, (f"dspark_block_size {int(dspark_block_size or 0)}, at least "
+               f"{_V41_SPEC_MAX_K_FLOOR_UNMEASURED} (UNMEASURED floor: an acceptance-length "
+               f"histogram on V4.1 would set it)")
+
+
 _OVERLAP_DECODE_PRIORITY_DEFAULT = "0"
 """Default value of ``TND_OVERLAP_DECODE_PRIORITY``. In the L1-C MIXED-step
 overlap path the decode graph can replay on a dedicated CUDA stream at HIGH
@@ -159,10 +252,29 @@ def ep_rank() -> int:
     return int(os.environ.get("TND_EP_RANK", _EP_RANK_DEFAULT))
 
 
+_EP_SHARD_SCOPE: contextvars.ContextVar = contextvars.ContextVar(
+    "tnd_ep_shard_scope", default=None)     # (world, rank) while `ep_shard_scope` is open
+
+
+@contextlib.contextmanager
+def ep_shard_scope(world: int, rank: int):
+    """Inside the block `ep_expert_shard` answers for ``(world, rank)`` instead of the
+    environment, in the calling thread only. For a module whose experts shard differently
+    from the process: the DSpark draft stages hold every expert on every EP rank
+    (`tnd.models.deepseek_v41_dspark`), ``ep_shard_scope(1, 0)``. ``os.environ`` is not
+    written, so another thread and a child process still read the process's own shard."""
+    token = _EP_SHARD_SCOPE.set((int(world), int(rank)))
+    try:
+        yield
+    finally:
+        _EP_SHARD_SCOPE.reset(token)
+
+
 def ep_expert_shard(n_routed_experts: int) -> tuple[int, int, int]:
     """Resolve the EP expert shard ``(world, rank, n_local)`` for one MoE layer.
 
-    Deduced purely from ``TND_EP_WORLD_SIZE`` / ``TND_EP_RANK`` and the model's
+    Deduced purely from ``TND_EP_WORLD_SIZE`` / ``TND_EP_RANK`` (or an open
+    `ep_shard_scope`) and the model's
     expert count (deduce, don't store); the global offset of the local shard is
     ``rank * n_local``. ``world=1`` (the default) yields
     ``(1, 0, n_routed_experts)`` — the full expert set, today's behavior.
@@ -170,8 +282,8 @@ def ep_expert_shard(n_routed_experts: int) -> tuple[int, int, int]:
     Aborts loudly on any misconfiguration — a partial shard never runs
     (``E % N != 0``), and neither does an out-of-range rank or world < 1.
     """
-    world = ep_world_size()
-    rank = ep_rank()
+    scope = _EP_SHARD_SCOPE.get()
+    world, rank = (ep_world_size(), ep_rank()) if scope is None else scope
     if world < 1:
         raise RuntimeError(
             f"TND_EP_WORLD_SIZE={world} is invalid: must be >= 1."
@@ -419,6 +531,34 @@ def expert_act_fp8_decision() -> tuple[bool, str]:
     if raw:
         return raw == "1", f"TND_MOE_ACT_FP8={raw} (explicit A/B override)"
     return _auto_expert_act_fp8()
+
+
+@functools.lru_cache(maxsize=1)
+def v4_flashmla_fp8_out_decision() -> tuple[bool, str]:
+    """Whether FlashMLA's V4 sparse prefill writes `wo_a`'s FP8 input itself, and why.
+
+    On: the head-64 kernel's fp8 epilogue (``sparse_prefill(rope_fp8=)``) de-rotates dims
+    448..511, quantises O to e4m3 with E8M0 scales, and the o path skips `heads_rope_fp8_dg`.
+    Off: the kernel writes bf16 O and `heads_rope_fp8_dg` runs after it. The caller
+    (`V4Attention._o_fp8_rope`) also needs an op built with the epilogue, the DeepGEMM `wo_a`
+    route, all 64 heads on the rank and known row positions.
+
+    1. A set ``TND_V4_FLASHMLA_FP8_OUT`` wins: ``1`` is on, any other value off.
+    2. Otherwise off, which is develop's behaviour. No run has timed either epilogue version
+       (v2 in warpgroup 0, v3 on warps 10-11) against bf16 O + `heads_rope_fp8_dg`.
+
+    Read once per process (cached) and logged once, so no prefill call reads the environment.
+    """
+    raw = os.environ.get("TND_V4_FLASHMLA_FP8_OUT", "")
+    if raw:
+        on, reason = raw == "1", f"TND_V4_FLASHMLA_FP8_OUT={raw} (explicit A/B override)"
+    else:
+        on, reason = False, (
+            "auto: off, develop's default. UNMEASURED: V4 prompt time with the FlashMLA fp8 "
+            "epilogue against bf16 O + heads_rope_fp8_dg on B200/B300 over the prefill matrix"
+        )
+    logger.info("V4 FlashMLA fp8 epilogue: %s (%s)", "on" if on else "off", reason)
+    return on, reason
 
 
 def expert_fp8_resident() -> bool:
@@ -809,6 +949,143 @@ def v4_tp_shard(config) -> Optional[V4TpShard]:
         index_head_lo=rank * (idx_heads // world) if idx_by_head else 0,
         index_head_dim=idx_dim,
     )
+
+
+# ---- DeepSeek-V4.1 hot-path decisions --------------------------------------------------
+# Each returns ``(value, reason)``. A set environment variable is the A/B override. Without
+# one, the GPU or the model decides; a case with no measurement keeps develop's path and its
+# reason says UNMEASURED. The runner (`deepseek_v41_paged.V41PagedRunner`) calls each once at
+# construction and logs the value and the reason; nothing here is read per step.
+
+_V41_SELECT_ENV = "TND_V41_SELECT_MB"
+_V41_SELECT_B200_MIB = 4096
+"""The chunk-road selection budget measured on 4x B200 (sm_100), PR #1407, 2026-12-28.
+With it, ``tnd-serve --max-prefill-tokens 4096`` starts (the start-up memory probe ran out of
+GPU memory without it) and served +9 to +19 % total tok/s per GPU at 16-64 users against
+2,048-token slices (short runs, not the full matrix). It holds the largest table a recorded
+chunk graph builds (8,192 queries x 32,768 entries x 12 bytes = 3.2 GB), so a captured step
+does not split. It also lowers the probe's peak: the KV pool at the default 2,048-token
+slices grew from 1,753 to 5,077 blocks per rank on that box."""
+
+
+def v41_select_budget_decision(capability) -> tuple[int, str]:
+    """Bytes of index scores and masks `V41PagedRunner._select_chunk` holds at once for one
+    prompt slice, and why. ``0`` builds the whole table in one go (develop's behaviour).
+
+    ``capability`` is the device's ``(major, minor)``, or None without CUDA.
+
+    Order of rules:
+      1. ``TND_V41_SELECT_MB`` set to a size in MiB: that size (A/B override; 0 never splits).
+      2. sm_100 (B200): ``_V41_SELECT_B200_MIB``, the measured value.
+      3. Any other device: the whole table, as develop. UNMEASURED there: a start-up with
+         slices above 2,048 tokens and the KV pool the split sizes.
+    """
+    raw = os.environ.get(_V41_SELECT_ENV, "").strip()
+    if raw:
+        if not raw.isdigit():
+            raise ValueError(f"{_V41_SELECT_ENV}={raw!r} is not a size in MiB")
+        return int(raw) * 2 ** 20, f"{_V41_SELECT_ENV}={raw} (explicit A/B override)"
+    cap = tuple(capability) if capability is not None else None
+    if cap == (10, 0):
+        return _V41_SELECT_B200_MIB * 2 ** 20, (
+            f"auto: sm_100; {_V41_SELECT_B200_MIB} MiB measured on 4x B200, PR #1407, 2026-12-28: "
+            "starts with 4,096-token slices, +9 to +19 % tok/s/GPU at 16-64 users (short runs); "
+            "KV pool at 2,048-token slices 1,753 -> 5,077 blocks/rank; full matrix UNMEASURED")
+    where = "no CUDA device" if cap is None else f"sm_{cap[0]}{cap[1]}"
+    return 0, (f"auto: whole table (develop) on {where}; UNMEASURED: a start-up with slices "
+               "above 2,048 tokens and the KV pool the split sizes on this GPU")
+
+
+def _v41_switch_decision(env: str, unmeasured: str, environ=None) -> tuple[bool, str]:
+    """An on/off V4.1 path with no measurement behind it: ``env`` set to ``0``/``1`` wins
+    (A/B override); unset or empty keeps develop's path (off), and the reason names the
+    measurement that would turn it on. Any other value is refused."""
+    raw = (os.environ if environ is None else environ).get(env, "").strip()
+    if raw:
+        if raw not in ("0", "1"):
+            raise ValueError(f"{env}={raw!r}; expected '0' or '1'")
+        return raw == "1", f"{env}={raw} (explicit A/B override)"
+    return False, f"auto: off (develop's path); UNMEASURED: {unmeasured}"
+
+
+def v41_kv_fp4_decision(environ=None) -> tuple[bool, str]:
+    """Whether V4.1's compressed-KV and index-key arenas store packed FP4 (FP4_E4M3 entries,
+    MXFP4 keys; `deepseek_v41_fp4_kv`), and why. Off: bf16 arenas, as develop. The 3.32x
+    capacity of PR #1419 (890 against 3,200 B/token) is CPU arithmetic."""
+    return _v41_switch_decision(
+        "TND_V41_KV_FP4",
+        "tokens/s and accuracy of packed FP4 arenas on a GPU (PR #1419 measured bytes on CPU only)",
+        environ)
+
+
+def v41_one_forward_nosync_decision(environ=None) -> tuple[bool, str]:
+    """Whether a one-forward step (``TND_V41_ONE_FORWARD=1``) takes the no-host-read road
+    of PR #1419 (`V41PagedRunner._pass_packed`), and why. Off: each group's indexer width
+    is its own longest row (develop). On: every group takes the step's longest row, and a
+    short-prompt or reference-road decode row picks entries with `_topk_entries`, which
+    breaks -inf ties over the padded width where develop breaks them over the row's entries."""
+    return _v41_switch_decision(
+        "TND_V41_ONE_FORWARD_NOSYNC",
+        "step time on a GPU, and greedy parity where the padded top-k breaks ties differently",
+        environ)
+
+
+# PR #1420's six V4.1 parity paths. Each one was CPU-tested and
+# none was measured on a GPU, so each keeps develop's path until a GPU A/B turns it on.
+def v41_fuse_dense_decision(environ=None) -> tuple[bool, str]:
+    """Whether V4.1 attention runs ``wq_a | wkv`` (and, on an index source layer,
+    ``wq_b | indexer.wq_b``) as one joined GEMM (D3), and why. Read once per `V41Model`."""
+    return _v41_switch_decision(
+        "TND_V41_FUSE_DENSE",
+        "tokens/s with the joined GEMMs against the separate ones on a GPU (PR #1420: CPU parity only)",
+        environ)
+
+
+def v41_glue_fused_decision(environ=None) -> tuple[bool, str]:
+    """Whether the V4.1 paged runner builds its entry flat ids and window index lists with
+    one Triton launch each (`kernels/v41_decode_glue_triton.py`, D2-rem and C3) instead of the
+    torch chain, and why. Read once per `V41PagedRunner`."""
+    return _v41_switch_decision(
+        "TND_V41_GLUE_FUSED",
+        "decode step time with the two glue kernels on a GPU (PR #1420: interpreter parity only)",
+        environ)
+
+
+def v41_mhc_onepass_decision(environ=None) -> tuple[bool, str]:
+    """Whether V4.1's mHC step at width 5,120 runs 5 splits of 1,024 columns and the one-pass
+    reduce (`v4_mhc_fused._hc_reduce_norm_onepass_5_kernel`, C1), and why. V4's width 4,096
+    never takes it. Read once per `V41PagedRunner`."""
+    return _v41_switch_decision(
+        "TND_V41_MHC_ONEPASS",
+        "mHC kernel time at width 5,120 against 10 x 512 on a GPU (PR #1420: CPU twin only)",
+        environ)
+
+
+def v41_engram_overlap_decision(environ=None) -> tuple[bool, str]:
+    """Whether each Engram layer's row exchange is issued one layer early on a side stream
+    (`EngramExchange.launch_async`, D1), and why. Read once per `V41PagedRunner`."""
+    return _v41_switch_decision(
+        "TND_V41_ENGRAM_OVERLAP",
+        "step time on 4x B200 with the exchange overlapped (PR #1420: CPU lockstep only)",
+        environ)
+
+
+def v41_prefill_cand_first_decision(environ=None) -> tuple[bool, str]:
+    """Whether a candidate-reading V4.1 indexer scores only its candidate entries on a prompt
+    and why. Read once per `V41PagedRunner`."""
+    return _v41_switch_decision(
+        "TND_V41_PREFILL_CAND_FIRST",
+        "prompt time on a GPU where candidates are fewer than the entries (PR #1420: CPU parity only)",
+        environ)
+
+
+def v41_a2a_skip_sanitize_decision(environ=None) -> tuple[bool, str]:
+    """Whether the MoE all-to-all dispatch asks FlashInfer to skip its expert-id check,
+    when the installed `MoeAlltoAll.dispatch` takes such an argument (D1), and why."""
+    return _v41_switch_decision(
+        "TND_V41_A2A_SKIP_SANITIZE",
+        "dispatch time on a multi-GPU node with a FlashInfer build that exposes the argument",
+        environ)
 
 
 def tp_width_blocker(num_heads: int, num_kv_heads: int, intermediate: int, world: int) -> str:
@@ -1378,6 +1655,61 @@ def _prompt_graph_reserve_bytes(max_blocks_per_seq: int, max_num_batched_tokens:
             + _AUTO_ACTIVATION_HEADROOM_BYTES)
 
 
+_V41_GRAPH_BUDGET_FRAC_UNMEASURED = 0.10
+"""Share of DeepSeek-V4.1's KV pool bytes that the auto decode-graph context ladder may hold.
+UNMEASURED: PR #1416 (2026-12-28) chose it from CPU arithmetic only. A B200 and B300 sweep of
+``benchmarks/bench_v41_graph_ctx.py`` (decode ms/step and KV slots per rank) would set it."""
+
+
+def v41_graph_ctx_decision() -> tuple[str, str]:
+    """How DeepSeek-V4.1's decode-graph context buckets are chosen, and why.
+
+    ``"fixed"``: develop's list ``4096,8192,16384,32768``, or an explicit
+    ``TND_V41_GRAPH_CTX`` list. Past the largest bucket a decode step runs eager.
+    ``"auto"``: power-of-2 buckets past 32,768, bounded by the KV pool
+    (`deepseek_v41_graphs.auto_ctx_buckets`). Only ``TND_V41_GRAPH_CTX=auto`` selects it."""
+    raw = os.environ.get("TND_V41_GRAPH_CTX")
+    if raw is not None and raw.strip().lower() == "auto":
+        return "auto", "TND_V41_GRAPH_CTX=auto (explicit A/B override)"
+    if raw is not None:
+        return "fixed", f"TND_V41_GRAPH_CTX={raw} (explicit A/B override)"
+    return "fixed", ("UNMEASURED: the auto ladder past 32,768 tokens has CPU tests only (PR #1416, "
+                     "2026-12-28); a B200/B300 A/B of decode ms/step at >32k contexts against "
+                     "4096..32768 (bench_v41_graph_ctx.py, full matrix) would flip it")
+
+
+def v41_graph_budget_frac_decision() -> tuple[float, str]:
+    """The share of the KV pool bytes the auto ladder's decode-graph pool may take, and why.
+
+    A set ``TND_V41_GRAPH_BUDGET_FRAC`` wins; it must be a float in ``(0, 1]``."""
+    raw = os.environ.get("TND_V41_GRAPH_BUDGET_FRAC", "").strip()
+    if raw:
+        try:
+            frac = float(raw)
+        except ValueError as exc:
+            raise ValueError(f"TND_V41_GRAPH_BUDGET_FRAC={raw!r}; expected a float in (0, 1]") from exc
+        if not math.isfinite(frac) or frac <= 0.0 or frac > 1.0:
+            raise ValueError(f"TND_V41_GRAPH_BUDGET_FRAC={raw!r}; expected a float in (0, 1]")
+        return frac, f"TND_V41_GRAPH_BUDGET_FRAC={raw} (explicit A/B override)"
+    return _V41_GRAPH_BUDGET_FRAC_UNMEASURED, (
+        f"UNMEASURED: {_V41_GRAPH_BUDGET_FRAC_UNMEASURED} of the KV pool is PR #1416's CPU-arithmetic "
+        "choice (2026-12-28); a B200/B300 sweep of graph pool against KV slots would set it")
+
+
+def v41_graph_planner_decision() -> tuple[bool, str]:
+    """Whether DeepSeek-V4.1's decode and chunk graph banks register with the C++ GraphPlanner
+    (`tnd.graph_family.PlannerHost`), and why. A set ``TND_V41_GRAPH_PLANNER`` (``0`` or ``1``)
+    wins. Read once at load, never per step."""
+    raw = os.environ.get("TND_V41_GRAPH_PLANNER", "")
+    if raw:
+        if raw not in ("0", "1"):
+            raise ValueError(f"TND_V41_GRAPH_PLANNER={raw!r}; expected '0' or '1'")
+        return raw == "1", f"TND_V41_GRAPH_PLANNER={raw} (explicit A/B override)"
+    return False, ("UNMEASURED: V4.1 decode through the GraphPlanner has CPU tests only (PR #1416, "
+                   "2026-12-28); a one-GPU and EP4 A/B of decode ms/step with and without it "
+                   "would flip it")
+
+
 def _resolve_compute_dtype_size(dtype: "object") -> int:
     """Bytes per element for the resolved compute dtype. fp16/bf16 = 2, fp32 = 4.
 
@@ -1776,6 +2108,20 @@ class SchedulerConfig:
     # rounds (0 = no rotation, the measured default).
     kv_stay_set: Optional[bool] = None
     kv_stay_rounds: float = 0.0
+    # Scheduler policies of §19 and the adaptive LRFU
+    # half-life. None = the decision functions below decide (off until a GPU A/B
+    # measures them); an explicit True/False wins.
+    # lpm_linear_aging = Phase 1.5 ages a waiting request's LPM key linearly
+    #   instead of the one step at lpm_age_steps (needs LPM);
+    # kv_gpu_fit_arrival_order = arrival order when row-bound and the demand fits
+    #   the GPU pool alone (needs the fit cap, caching, and LPM or the stay set);
+    # kv_row_bound_aging = the fair-share bound counts min(m_kv, max_num_seqs)
+    #   residents (needs the fit cap, caching and LPM);
+    # eviction_adaptive_half_life = LRFU derives H from returning conversations.
+    lpm_linear_aging: Optional[bool] = None
+    kv_gpu_fit_arrival_order: Optional[bool] = None
+    kv_row_bound_aging: Optional[bool] = None
+    eviction_adaptive_half_life: Optional[bool] = None
 
 
 KV_ADMISSION_AUTO_LINGER_STEPS = 1
@@ -1812,6 +2158,75 @@ def resolve_kv_admission(scheduler: "SchedulerConfig", enable_prefix_caching: bo
     else:
         linger = max(0, int(scheduler.kv_fit_cap_linger_steps))
     return lpm, fit, linger
+
+
+_SECTION_19_UNMEASURED = (
+    "UNMEASURED on a GPU: the CPU replay of 256 sessions on 128 rows cut the wait p99 "
+    "from 450.7 to 77.7 steps; a GPU A/B over the "
+    "full matrix on a develop DEB would turn it on"
+)
+
+
+def _scheduler_policy_decision(configured: Optional[bool], field_name: str,
+                               env_name: str, environ=None) -> tuple[bool, str]:
+    """One opt-in scheduler policy of §19, with its reason.
+
+    Order: an explicit ``SchedulerConfig`` field wins; then ``env_name`` set to ``1``
+    (on) or any other non-empty value (off), the A/B override; else off, as on develop,
+    because no GPU run measured it. The C++ ServeLoop reads the same variable.
+    ``environ`` defaults to ``os.environ``."""
+    if configured is not None:
+        return bool(configured), f"SchedulerConfig.{field_name}={bool(configured)} (explicit)"
+    raw = (os.environ if environ is None else environ).get(env_name, "")
+    if raw:
+        return raw == "1", f"{env_name}={raw} (explicit A/B override)"
+    return False, f"off, as on develop. {_SECTION_19_UNMEASURED}"
+
+
+def lpm_linear_aging_decision(configured: Optional[bool] = None,
+                              environ=None) -> tuple[bool, str]:
+    """Whether Phase 1.5 ages LPM keys linearly (``TND_LPM_LINEAR_AGING``), and why."""
+    return _scheduler_policy_decision(configured, "lpm_linear_aging", "TND_LPM_LINEAR_AGING",
+                                      environ)
+
+
+def kv_gpu_fit_arrival_order_decision(configured: Optional[bool] = None,
+                                      environ=None) -> tuple[bool, str]:
+    """Whether a row-bound queue whose demand fits the GPU pool seats in arrival order
+    (``TND_KV_GPU_FIT_ARRIVAL_ORDER``), and why."""
+    return _scheduler_policy_decision(configured, "kv_gpu_fit_arrival_order",
+                                      "TND_KV_GPU_FIT_ARRIVAL_ORDER", environ)
+
+
+def kv_row_bound_aging_decision(configured: Optional[bool] = None,
+                                environ=None) -> tuple[bool, str]:
+    """Whether the fair-share bound caps its residents at max_num_seqs
+    (``TND_KV_ROW_BOUND_AGING``), and why."""
+    return _scheduler_policy_decision(configured, "kv_row_bound_aging", "TND_KV_ROW_BOUND_AGING",
+                                      environ)
+
+
+def eviction_adaptive_half_life_decision(configured: Optional[bool] = None,
+                                         environ=None) -> tuple[bool, str]:
+    """Whether LRFU derives its half-life H from returning conversations, and why.
+
+    An explicit ``SchedulerConfig.eviction_adaptive_half_life`` wins; then
+    ``TND_KV_EVICTION_HALF_LIFE=adaptive`` is the A/B override (a number there is the
+    C++ ServeLoop's fixed H; the in-process engine takes H from
+    ``SchedulerConfig.eviction_half_life``). Else off, as on develop. With it on, H is
+    the configured value until the first update, which sets
+    ``BlockManager::kAdaptiveColdHalfLife`` (``KvDemand::kMinHorizon``) steps until
+    enough returning turns are counted."""
+    if configured is not None:
+        return bool(configured), (
+            f"SchedulerConfig.eviction_adaptive_half_life={bool(configured)} (explicit)")
+    raw = (os.environ if environ is None else environ).get("TND_KV_EVICTION_HALF_LIFE", "")
+    if raw == "adaptive":
+        return True, "TND_KV_EVICTION_HALF_LIFE=adaptive (explicit A/B override)"
+    return False, (
+        "fixed H, as on develop. UNMEASURED: no GPU run compared the adaptive half-life "
+        "with a fixed one; a multi-turn "
+        "LRFU A/B that wins on requests and output per minute would turn it on")
 
 
 @dataclass

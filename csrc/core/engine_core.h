@@ -75,15 +75,17 @@ public:
                          int32_t num_spec_tokens = 0,
                          uint64_t extra_key_lo = 0, uint64_t extra_key_hi = 0,
                          int32_t eos_floor = 0, int64_t deadline_ms = 0,
-                         int32_t priority = 0, bool grammar_late_mask = false) {
+                         int32_t priority = 0, bool grammar_late_mask = false,
+                         uint64_t tenant_id = 0) {
         std::lock_guard<std::mutex> lk(engine_mu_);
         // deadline_ms: RequestState::deadline_ms (0 = none).
         // priority: RequestState::client_priority (0 = default, lower first).
         // grammar_late_mask: RequestState::grammar_late_mask.
+        // tenant_id: SchedulerCore::tenant_ids_ (0 = no tenant).
         scheduler_.add_request(req_id, ptr, n, max_output, task,
                                std::move(grammar), num_spec_tokens,
                                extra_key_lo, extra_key_hi, eos_floor, deadline_ms, priority,
-                               grammar_late_mask);
+                               grammar_late_mask, tenant_id);
     }
 
     void load_tokenizer(const std::string& path) {
@@ -495,6 +497,15 @@ public:
     int32_t oom_prefill_cap() const {
         std::lock_guard<std::mutex> lk(engine_mu_);
         return scheduler_.oom_prefill_cap();
+    }
+    // Rows per step after an out-of-memory — see SchedulerCore::set_oom_row_cap.
+    void set_oom_row_cap(int32_t rows) {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        scheduler_.set_oom_row_cap(rows);
+    }
+    int32_t oom_row_cap() const {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        return scheduler_.oom_row_cap();
     }
     // Prompt rows per step capped by context depth — see
     // SchedulerCore::learn_prefill_depth_cap.
@@ -922,6 +933,12 @@ public:
         std::lock_guard<std::mutex> lk(engine_mu_);
         return block_mgr_.num_total_blocks();
     }
+    // BlockManager::block_states of the whole pool, in one hold of the engine lock.
+    void block_states(std::vector<uint8_t>* out) const {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        out->resize(static_cast<size_t>(block_mgr_.num_total_blocks()));
+        block_mgr_.block_states(out->data());
+    }
     // The most KV blocks one sequence can ever hold here: the pool now plus
     // what KV growth may still map (PromptMemoryBudget::growable_blocks). A
     // sequence needing more waits forever or is cut empty.
@@ -1018,6 +1035,12 @@ public:
         std::lock_guard<std::mutex> lk(engine_mu_);
         return scheduler_.num_eos_floor_waits();
     }
+    // The tenant the scheduler holds for a live request (SchedulerCore::tenant_ids_,
+    //); 0 for a request with no tenant and for an id it does not know.
+    uint64_t request_tenant(uint64_t req_id) const {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        return scheduler_.request_tenant(req_id);
+    }
     // SchedulerCore::live_spec_slot for n requests under one lock: slots[i] is
     // the spec slot ids[i] holds while RUNNING, else -1.
     void live_spec_slots(const uint64_t* ids, int32_t n, int32_t* slots) const {
@@ -1066,6 +1089,18 @@ public:
     double eviction_half_life() const {
         std::lock_guard<std::mutex> lk(engine_mu_);
         return block_mgr_.eviction_half_life();
+    }
+    void set_eviction_adaptive_half_life(bool on) {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        block_mgr_.set_eviction_adaptive_half_life(on);
+    }
+    bool eviction_adaptive_half_life() const {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        return block_mgr_.eviction_adaptive_half_life();
+    }
+    double eviction_phase() const {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        return block_mgr_.now_half_lives();
     }
     void set_eviction_depth(bool on) {
         std::lock_guard<std::mutex> lk(engine_mu_);
@@ -1206,7 +1241,47 @@ public:
         std::lock_guard<std::mutex> lk(engine_mu_);
         scheduler_.set_lpm_hold(on);
     }
-    // Stay set (SchedulerCore::set_kv_stay_set).
+    // Stay set and seat order (SchedulerCore::set_kv_stay_set,
+    // set_kv_host_arrival_order, set_kv_gpu_fit_arrival_order,
+    // set_kv_row_bound_aging, set_lpm_linear_aging, seat_order; plan §17.6, §19).
+    void set_kv_host_arrival_order(bool on) {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        scheduler_.set_kv_host_arrival_order(on);
+    }
+    bool kv_host_arrival_order() const {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        return scheduler_.kv_host_arrival_order();
+    }
+    void set_kv_gpu_fit_arrival_order(bool on) {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        scheduler_.set_kv_gpu_fit_arrival_order(on);
+    }
+    bool kv_gpu_fit_arrival_order() const {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        return scheduler_.kv_gpu_fit_arrival_order();
+    }
+    void set_kv_row_bound_aging(bool on) {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        scheduler_.set_kv_row_bound_aging(on);
+    }
+    bool kv_row_bound_aging() const {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        return scheduler_.kv_row_bound_aging();
+    }
+    void set_lpm_linear_aging(bool on) {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        scheduler_.set_lpm_linear_aging(on);
+    }
+    bool lpm_linear_aging() const {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        return scheduler_.lpm_linear_aging();
+    }
+    std::string seat_order() const {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        return scheduler_.seat_order() == SchedulerCore::SeatOrder::kArrival
+            ? "arrival"
+            : "stay_set";
+    }
     void set_kv_stay_set(bool on) {
         std::lock_guard<std::mutex> lk(engine_mu_);
         scheduler_.set_kv_stay_set(on);
@@ -1305,6 +1380,22 @@ public:
     int64_t lpm_holds_yielded() const {
         std::lock_guard<std::mutex> lk(engine_mu_);
         return scheduler_.lpm_holds_yielded();
+    }
+
+    // KV events (csrc/core/kv_event_ring.h): attach the ring the block manager
+    // writes stored, removed and cleared records into, or detach with nullptr.
+    // The ring must outlive the engine or be detached first.
+    void set_kv_event_ring(KvEventRing* ring) {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        block_mgr_.set_kv_event_ring(ring);
+    }
+
+    // The session tag a request's KV event records carry (SchedulerCore::
+    // set_request_kv_session). Call right after add_request, from the thread
+    // that steps the engine, so no step runs between the two.
+    void set_request_kv_session(uint64_t req_id, uint32_t tag) {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        scheduler_.set_request_kv_session(req_id, tag);
     }
 
     // --- Opt-in bounded prefix-cohort co-admission + cascade telemetry (Track A PR 2) ---

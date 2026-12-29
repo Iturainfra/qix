@@ -57,6 +57,10 @@ And one more fix in include/minja/minja.hpp:
    parameter list (`"parameters": {}`) was refused. minja has one value for missing and for null, so
    an explicit null counts as empty here too; Jinja2 refuses that one.
 
+8. The test `x is undefined`. minja knew only `defined`, so Qwen3.8's template, which asks
+   `enable_thinking is undefined`, did not render at all. A null counts as undefined here, as it
+   already does for `defined`; Jinja2 tells the two apart.
+
 
 Each edit is idempotent: a marker comment says it is in, and a re-run leaves
 the file alone. An anchor that is missing (an upstream change) fails the build
@@ -220,6 +224,11 @@ DEPTH_EDITS = (
      "        std::vector<std::shared_ptr<TemplateNode>> children;\n"),
 )
 
+UNDEFINED_MARKER = "// TND patch: is undefined"
+UNDEFINED_ANCHOR = '              if (name == "defined") return !l.is_null();\n'
+UNDEFINED_TEST = ('              // TND patch: is undefined (csrc/server/patch_minja.py)\n'
+                  '              if (name == "undefined") return l.is_null();\n')
+
 LEAK_MARKER = "// TND patch: weak context"
 # (old, new): the two callables that were stored in the context they captured.
 LEAK_EDITS = (
@@ -297,6 +306,10 @@ def patch(src: str) -> str:
             if src.count(old) != 1:
                 raise SystemExit(f"patch_minja.py: filter on a missing value not found once: {old!r}")
             src = src.replace(old, new)
+    if UNDEFINED_MARKER not in src:
+        if src.count(UNDEFINED_ANCHOR) != 1:
+            raise SystemExit(f"patch_minja.py: the `is defined` test not found once: {UNDEFINED_ANCHOR!r}")
+        src = src.replace(UNDEFINED_ANCHOR, UNDEFINED_ANCHOR + UNDEFINED_TEST)
     return src
 
 

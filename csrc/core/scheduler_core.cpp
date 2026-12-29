@@ -484,7 +484,7 @@ void SchedulerCore::add_request(uint64_t req_id, const int32_t *tokens,
                                 int32_t num_spec_tokens, uint64_t extra_key_lo,
                                 uint64_t extra_key_hi, int32_t eos_floor,
                                 int64_t deadline_ms, int32_t priority,
-                                bool grammar_late_mask) {
+                                bool grammar_late_mask, uint64_t tenant_id) {
   int32_t idx;
   if (!free_indices_.empty()) {
     idx = free_indices_.back();
@@ -537,6 +537,22 @@ void SchedulerCore::add_request(uint64_t req_id, const int32_t *tokens,
   // Compute block hashes from prompt tokens for prefix cache lookup
   req.extra_key_lo = extra_key_lo;
   req.extra_key_hi = extra_key_hi;
+  // KV events: a reused slot must not keep the last request's session.
+  if (static_cast<size_t>(idx) < kv_session_tags_.size())
+    kv_session_tags_[idx] = 0;
+  // The tenant, kept in tenant_ids_. The index may be reused, so a
+  // slot the vector reaches is written for every request, 0 included; the
+  // vector grows only for the first request with a tenant. With KV tracking
+  // on, the slot takes the tenant as its KV namespace before the request's
+  // first block is handed out.
+  if (static_cast<size_t>(idx) < tenant_ids_.size()) {
+    tenant_ids_[idx] = tenant_id;
+  } else if (tenant_id != 0) [[unlikely]] {
+    tenant_ids_.resize(requests_.size(), 0);
+    tenant_ids_[idx] = tenant_id;
+  }
+  if (block_mgr_.kv_sec_enabled()) [[unlikely]]
+    block_mgr_.set_slot_namespace(idx, tenant_id);
   req.num_cached_blocks = 0;
   if (enable_caching_ && n >= block_size_) {
     int32_t num_full_blocks = n / block_size_;
@@ -559,6 +575,10 @@ void SchedulerCore::add_request(uint64_t req_id, const int32_t *tokens,
     req.demand_conv = demand_.on_arrival(
         req.block_hash_lo.data(), static_cast<int32_t>(req.block_hash_lo.size()),
         n, block_mgr_.clock(), req.block_hash_hi.data());
+    // Adaptive LRFU half-life (opt-in): KvDemand's turn period feeds H.
+    if (block_mgr_.eviction_adaptive_half_life()) [[unlikely]]
+      block_mgr_.update_adaptive_half_life(
+          demand_.turn_period(), demand_.turn_period_samples(), demand_.return_share());
     // Spill gate evidence: the previous turn's blocks, checked at admission.
     req.demand_key_blocks = demand_.last_key_blocks();
     req.demand_epoch = demand_.outcome_epoch();
@@ -814,6 +834,19 @@ void SchedulerCore::spill_gate_update_() {
     spill_gate_changed_ = true;  // the first decision on measured costs is reported too
   spill_gate_ = g;
   block_mgr_.set_host_spill_open(open);
+}
+
+void SchedulerCore::set_request_kv_session(uint64_t req_id, uint32_t tag) {
+  auto it = req_id_to_idx_.find(req_id);
+  if (it == req_id_to_idx_.end())
+    return;
+  const size_t idx = static_cast<size_t>(it->second);
+  if (idx >= kv_session_tags_.size()) {
+    if (tag == 0)
+      return; // no tag is stored for this slot, so there is nothing to clear
+    kv_session_tags_.resize(requests_.size(), 0);
+  }
+  kv_session_tags_[idx] = tag;
 }
 
 void SchedulerCore::abort_request(uint64_t req_id) {
@@ -1396,7 +1429,7 @@ void SchedulerCore::release_hold_(int32_t req_idx) {
   req.lpm_hold = false;
   held_blocks_total_ -= req.held_blocks;
   req.held_blocks = 0;
-  block_mgr_.free_request(req_idx);
+  free_live_request_(req_idx);
   auto it = std::find(lpm_holders_.begin(), lpm_holders_.end(), req_idx);
   if (it != lpm_holders_.end()) {
     *it = lpm_holders_.back();
@@ -1496,19 +1529,108 @@ void SchedulerCore::set_kv_host_arrival_order(bool on) {
     sync_seat_order_();
 }
 
+void SchedulerCore::set_kv_gpu_fit_arrival_order(bool on) {
+  gpu_fit_arrival_on_ = on;
+  if (!on) {
+    gpu_fit_arrival_active_ = false;
+    gpu_fit_entered_step_ = -1;
+  }
+  sync_seat_order_latch_(/*count_step=*/false);
+}
+
+void SchedulerCore::set_lpm_linear_aging(bool on) {
+  const bool was_on = lpm_linear_aging_on_;
+  lpm_linear_aging_on_ = on;
+  if (!on) {
+    lpm_age_epoch_ = -1;
+    if (was_on && !waiting_.empty()) {
+      waiting_indices_scratch_.clear();
+      for (const auto &e : waiting_.entries())
+        waiting_indices_scratch_.push_back(e.second);
+      for (int32_t req_idx : waiting_indices_scratch_) {
+        const RequestState &req = requests_[req_idx];
+        if (req.block_hash_lo.empty())
+          waiting_.update_priority_if_changed(req_idx, req.priority);
+      }
+    }
+  }
+}
+
+bool SchedulerCore::seat_order_case2_(int32_t in_play, int64_t est_tokens,
+                                      int64_t pool_tokens) const {
+  if (!gpu_fit_arrival_on_)
+    return false;
+  if (!gpu_fit_arrival_active_) {
+    // Enter kArrival only when strictly row-bound and all KV/planes fit on GPU.
+    if (in_play <= max_num_seqs_)
+      return false;
+    if (est_tokens > pool_tokens)
+      return false;
+    if (block_mgr_.planes_enabled() && in_play > block_mgr_.num_window_planes())
+      return false;
+    return true;
+  }
+  // Already in Case-2 kArrival: hold for kGpuFitMinHoldSteps and exit only past
+  // the hysteresis deadband so oscillation around max_num_seqs_, pool_tokens, or
+  // num_window_planes cannot flip seat order and unpin the stay set every step
+  // (thresholds UNMEASURED on GPU).
+  if (gpu_fit_entered_step_ >= 0 &&
+      block_mgr_.clock() - gpu_fit_entered_step_ < kGpuFitMinHoldSteps)
+    return true;
+  // When max_num_seqs_ <= 1, exit at in_play <= max_num_seqs_ (since
+  // fair_share_convs_() is always >= 1, exit_rows == 0 would be unreachable).
+  const int32_t exit_rows =
+      max_num_seqs_ <= 1
+          ? max_num_seqs_
+          : std::max(
+                1, max_num_seqs_ -
+                       std::max(1, static_cast<int32_t>(
+                                       std::ceil(double(max_num_seqs_) *
+                                                 (1.0 - kGpuFitExitRowsFactor)))));
+  if (in_play <= exit_rows)
+    return false;
+  const int64_t exit_pool_tokens =
+      static_cast<int64_t>(std::ceil(double(pool_tokens) * kGpuFitExitPoolFactor));
+  if (est_tokens > exit_pool_tokens)
+    return false;
+  if (block_mgr_.planes_enabled()) {
+    const int32_t exit_planes = static_cast<int32_t>(
+        std::ceil(double(block_mgr_.num_window_planes()) * kGpuFitExitPoolFactor));
+    if (in_play > exit_planes)
+      return false;
+  }
+  return true;
+}
+
 // The preconditions name what the order replaces (LPM scheduling or the stay set), what it needs
 // (the fit cap and prefix caching, as the stay set does) and what it was measured with (no EP
-// convoy: the replay ran one engine). The comparison is the KV the conversations in play need
-// against what the GPU pool and the host slots hold together.
-SchedulerCore::SeatOrder SchedulerCore::seat_order() const {
-  if (!host_arrival_on_ || !enable_caching_ || !fit_cap_ || ep_convoy_ ||
-      (!lpm_scheduling_ && !stay_on_) ||
-      !block_mgr_.host_tier_enabled() || !block_mgr_.host_spill_open())
+// convoy: the replay ran one engine). Two regimes yield kArrival:
+//   1. Host tier enabled and spilling (set_kv_host_arrival_order, default on):
+//      live demand fits in GPU + host combined (plan §17).
+//   2. Opt-in GPU-only (set_kv_gpu_fit_arrival_order, default off): row-bound
+//      (in_play > max_num_seqs_) and live demand fits in the GPU pool alone
+//      (est_tokens <= pool_tokens), with hysteresis deadband + hold steps
+//      (plan §19).
+SchedulerCore::SeatOrder SchedulerCore::seat_order_eval_(bool *via_case2) const {
+  if (via_case2)
+    *via_case2 = false;
+  if (!enable_caching_ || !fit_cap_ || ep_convoy_ ||
+      (!lpm_scheduling_ && !stay_on_))
     return SeatOrder::kStaySet;
-  const int64_t host_tokens =
-      int64_t{block_mgr_.host_slots().size()} * block_size_;
-  if (host_tokens <= 0)
+  const bool case1_open =
+      block_mgr_.host_tier_enabled() && block_mgr_.host_spill_open();
+  if (!(case1_open && host_arrival_on_) && !gpu_fit_arrival_on_)
     return SeatOrder::kStaySet;
+  // Case 1 checks the host slots before anything else, as develop's
+  // seat_order() did, so with case 2 off the result is develop's.
+  int64_t host_tokens = 0;
+  if (case1_open) {
+    if (!host_arrival_on_)
+      return SeatOrder::kStaySet;
+    host_tokens = int64_t{block_mgr_.host_slots().size()} * block_size_;
+    if (host_tokens <= 0)
+      return SeatOrder::kStaySet;
+  }
   const int64_t pool_tokens = kv_pool_tokens();
   const int64_t seen_tokens = demand_last_.tokens + stay_waiting_tokens_;
   const int32_t seen_convs = demand_last_.conversations + stay_waiting_convs_;
@@ -1523,17 +1645,35 @@ SchedulerCore::SeatOrder SchedulerCore::seat_order() const {
     est_tokens = static_cast<int64_t>(
         std::ceil(double(seen_tokens) * double(in_play) / double(seen_convs)));
   }
-  // UNMEASURED threshold: live conversation demand against pool + host token
-  // capacity, avoiding HostSlotPool::used() which never shrinks when load drops.
-  if (est_tokens > pool_tokens + host_tokens)
-    return SeatOrder::kStaySet;
-  if (block_mgr_.planes_enabled()) {
-    const int32_t plane_slots = block_mgr_.host_tier_stats().num_plane_slots;
-    if (plane_slots > 0 &&
-        in_play > block_mgr_.num_window_planes() + plane_slots)
+
+  // Case 1: Host tier enabled and spilling -> compare against GPU + host capacity.
+  if (case1_open) {
+    // UNMEASURED threshold: live conversation demand against pool + host token
+    // capacity, avoiding HostSlotPool::used() which never shrinks when load drops.
+    if (est_tokens > pool_tokens + host_tokens)
       return SeatOrder::kStaySet;
+    if (block_mgr_.planes_enabled()) {
+      const int32_t plane_slots = block_mgr_.host_tier_stats().num_plane_slots;
+      if (plane_slots > 0 &&
+          in_play > block_mgr_.num_window_planes() + plane_slots)
+        return SeatOrder::kStaySet;
+    }
+    return SeatOrder::kArrival;
   }
-  return SeatOrder::kArrival;
+
+  // Case 2 (opt-in): GPU-only row-bound fit with hysteresis.
+  if (pool_tokens <= 0)
+    return SeatOrder::kStaySet;
+  if (seat_order_case2_(in_play, est_tokens, pool_tokens)) {
+    if (via_case2)
+      *via_case2 = true;
+    return SeatOrder::kArrival;
+  }
+  return SeatOrder::kStaySet;
+}
+
+SchedulerCore::SeatOrder SchedulerCore::seat_order() const {
+  return seat_order_eval_(nullptr);
 }
 
 void SchedulerCore::sync_seat_order_() {
@@ -1570,10 +1710,46 @@ void SchedulerCore::set_kv_stay_set(bool on) {
     release_stay_set();
 }
 
+// The latch/flip sync of the opt-in GPU-fit arrival order (case 2). With
+// gpu_fit_arrival_on_ it runs from seat_order_step_() (count_step=true), from
+// Phase 1.5 after the stay_waiting_* refresh (count_step=false) and from
+// set_kv_gpu_fit_arrival_order() (count_step=false), keeping
+// gpu_fit_arrival_active_, gpu_fit_entered_step_, arrival_in_force_ and
+// seat_order() consistent within every step and across clock ticks. With the
+// option off, seat_order_step_() and Phase 1.5 run develop's code instead:
+// the flip and step counts and lpm_dirty_ move only once per step.
+void SchedulerCore::sync_seat_order_latch_(bool count_step) {
+  bool via_case2 = false;
+  const bool now = seat_order_eval_(&via_case2) == SeatOrder::kArrival;
+  if (via_case2) {
+    if (!gpu_fit_arrival_active_) {
+      gpu_fit_arrival_active_ = true;
+      gpu_fit_entered_step_ = block_mgr_.clock();
+    }
+  } else {
+    gpu_fit_arrival_active_ = false;
+    gpu_fit_entered_step_ = -1;
+  }
+  if (count_step && now)
+    ++arrival_order_steps_;
+  if (now != arrival_in_force_) {
+    arrival_in_force_ = now;
+    ++arrival_order_flips_;
+    if (now)
+      lpm_dirty_ = true;  // Phase 1.5 keys from the steps before must go back to arrival order
+  }
+  if (now)
+    sync_seat_order_();
+}
+
 // Once per step (schedule_impl_, after the spill gate's update). The stats count the steps the
 // order is in force and its flips; sync_seat_order_() spills and unpins the stay set, lets go of
 // the LPM holds and puts every waiting key back to its arrival priority while it is.
 void SchedulerCore::seat_order_step_() {
+  if (gpu_fit_arrival_on_) [[unlikely]] {
+    sync_seat_order_latch_(/*count_step=*/true);
+    return;
+  }
   const bool now = seat_order() == SeatOrder::kArrival;
   if (now)
     ++arrival_order_steps_;
@@ -1847,7 +2023,17 @@ int64_t SchedulerCore::fair_share_steps_() const {
 }
 
 double SchedulerCore::fair_share_resident_(int64_t pool, int64_t demand) const {
-  // m: the conversations the pool holds, floor(pool / mean conversation tokens).
+  if (row_bound_aging_on_) {
+    // Opt-in m_eff = min(m_kv, max_num_seqs_): concurrent conversations cannot
+    // exceed either KV pool capacity floor(pool / mean tokens) or decode rows.
+    const double max_rows = static_cast<double>(std::max<int32_t>(1, max_num_seqs_));
+    if (demand <= 0)
+      return max_rows;
+    const int32_t convs = std::max(1, demand_last_.conversations + stay_waiting_convs_);
+    const double mean = double(demand) / double(convs);
+    const double m_kv = std::max(1.0, std::floor(double(pool) / mean));
+    return std::min(m_kv, max_rows);
+  }
   const int32_t convs = std::max(1, demand_last_.conversations + stay_waiting_convs_);
   const double mean = double(demand) / double(convs);
   return std::max(1.0, std::floor(double(pool) / mean));
@@ -1924,19 +2110,27 @@ int64_t SchedulerCore::stay_bound_steps() const {
     return -1;
   const int64_t pool = kv_pool_tokens();
   const int64_t demand = demand_last_.tokens + stay_waiting_tokens_;
-  if (pool <= 0 || demand <= pool)
+  const bool kv_overfull = demand > pool;
+  const bool row_overfull = row_bound_aging_on_ && (fair_share_convs_() > max_num_seqs_);
+  if (pool <= 0 || (!kv_overfull && !row_overfull))
     return -1;
   const double think = std::max(0.0, stay_think_ema_);
   const double turn =
       stay_services_ > 0 ? stay_service_ema_ + think : demand_.turn_period();
-  // A round: every returning conversation gets one turn while the pool
-  // holds m of them, m = floor(pool / mean conversation tokens).
-  const int32_t convs = std::max(1, demand_last_.conversations + stay_waiting_convs_);
+  // A round: every returning conversation gets one turn while the pool (or,
+  // with set_kv_row_bound_aging(true), m_eff = min(m_kv, max_num_seqs_)) holds
+  // m of them.
+  const int32_t convs = std::max(
+      1, row_overfull ? fair_share_convs_()
+                      : demand_last_.conversations + stay_waiting_convs_);
   const double m = fair_share_resident_(pool, demand);
   const double round = turn * double(convs) / m;
   const int64_t per_step = std::max<int64_t>(
       1, prefill_step_budget_ > 0 ? prefill_step_budget_ : max_batched_tokens_);
-  const int64_t refill = pool / per_step;
+  // When KV is not overfull (purely row-bound opt-in), rotation evicts no KV
+  // and pays no pool refill cost, so do not inflate the aging bound by
+  // pool / per_step.
+  const int64_t refill = (!row_bound_aging_on_ || kv_overfull) ? (pool / per_step) : int64_t{1};
   if (share) {
     // Fair share: a request that waited longer than this has been passed over
     // by the others. fair_share_bound_ derives it from S, N and m.
@@ -1984,7 +2178,11 @@ SchedulerCore::StaySetStats SchedulerCore::stay_set_stats() const {
     s.share_convs = fair_share_convs_();
     const int64_t pool = kv_pool_tokens();
     const int64_t demand = demand_last_.tokens + stay_waiting_tokens_;
-    s.share_resident = (pool > 0 && demand > 0) ? fair_share_resident_(pool, demand) : 0.0;
+    s.share_resident =
+        (pool > 0 && (demand > 0 ||
+                      (row_bound_aging_on_ && fair_share_convs_() > max_num_seqs_)))
+            ? fair_share_resident_(pool, demand)
+            : 0.0;
   }
   s.fair = fair_active_();
   s.session_turns = fair_session_turns_ema_;
@@ -2284,6 +2482,9 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
   // rows go in rows of the batch past max_num_seqs (BatchAssembler::max_rows,
   //).
   int32_t seq_budget = max_num_seqs_;
+  // After an out-of-memory that prompt rows did not explain (set_oom_row_cap).
+  if (oom_row_cap_ > 0)
+    seq_budget = std::min(seq_budget, oom_row_cap_);
   // Per-step prefill-class budget (chunked prefill). INT32_MAX when off.
   int32_t prefill_budget = prefill_step_budget_ > 0
                                ? prefill_step_budget_
@@ -2528,17 +2729,24 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
   // lack of rows or blocks preempts running requests of a larger class. Off
   // while the queue is unclassed (every request at the default priority 0).
   // Before Phase 1, so a victim is never a row of this step's batch.
-  if (waiting_.classed() && admit_prefill && !hold_admission_)
+  // Not under the out-of-memory row cap: arrival_preempt_ counts the rows
+  // short against max_num_seqs_, so it would take a victim's KV for a head the
+  // cap then does not admit.
+  if (waiting_.classed() && admit_prefill && !hold_admission_ && oom_row_cap_ == 0)
     arrival_preempt_();
 
   // --- Phase 1: Schedule running requests ---
   // S2: rows that have
   // already computed part of their prompt go before rows with
   // num_computed_tokens == 0, FIFO within each group.
-  std::stable_partition(running_.begin(), running_.end(),
-                        [this](int32_t idx) {
-                          return requests_[idx].num_computed_tokens > 0;
-                        });
+  // Not under the out-of-memory row cap: the rows a capped step did not reach
+  // were put first (below), and this order would put a row with no computed
+  // token behind every other row again, step after step.
+  if (oom_row_cap_ == 0)
+    std::stable_partition(running_.begin(), running_.end(),
+                          [this](int32_t idx) {
+                            return requests_[idx].num_computed_tokens > 0;
+                          });
   still_running_scratch_.clear();
 
   // GRAMMAR ROWS AND LOOK-AHEAD. The assembler fills a grammar
@@ -2969,9 +3177,17 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
   // order. Every row it passed was pushed once, and a preempted row left
   // running_ at or behind the pass's own position, so the rows not reached
   // start at the number of rows pushed. A preempted row does not count.
-  for (int32_t i = static_cast<int32_t>(still_running_scratch_.size());
-       i < static_cast<int32_t>(running_.size()); ++i) {
-    still_running_scratch_.push_back(running_[i]);
+  const int32_t reached = static_cast<int32_t>(still_running_scratch_.size());
+  if (oom_row_cap_ > 0 && reached < static_cast<int32_t>(running_.size())) {
+    // Under the out-of-memory row cap the rows not reached go first on the
+    // next step. In running_ order the same head rows would fill every step
+    // and a row behind them would wait until they finish.
+    still_running_scratch_.insert(still_running_scratch_.begin(),
+                                  running_.begin() + reached, running_.end());
+  } else {
+    for (int32_t i = reached; i < static_cast<int32_t>(running_.size()); ++i) {
+      still_running_scratch_.push_back(running_[i]);
+    }
   }
   running_ = still_running_scratch_;
 
@@ -2988,10 +3204,12 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
   if (admit_prefill && !hold_admission_) {
 
     // Stay set & seat order: keep waiting first-turn counts fresh whenever
-    // stay_set is configured or the host tier is enabled, so seat_order() and
+    // stay_set is configured, an opt-in row-bound / GPU-fit feature is enabled
+    // with LPM+fit_cap, or the host tier is enabled, so seat_order() and
     // stay_bound_steps() see live demand before Phase 1.5 and Phase 2 run.
-    if ((stay_on_ && enable_caching_ && fit_cap_) ||
-        block_mgr_.host_tier_enabled()) {
+    if ((((stay_on_ || ((gpu_fit_arrival_on_ || row_bound_aging_on_) && lpm_scheduling_)) &&
+          enable_caching_ && fit_cap_) ||
+         block_mgr_.host_tier_enabled())) {
       stay_waiting_tokens_ = 0;
       stay_waiting_convs_ = 0;
       for (const auto &e : waiting_.entries()) {
@@ -3002,7 +3220,12 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
         }
       }
     }
-    sync_seat_order_();
+    // With the opt-in GPU-fit order the latch runs here too; otherwise this is
+    // develop's sync, which moves no flip count and no lpm_dirty_.
+    if (gpu_fit_arrival_on_) [[unlikely]]
+      sync_seat_order_latch_(/*count_step=*/false);
+    else
+      sync_seat_order_();
 
     // --- Phase 1.5: Cache-aware reorder (LPM) ---
     // Arrival order under the host tier skips the reorder: every key is the arrival priority.
@@ -3039,85 +3262,219 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
       constexpr double kLagBase = -1e14;
       constexpr double kLagStep = 1e10;
       const int32_t lag_max_served = stay_service_active_() ? stay_max_served_() : -1;
-      for (int32_t req_idx : waiting_indices_scratch_) {
-        RequestState &req = requests_[req_idx];
-        // A stated deadline the queue is about to miss makes the request due.
-        if (deadline_now > 0 && req.due_step < 0 && deadline_due_(req, deadline_now)) {
-          req.due_step = now;
-          ++fair_deadline_dues_;
-        }
-        const bool aged = (age_steps > 0 && now - req.queued_step >= age_steps) ||
-                          (req.due_step >= 0 && now >= req.due_step);
-        if (req.block_hash_lo.empty()) {
-          if (aged)
-            waiting_.update_priority(req_idx, kAgedBase + req.priority);
-          continue;
-        }
+      if (!lpm_linear_aging_on_) {
+        // Default single-pass LPM reorder: develop's loop, so
+        // tnd_lpm_reorders_total counts what it counted there (an aged request
+        // with no hash is re-keyed and not counted).
+        for (int32_t req_idx : waiting_indices_scratch_) {
+          RequestState &req = requests_[req_idx];
+          // A stated deadline the queue is about to miss makes the request due.
+          if (deadline_now > 0 && req.due_step < 0 && deadline_due_(req, deadline_now)) {
+            req.due_step = now;
+            ++fair_deadline_dues_;
+          }
+          const bool aged = (age_steps > 0 && now - req.queued_step >= age_steps) ||
+                            (req.due_step >= 0 && now >= req.due_step);
+          if (req.block_hash_lo.empty()) {
+            if (aged)
+              waiting_.update_priority(req_idx, kAgedBase + req.priority);
+            continue;
+          }
 
-        int32_t num_hashes = static_cast<int32_t>(req.block_hash_lo.size());
-        // GPU blocks, then host-tier blocks when that tier is on.
-        int32_t num_cached = block_mgr_.prefix_hit_blocks(
-            req.block_hash_lo.data(), req.block_hash_hi.data(), num_hashes);
+          int32_t num_hashes = static_cast<int32_t>(req.block_hash_lo.size());
+          // GPU blocks, then host-tier blocks when that tier is on.
+          int32_t num_cached = block_mgr_.prefix_hit_blocks(
+              req.block_hash_lo.data(), req.block_hash_hi.data(), num_hashes);
 
-        // A2 hold: take a reference on the hit now, so the running requests'
-        // allocations cannot evict it while this request waits. Only a
-        // request that holds nothing yet (a partial request already holds
-        // its hit from a failed admission).
-        if (lpm_hold_ && num_cached > 0 && !req.lpm_hold &&
-            req.num_computed_tokens == 0) {
-          int32_t held = 0;
-          block_mgr_.get_request_blocks(req_idx, &held);
-          const int32_t got =
-              held == 0 ? block_mgr_.hold_prefix(req_idx, req.block_hash_lo.data(),
-                                                 req.block_hash_hi.data(), num_hashes)
-                        : 0;
-          if (got > 0) {
-            req.lpm_hold = true;
-            req.held_blocks = got;
-            held_blocks_total_ += got;
-            // The hold now counts these blocks; a reservation on them ends.
-            if (!linger_by_block_.empty()) {
-              int32_t c = 0;
-              const int32_t *ids = block_mgr_.get_request_blocks(req_idx, &c);
-              linger_match_(ids, c, /*dry_run=*/false);
+          // A2 hold: take a reference on the hit now, so the running requests'
+          // allocations cannot evict it while this request waits. Only a
+          // request that holds nothing yet (a partial request already holds
+          // its hit from a failed admission).
+          if (lpm_hold_ && num_cached > 0 && !req.lpm_hold &&
+              req.num_computed_tokens == 0) {
+            int32_t held = 0;
+            block_mgr_.get_request_blocks(req_idx, &held);
+            const int32_t got =
+                held == 0 ? block_mgr_.hold_prefix(req_idx, req.block_hash_lo.data(),
+                                                   req.block_hash_hi.data(), num_hashes)
+                          : 0;
+            if (got > 0) {
+              req.lpm_hold = true;
+              req.held_blocks = got;
+              held_blocks_total_ += got;
+              // The hold now counts these blocks; a reservation on them ends.
+              if (!linger_by_block_.empty()) {
+                int32_t c = 0;
+                const int32_t *ids = block_mgr_.get_request_blocks(req_idx, &c);
+                linger_match_(ids, c, /*dry_run=*/false);
+              }
+              lpm_holders_.push_back(req_idx);
+              ++lpm_holds_taken_;
             }
-            lpm_holders_.push_back(req_idx);
-            ++lpm_holds_taken_;
+          }
+
+          double key;
+          const int32_t lead = aged ? 0 : stay_service_lead_(req.demand_conv, lag_max_served);
+          if (aged) {
+            key = kAgedBase + req.priority;
+          } else if (lead > 0) {
+            // The ordinal stays far below kLagStep, so it orders within a lead
+            // step and is exact at this base (spacing 1/64 near 1e14).
+            key = kLagBase + double(std::min(lead - 1, 999)) * kLagStep + req.priority;
+          } else if (num_cached == 0) {
+            // A3: no cached block (any more) -> back to the FCFS priority, not
+            // the cache priority an earlier probe gave it.
+            key = req.priority;
+          } else if (first_turn_fcfs && req.demand_conv >= 0 &&
+                     demand_.turns_of(req.demand_conv) < 2 &&
+                     2 * int64_t{num_cached} * block_size_ < req.num_prompt_tokens) {
+            // Its hit is a prefix it shares with other conversations (a system
+            // prompt), not its own earlier turn, and most of its prompt is new
+            // work: no lead over an older request.
+            key = req.priority;
+            ++fair_first_turn_fcfs_;
+          } else {
+            // More cached blocks -> lower (better) priority.
+            // Tiebreak: original FCFS priority for stable ordering among equal
+            // hits: ordinal x 1e-3 stays under one block's 1e6 for 1e9 arrivals
+            // and above the double spacing (~2e-6 at 1e4 blocks).
+            key = -static_cast<double>(num_cached) * 1e6 + req.priority * 1e-3;
+          }
+          // A changed key is one reorder; a steady queue adds nothing per step (F6).
+          // One lookup reads and updates the key (step-2 gate, 2026-11-29).
+          if (waiting_.update_priority_if_changed(req_idx, key)) ++lpm_reorders_;
+        }
+      } else {
+        // Opt-in two-pass linear LPM aging with stationary keys (F6: O(0) heap
+        // reorders per step on a steady queue).
+        // Pass 1: probe cached prefixes once per waiting request, apply LPM
+        // holds and deadline dues, and find max_eff_cached and min_tier3_q
+        // across non-aged, non-lag waiters.
+        lpm_probe_scratch_.clear();
+        lpm_probe_scratch_.reserve(waiting_indices_scratch_.size());
+        int32_t max_eff_cached = 0;
+        int64_t min_tier3_q = std::numeric_limits<int64_t>::max();
+        bool has_tier3 = false;
+        for (int32_t req_idx : waiting_indices_scratch_) {
+          RequestState &req = requests_[req_idx];
+          // A stated deadline the queue is about to miss makes the request due.
+          if (deadline_now > 0 && req.due_step < 0 && deadline_due_(req, deadline_now)) {
+            req.due_step = now;
+            ++fair_deadline_dues_;
+          }
+          const bool aged = (age_steps > 0 && now - req.queued_step >= age_steps) ||
+                            (req.due_step >= 0 && now >= req.due_step);
+          if (req.block_hash_lo.empty()) {
+            if (!aged) {
+              has_tier3 = true;
+              if (req.queued_step < min_tier3_q) min_tier3_q = req.queued_step;
+            }
+            lpm_probe_scratch_.push_back(LpmProbeEntry{req_idx, 0, 0, aged});
+            continue;
+          }
+
+          int32_t num_hashes = static_cast<int32_t>(req.block_hash_lo.size());
+          // GPU blocks, then host-tier blocks when that tier is on.
+          int32_t num_cached = block_mgr_.prefix_hit_blocks(
+              req.block_hash_lo.data(), req.block_hash_hi.data(), num_hashes);
+
+          // A2 hold: take a reference on the hit now, so the running requests'
+          // allocations cannot evict it while this request waits. Only a
+          // request that holds nothing yet (a partial request already holds
+          // its hit from a failed admission).
+          if (lpm_hold_ && num_cached > 0 && !req.lpm_hold &&
+              req.num_computed_tokens == 0) {
+            int32_t held = 0;
+            block_mgr_.get_request_blocks(req_idx, &held);
+            const int32_t got =
+                held == 0 ? block_mgr_.hold_prefix(req_idx, req.block_hash_lo.data(),
+                                                   req.block_hash_hi.data(), num_hashes)
+                          : 0;
+            if (got > 0) {
+              req.lpm_hold = true;
+              req.held_blocks = got;
+              held_blocks_total_ += got;
+              // The hold now counts these blocks; a reservation on them ends.
+              if (!linger_by_block_.empty()) {
+                int32_t c = 0;
+                const int32_t *ids = block_mgr_.get_request_blocks(req_idx, &c);
+                linger_match_(ids, c, /*dry_run=*/false);
+              }
+              lpm_holders_.push_back(req_idx);
+              ++lpm_holds_taken_;
+            }
+          }
+
+          const int32_t lead = aged ? 0 : stay_service_lead_(req.demand_conv, lag_max_served);
+          int32_t eff_cached = 0;
+          if (!aged && lead == 0) {
+            has_tier3 = true;
+            if (req.queued_step < min_tier3_q) min_tier3_q = req.queued_step;
+            if (num_cached > 0) {
+              if (first_turn_fcfs && req.demand_conv >= 0 &&
+                  demand_.turns_of(req.demand_conv) < 2 &&
+                  2 * int64_t{num_cached} * block_size_ < req.num_prompt_tokens) {
+                // Its hit is a prefix it shares with other conversations (a system
+                // prompt), not its own earlier turn, and most of its prompt is new
+                // work: no lead over an older request.
+                ++fair_first_turn_fcfs_;
+              } else {
+                eff_cached = num_cached;
+                if (eff_cached > max_eff_cached)
+                  max_eff_cached = eff_cached;
+              }
+            }
+          }
+          lpm_probe_scratch_.push_back(LpmProbeEntry{req_idx, eff_cached, lead, aged});
+        }
+
+        // Anchor epoch lazily so keys stay bounded without changing on a steady queue.
+        // UNMEASURED: the re-anchor drift of 4 x age_steps bounds the key's
+        // magnitude; no run compared it with another factor.
+        const bool use_linear_aging = age_steps > 0 && max_eff_cached > 0 && has_tier3;
+        if (use_linear_aging) {
+          if (lpm_age_epoch_ < 0 || min_tier3_q < lpm_age_epoch_) {
+            lpm_age_epoch_ = min_tier3_q;
+          } else if (age_steps <= (std::numeric_limits<int64_t>::max() / 4) &&
+                     (min_tier3_q - lpm_age_epoch_ > 4 * age_steps)) {
+            lpm_age_epoch_ = min_tier3_q;
           }
         }
+        const double age_rate =
+            use_linear_aging ? static_cast<double>(max_eff_cached) /
+                                   static_cast<double>(age_steps)
+                             : 0.0;
 
-        double key;
-        const int32_t lead = aged ? 0 : stay_service_lead_(req.demand_conv, lag_max_served);
-        if (aged) {
-          key = kAgedBase + req.priority;
-        } else if (lead > 0) {
-          // The ordinal stays far below kLagStep, so it orders within a lead
-          // step and is exact at this base (spacing 1/64 near 1e14).
-          key = kLagBase + double(std::min(lead - 1, 999)) * kLagStep + req.priority;
-        } else if (num_cached == 0) {
-          // A3: no cached block (any more) → back to the FCFS priority, not
-          // the cache priority an earlier probe gave it.
-          key = req.priority;
-        } else if (first_turn_fcfs && req.demand_conv >= 0 &&
-                   demand_.turns_of(req.demand_conv) < 2 &&
-                   2 * int64_t{num_cached} * block_size_ < req.num_prompt_tokens) {
-          // Its hit is a prefix it shares with other conversations (a system
-          // prompt), not its own earlier turn, and most of its prompt is new
-          // work: no lead over an older request.
-          key = req.priority;
-          ++fair_first_turn_fcfs_;
-        } else {
-          // More cached blocks → lower (better) priority.
-          // Subtract a large offset so cached requests always beat
-          // non-cached. Tiebreak: original FCFS priority for stable ordering
-          // among equal hits: the ordinal x 1e-3 stays under one block's
-          // 1e6 for 1e9 arrivals and above the double spacing (about 2e-6 at
-          // 1e4 blocks), so adjacent arrivals never tie.
-          key = -static_cast<double>(num_cached) * 1e6 + req.priority * 1e-3;
+        // Pass 2: assign stationary linear-aging keys over [0, age_steps) plus
+        // the hard kAgedBase cap at age_steps. Since score(r) = eff_cached(r) -
+        // (M / B) * (queued_step(r) - epoch) omits the global +(M / B) * (now -
+        // epoch) shift shared by every Tier-3 waiter, relative order is identical
+        // to waited-based linear aging while a steady queue mutates zero keys
+        // per step (F6: O(0) reorders).
+        for (const LpmProbeEntry &pe : lpm_probe_scratch_) {
+          const RequestState &req = requests_[pe.req_idx];
+          double key;
+          if (pe.aged) {
+            key = kAgedBase + req.priority;
+          } else if (pe.lead > 0) {
+            // The ordinal stays far below kLagStep, so it orders within a lead
+            // step and is exact at this base (spacing 1/64 near 1e14).
+            key = kLagBase + double(std::min(pe.lead - 1, 999)) * kLagStep + req.priority;
+          } else if (use_linear_aging) {
+            const double q_off = static_cast<double>(req.queued_step - lpm_age_epoch_);
+            const double score = static_cast<double>(pe.eff_cached) - age_rate * q_off;
+            key = -score * 1e6 + req.priority * 1e-3;
+          } else if (pe.eff_cached == 0) {
+            // A3: no cached block (any more) -> back to the FCFS priority, not
+            // the cache priority an earlier probe gave it.
+            key = req.priority;
+          } else {
+            key = -static_cast<double>(pe.eff_cached) * 1e6 + req.priority * 1e-3;
+          }
+          // A changed key is one reorder; a steady queue adds nothing per step (F6).
+          // One lookup reads and updates the key (step-2 gate, 2026-11-29).
+          if (waiting_.update_priority_if_changed(pe.req_idx, key)) ++lpm_reorders_;
         }
-        // A changed key is one reorder; a steady queue adds nothing per step (F6).
-        // One lookup reads and updates the key (step-2 gate, 2026-11-29).
-        if (waiting_.update_priority_if_changed(req_idx, key)) ++lpm_reorders_;
       }
     }
 
@@ -3248,7 +3605,7 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
         restored_ready_.pop_front();
         restoring_blocks_ -= ready_ent.reserved_blocks;
         fit_release_(req);
-        block_mgr_.free_request(req_idx);
+        free_live_request_(req_idx);
         req.num_computed_tokens = 0;
         req.status = RequestState::WAITING;
         waiting_.push(req.priority, req_idx, req.client_priority);
@@ -3272,7 +3629,7 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
           restored_ready_.pop_front();
           restoring_blocks_ -= ready_ent.reserved_blocks;
           fit_release_(req);
-          block_mgr_.free_request(req_idx);
+          free_live_request_(req_idx);
           req.num_computed_tokens = 0;
           req.ckpt_restore_missed = true;
           req.status = RequestState::WAITING;
@@ -3290,7 +3647,7 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
         restored_ready_.pop_front();
         restoring_blocks_ -= ready_ent.reserved_blocks;
         fit_release_(req);
-        block_mgr_.free_request(req_idx);
+        free_live_request_(req_idx);
         req.num_computed_tokens = 0;
         req.status = RequestState::WAITING;
         waiting_.push(req.priority, req_idx, req.client_priority);
@@ -4077,7 +4434,7 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
         if (is_cohort_override) {
           // Roll back any cached blocks/planes allocate_slots pinned before
           // failing so no block leaks and waiting_has_partial is not poisoned.
-          block_mgr_.free_request(req_idx);
+          free_live_request_(req_idx);
           req.num_computed_tokens = 0;
           cohort_close_pass_();
           continue;
@@ -4097,7 +4454,7 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
                                          req.num_prompt_tokens)) {
         // No window plane (cannot happen with the sized pool): undo the
         // admission so the next attempt redoes the fast-forward from scratch.
-        block_mgr_.free_request(req_idx);
+        free_live_request_(req_idx);
         req.num_computed_tokens = 0;
         if (is_cohort_override) {
           cohort_close_pass_();
@@ -4119,7 +4476,7 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
         const int32_t plane =
             block_mgr_.restore_checkpoint(req_idx, req.num_computed_tokens);
         if (plane < 0) {
-          block_mgr_.free_request(req_idx);
+          free_live_request_(req_idx);
           req.num_computed_tokens = 0;
           req.ckpt_restore_missed = true;
           if (is_cohort_override) {
@@ -4135,7 +4492,7 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
       // (a save took its slot): undo the admission as above; the retry takes
       // the back-off, never a ring that holds nothing.
       if (!attach_ring_snapshot_(req_idx, req)) {
-        block_mgr_.free_request(req_idx);
+        free_live_request_(req_idx);
         req.num_computed_tokens = 0;
         break;
       }
@@ -4442,6 +4799,20 @@ void SchedulerCore::register_computed_blocks_(int32_t req_idx,
       req_idx, req.block_hash_lo.data() + req.num_cached_blocks,
       req.block_hash_hi.data() + req.num_cached_blocks, req.num_cached_blocks,
       upto - req.num_cached_blocks);
+  // KV events: announce the blocks to routers. A request with a cache key (a
+  // tenant key or a cache_salt) is never announced: plain events carry token
+  // ids, and its blocks are not shared with anyone outside its key.
+  if (block_mgr_.kv_events_on() && req.extra_key_lo == 0 &&
+      req.extra_key_hi == 0) {
+    const int32_t first = req.num_cached_blocks;
+    block_mgr_.publish_stored_blocks(
+        req_idx, req.block_hash_lo.data() + first, first, upto - first,
+        req.token_ids.data() + static_cast<size_t>(first) * block_size_,
+        first > 0, first > 0 ? req.block_hash_lo[first - 1] : 0,
+        static_cast<size_t>(req_idx) < kv_session_tags_.size()
+            ? kv_session_tags_[req_idx]
+            : 0);
+  }
   req.num_cached_blocks = upto;
 }
 
@@ -5069,7 +5440,7 @@ void SchedulerCore::undo_failed_rows(const uint64_t *req_ids,
     if (requeue != nullptr && requeue[i] != 0) {
       // As preempt_lowest_priority does: blocks back to the pool (the prefix
       // before this step stays cached), back to the waiting queue.
-      block_mgr_.free_request(idx);
+      free_live_request_(idx);
       fit_release_(req);
       req.status = RequestState::WAITING;
       release_spec_slot_(req); // as preempt_lowest_priority: re-taken at re-admission
@@ -5269,7 +5640,7 @@ void SchedulerCore::preempt_running_at_(int32_t worst_run_idx) {
   RequestState &req = requests_[worst_req_idx];
 
   // Free blocks
-  block_mgr_.free_request(worst_req_idx);
+  free_live_request_(worst_req_idx);
   fit_release_(req);
 
   // Move back to waiting. The slot goes back with the blocks; re-admission

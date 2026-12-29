@@ -43,10 +43,13 @@ _MODEL_REGISTRY: dict[str, tuple[str, str]] = {
     # The DSA indexer and MTP layer have no target modules; the loader skips
     # them with an explicit count and attention runs full over the MLA cache.
     "GlmMoeDsaForCausalLM": ("tnd.models.deepseek", "TndDeepseekV2ForCausalLM"),
-    # GLM-Edge (glm, chatglm-arch) — Llama-family-compatible dense model:
-    # GQA 6/24, standard RMSNorm + SwiGLU MLP, rope_theta=10000, head_dim=128,
-    # partial_rotary_factor=1.0, attention_bias=False. Same forward contract as
-    # Qwen2 (also mapped to TndLlamaForCausalLM).
+    # GLM-4 / GLM-Edge (model_type glm): a dense model on the Llama class (RMSNorm,
+    # SwiGLU MLP stored fused as gate_up_proj), with two differences. Its rotation
+    # turns the interleaved pairs (2i, 2i+1), not Llama's (i, i + head_dim/2), and only
+    # the first partial_rotary_factor of each head, a value read from the config
+    # (transformers' GlmConfig defaults it to 0.5). TndLlamaForCausalLM builds
+    # PartialInterleavedRotaryEmbedding for it and reorders the q/k rows of each head
+    # once at load (finish_weight_load), so the Llama kernels rotate the right pairs.
     "GlmForCausalLM": ("tnd.models.llama", "TndLlamaForCausalLM"),
     # gpt-oss-20b / gpt-oss-120b: the Llama attention block with a learned sink per head and a
     # 128-token window on the even layers, and 32 / 128 MXFP4 experts on the sm_90 grouped GEMM

@@ -41,6 +41,8 @@ extern "C" {
 #define TND_PH_COUNT_DLOPENS        0u
 #define TND_PH_COUNT_CONFIG_READS   1u
 #define TND_PH_COUNT_PROVIDER_CALLS 2u
+/* Ready-gate calls (posture.h). Not a provider call: the step gate's sum stays 0. */
+#define TND_PH_COUNT_GATE_CALLS     3u
 
 /* Load the plugins for `role`. `config_path` is the --plugin-config value, or
  * NULL to use TND_PLUGIN_CONFIG; with neither, nothing is read. Call once per
@@ -131,6 +133,27 @@ TND_PH_API void tnd_ph_usage_write(uint64_t req_id, uint64_t tenant_id,
 TND_PH_API uint64_t tnd_ph_events_written(void);
 
 TND_PH_API uint64_t tnd_ph_counter(uint32_t which);
+
+/* ---- Start-up report and ready gate (include/tnd/plugin/posture.h) ----
+ *
+ * Deposit one fact for the start-up report: `key` becomes a key of the report's
+ * "facts" object and `json` (one JSON value) its value; a second deposit of the
+ * same key replaces the first. Call it before tnd_ph_load for a fact the
+ * SELECTED-stage gates must see, and before tnd_ph_ready_gate for the FINAL
+ * stage. Returns 1, or 0 for an empty key or text that is not JSON. It reads no
+ * file and calls no plugin. Facts only: never a prompt, a key or a credential. */
+TND_PH_API int tnd_ph_posture_fact(const char *key, const char *json);
+
+/* The start-up report (schema "tnd.posture.v0") as it stands now. Writes at most
+ * cap-1 bytes and a NUL; returns the length the whole report needs. */
+TND_PH_API size_t tnd_ph_posture_report(char *buf, size_t cap);
+
+/* The FINAL stage: call every ready gate once more, just before the process
+ * reports ready. TND_PH_OK when every gate passes or none is registered;
+ * TND_PH_FATAL with `why` when a gate refuses or start-up had already stopped.
+ * A second call calls no gate again and returns OK. With no plugin config it
+ * runs no gate and builds no report. */
+TND_PH_API int tnd_ph_ready_gate(char *why, size_t why_len);
 
 /* Count one call into the provider of `kind`. THE RULE: every place in
  * the engine that calls a function of a provider's call table calls this first,

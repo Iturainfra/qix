@@ -352,3 +352,22 @@ gap looks like a drop.
 - Several copies on one host: scrape the router's port. Do not also scrape the rank ports, or each
   series is counted twice.
 - Tensor-parallel group: scrape rank 0.
+
+## KV event publisher
+
+Present only when the server runs with `--kv-events-config` on ([openai-server.md](openai-server.md#kv-events-for-routers)).
+Rendered by `KvEventPublisher::prometheus` (`csrc/server/kv_events.cpp`). Label: `model_name`.
+
+| Family | Type | Meaning |
+|---|---|---|
+| `tnd_kv_events_messages_total` | counter | messages published, one batch each |
+| `tnd_kv_events_records_total` | counter | stored, removed and cleared records published |
+| `tnd_kv_events_ring_dropped_total` | counter | records dropped because the ring between the engine and the publisher was full; each drop is followed by `AllBlocksCleared` |
+| `tnd_kv_events_resyncs_total` | counter | `AllBlocksCleared` messages sent after a drop |
+| `tnd_kv_events_subscriber_dropped_total` | counter | messages not queued for a subscriber that held `hwm` unsent messages or `max_queue_bytes` unsent bytes |
+| `tnd_kv_events_connections_refused_total` | counter | connections closed at accept because `max_connections` were open |
+| `tnd_kv_events_connections_closed_total` | counter | connections closed for no handshake within 5 s or for more than 16 subscriptions |
+| `tnd_kv_events_subscribers` | gauge | subscribers connected and past the handshake |
+| `tnd_kv_events_session_refused_total` | counter | requests whose session id was not carried: longer than 256 bytes or not valid UTF-8 |
+| `tnd_kv_events_session_expired_total` | counter | stored records published without their session id, because the session table reused the slot |
+

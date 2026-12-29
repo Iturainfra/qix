@@ -23,7 +23,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 __all__ = ["EngramTable", "V41Compressor", "V41Engram", "V41Indexer", "V41RMSNorm",
-           "prefill_visibility", "rope", "select_candidate_blocks"]
+           "prefill_visibility", "rope", "select_candidate_blocks",
+           "select_candidate_blocks_with_ids"]
 
 FP8_BLOCK = 32
 
@@ -34,6 +35,13 @@ FP8_BLOCK = 32
 # its ReLU, the weighted product). The KV sizer's activation headroom is 1 GiB.
 _INDEX_SCORE_ENV = "TND_V41_INDEX_SCORE_MB"
 _INDEX_SCORE_DEFAULT_MB = 512
+
+
+# Bytes one query's selection holds per entry on the chunk road: the bf16 score (2), the
+# candidate pass's padded copy (2), the visibility and candidate masks (1 + 1 + 1), and
+# the top-k's working copy and slack (5). The budget these bytes are counted against is
+# decided once per runner (`tnd.config.v41_select_budget_decision`).
+SELECT_BYTES_PER_SCORE = 12
 
 
 def _index_score_budget_bytes() -> int:
@@ -176,7 +184,8 @@ class V41Engram(nn.Module):
     def forward(self, x: torch.Tensor, hash_ids: torch.Tensor,
                 token_mask: torch.Tensor | None = None,
                 reduce: Callable[[torch.Tensor], torch.Tensor] | None = None,
-                lookup: Callable[[torch.Tensor], torch.Tensor] | None = None) -> torch.Tensor:
+                lookup: Callable[[torch.Tensor], torch.Tensor] | None = None,
+                prefetched: torch.Tensor | None = None) -> torch.Tensor:
         """``x`` ``[..., hc, dim]``; ``hash_ids`` ``[..., n_hash_cols]`` (this layer's
         columns of ``NgramHasher.hash_ids``); ``token_mask`` ``[...]`` bool or None.
 
@@ -188,18 +197,27 @@ class V41Engram(nn.Module):
         - ``lookup``: when each rank has its own tokens (data-parallel attention,
           DEP): ``lookup(hash_ids)`` returns the rows from their owners
           (``deepseek_v41_engram_ep.EngramExchange``).
+        - ``prefetched``: rows already fetched asynchronously by
+          ``EngramExchange.launch_async`` / ``wait_and_get`` (the Engram overlap,
+          ``tnd.config.v41_engram_overlap_decision``).
 
-        A whole table takes neither.
+        A whole table takes none of them.
         """
         if hash_ids.shape[-1] != self.n_hash_cols:
             raise ValueError(f"expected {self.n_hash_cols} hash columns, got {hash_ids.shape[-1]}")
         sharded = self.embed.part < self.embed.num_embeddings
-        if (reduce is not None) and (lookup is not None):
-            raise ValueError("pass `reduce` or `lookup`, not both")
-        if sharded != ((reduce is not None) or (lookup is not None)):
-            raise ValueError("a sharded table needs `reduce` (replicated tokens) or `lookup` "
-                             "(per-rank tokens); a whole table takes neither")
-        if lookup is not None:
+        n_src = sum(v is not None for v in (reduce, lookup, prefetched))
+        if n_src > 1:
+            raise ValueError("pass at most one of `reduce`, `lookup`, or `prefetched`")
+        if sharded != (n_src == 1):
+            raise ValueError("a sharded table needs `reduce` (replicated tokens), `lookup` "
+                             "(per-rank tokens), or `prefetched` rows; a whole table takes none")
+        if prefetched is not None:
+            want = (*hash_ids.shape, self.embed.head_dim)
+            if tuple(prefetched.shape) != want:
+                raise ValueError(f"prefetched Engram rows {tuple(prefetched.shape)} != {want}")
+            vals = prefetched
+        elif lookup is not None:
             vals = lookup(hash_ids)
         else:
             vals = self.embed(hash_ids)
@@ -295,8 +313,40 @@ class V41Compressor(nn.Module):
         return self.norm(x)
 
 
+def select_candidate_blocks_with_ids(logits: torch.Tensor, compress_lens, topk_blocks: int,
+                                     block_size: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """`select_candidate_blocks` returning BOTH the bool mask ``[..., width]`` AND
+    the sorted candidate entry indices ``[..., min(topk_blocks, n_blocks) * block_size]``
+    int32 (-1 where a block scored ``-inf`` or an index lies past ``width``).
+
+    Graph-capturable (zero host sync). Candidate-first scoring
+    ``tnd.config.v41_prefill_cand_first_decision``) uses the ids so candidate-reading
+    indexers score only candidate entries instead of scoring all ``width`` entries and
+    masking afterwards."""
+    width = logits.size(-1)
+    scores = F.pad(logits, (0, -width % block_size), value=float("-inf"))
+    scores = scores.unflatten(-1, (-1, block_size)).amax(dim=-1)
+    n_blocks = scores.size(-1)
+    last = (compress_lens - 1) // block_size
+    scores = scores.masked_fill(torch.arange(n_blocks, device=logits.device) == last,
+                                float("inf"))
+    top = scores.topk(min(topk_blocks, n_blocks), dim=-1)
+    keep_blk = top.values > float("-inf")
+    keep = torch.zeros_like(scores, dtype=torch.bool).scatter_(
+        -1, top.indices, keep_blk)
+    mask = keep.repeat_interleave(block_size, dim=-1)[..., :width]
+    offs = torch.arange(block_size, device=logits.device)
+    raw = top.indices.unsqueeze(-1) * block_size + offs
+    ok = keep_blk.unsqueeze(-1) & (raw < width)
+    # Sort valid ids ascending (invalid slots pushed to `width` then mapped to -1)
+    # so tie scan order matches `0 .. width - 1`.
+    sort_key = torch.where(ok, raw, torch.full_like(raw, width)).flatten(-2).sort(dim=-1).values
+    cand_ids = torch.where(sort_key < width, sort_key, torch.full_like(sort_key, -1)).int()
+    return mask, cand_ids
+
+
 def select_candidate_blocks(logits: torch.Tensor, compress_lens, topk_blocks: int,
-                            block_size: int) -> torch.Tensor:
+                            block_size: int, blocks_only: bool = False) -> torch.Tensor:
     """The first level of DeepSeek-V4.1's two-level selection (layer 20).
 
     ``logits`` ``[..., n]`` index scores, ``-inf`` where a query cannot reach the
@@ -309,6 +359,10 @@ def select_candidate_blocks(logits: torch.Tensor, compress_lens, topk_blocks: in
     ``compress_lens`` is the number of positions each query can see: an int at
     decode, a tensor broadcasting against ``logits``' leading dims at prefill.
     Transcribed from the reference ``select_candidate_blocks``.
+
+    ``blocks_only`` returns the kept blocks ``[..., n_blocks]`` and leaves the expansion
+    to the caller (`expand_candidate_blocks`): ``block_size`` times smaller, for a caller
+    that keeps the mask across layers (`V41PagedRunner._select_chunk` in query slices).
     """
     width = logits.size(-1)
     scores = F.pad(logits, (0, -width % block_size), value=float("-inf"))
@@ -320,6 +374,13 @@ def select_candidate_blocks(logits: torch.Tensor, compress_lens, topk_blocks: in
     top = scores.topk(min(topk_blocks, n_blocks), dim=-1)
     keep = torch.zeros_like(scores, dtype=torch.bool).scatter_(
         -1, top.indices, top.values > float("-inf"))
+    if blocks_only:
+        return keep
+    return keep.repeat_interleave(block_size, dim=-1)[..., :width]
+
+
+def expand_candidate_blocks(keep: torch.Tensor, block_size: int, width: int) -> torch.Tensor:
+    """`select_candidate_blocks`' position mask ``[..., width]`` from its kept blocks."""
     return keep.repeat_interleave(block_size, dim=-1)[..., :width]
 
 
@@ -415,28 +476,33 @@ class V41Indexer(nn.Module):
         return fp4_act_quant(_rope_tail(k, self.rd, freqs), 32)
 
     def scores(self, x: torch.Tensor, qr: torch.Tensor, freqs_q: torch.Tensor,
-               index_k: torch.Tensor) -> torch.Tensor:
+               index_k: torch.Tensor, q_raw: torch.Tensor | None = None) -> torch.Tensor:
         """``x`` ``[B, S, dim]`` (the attention input), ``qr`` ``[B, S, q_lora_rank]``,
         ``freqs_q`` ``[S, rd/2]``, ``index_k`` ``[B, T, index_head_dim]`` -> ``[B, S, T]``.
 
         Each query's scores depend only on that query, so when the ``[B, S, H, T]``
         temporaries would pass ``TND_V41_INDEX_SCORE_MB`` the queries run in slices
         of ``S`` and the slices are concatenated. The math per query is unchanged."""
-        q, w = self.queries(x, qr, freqs_q)
+        q, w = self.queries(x, qr, freqs_q, q_raw=q_raw)
         return self.score(q, w, index_k)
 
     def queries(self, x: torch.Tensor, qr: torch.Tensor, freqs_q: torch.Tensor,
-                positions=None, table=None):
+                positions=None, table=None, q_raw: torch.Tensor | None = None):
         """The index queries ``q [B, S, H, index_head_dim]`` and head weights ``w [B, S, H]``.
 
         Split from ``score`` so a caller that slices its rows (``V41PagedRunner._index_scores``)
         runs these two GEMMs once over every row: a GEMM over fewer rows can round differently.
         ``positions`` + ``table``: the RoPE tail and the fp4 round trip as one launch
-        (V4's `index_query_rows` without its Hadamard rotation, `rope_fused`)."""
+        (V4's `index_query_rows` without its Hadamard rotation, `rope_fused`).
+        ``q_raw``: precomputed ``wq_b(qr)`` output from a joined dense projection
+        (`V41Model.fuse_dense`, D3)."""
         from tnd.models.deepseek_v4_quant import fp4_act_quant
         from tnd.models.deepseek_v41_model import rope_fused
-        wdt = self.wq_b.weight.dtype
-        q = self.wq_b(qr.to(torch.bfloat16 if wdt == torch.uint8 else wdt))
+        if q_raw is None:
+            wdt = self.wq_b.weight.dtype
+            q = self.wq_b(qr.to(torch.bfloat16 if wdt == torch.uint8 else wdt))
+        else:
+            q = q_raw
         if rope_fused(q, positions):
             from tnd.kernels.v4_index_prefill import index_query_rows
             B, S = q.shape[:2]

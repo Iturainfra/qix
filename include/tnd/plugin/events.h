@@ -265,7 +265,38 @@ extern "C" {
 /* ---- Security and admin events: no-loss queue, HTTP and admin threads ------- */
 #define TND_EV_SEC_ADMIT_REJECT  TND_EV_MAKE(TND_EV_SECURITY, 1u) /* an admission stage rejected */
 #define TND_EV_ADMIN_CACHE_RESET TND_EV_MAKE(TND_EV_ADMIN, 1u)    /* /tnd/reset_prefix_cache ran */
-#define TND_EV_ADMIN_MODEL_OPEN  TND_EV_MAKE(TND_EV_ADMIN, 2u)    /* a MODEL_SOURCE opened a model */
+#define TND_EV_ADMIN_MODEL_OPEN  TND_EV_MAKE(TND_EV_ADMIN, 2u)    /* a model is opened: a MODEL_SOURCE's
+                                                                     or the builtin reader's */
+/* /sleep and /wake_up write two records. The first (SLEEP, WAKE) is written
+ * before the action and means "attempted": a refused first record stops the
+ * action (503). The second (SLEEP_RESULT, WAKE_RESULT) is written after it and
+ * says how it ended: the HTTP status the call answered, little-endian (200 done
+ * or already in that state, 400 a bad level, 409 refused after the drain cap,
+ * and so on; csrc/server/sleep_control.h). A refused second record is counted
+ * as lost; the action has already happened. A /sleep with a bad level writes
+ * only a SLEEP_RESULT, with level 0 and status 400. */
+#define TND_EV_ADMIN_SLEEP        TND_EV_MAKE(TND_EV_ADMIN, 3u) /* POST /sleep attempted; payload[0] = level */
+#define TND_EV_ADMIN_WAKE         TND_EV_MAKE(TND_EV_ADMIN, 4u) /* POST /wake_up attempted; payload empty */
+#define TND_EV_ADMIN_SLEEP_RESULT TND_EV_MAKE(TND_EV_ADMIN, 5u) /* payload[0] = level, [1..2] = HTTP status */
+#define TND_EV_ADMIN_WAKE_RESULT  TND_EV_MAKE(TND_EV_ADMIN, 6u) /* payload[0..1] = HTTP status */
+/* An admin route refused its caller with 403 before doing anything:
+ * payload[0] = route (TND_EV_ADMIN_ROUTE_*), payload[1] = why (1: the peer is
+ * not loopback and --sleep-remote is off; 2: the request carries a proxy
+ * header, Forwarded, X-Forwarded-For or X-Real-IP). */
+#define TND_EV_SEC_ADMIN_REFUSED  TND_EV_MAKE(TND_EV_SECURITY, 2u)
+#define TND_EV_ADMIN_ROUTE_SLEEP       1u
+#define TND_EV_ADMIN_ROUTE_WAKE        2u
+#define TND_EV_ADMIN_ROUTE_IS_SLEEPING 3u
+
+/* Codes at or above this one belong to plugins. A plugin writes SECURITY and
+ * ADMIN records through tnd_host_api.events (tnd_plugin.h) only with such a
+ * code; the engine's own codes stay below it. A consumer that does not know a
+ * plugin code should treat its payload as opaque bytes. */
+#define TND_EV_CODE_PROVIDER     0x800000u
+
+/* This host hands drop counts to drain even when nothing is queued (see the
+ * drain member of tnd_events_v1 below). */
+#define TND_EV_DRAIN_ON_DROP 1
 
 #define TND_EV_PAYLOAD_BYTES 56u
 
@@ -321,7 +352,10 @@ typedef struct tnd_events_v1 {
    * full share (FAULT under both overflow settings), or lost in a full fault
    * hand-off. Each one also used a `seq` of its class. `n_classes` is
    * TND_EV_N_CLASSES of the host's build, 7 in v1.0; a provider reads only the
-   * indices below it. The events are valid only during the call. */
+   * indices below it. The events are valid only during the call.
+   * A host that defines TND_EV_DRAIN_ON_DROP also calls drain with n == 0 (and
+   * `ev` possibly NULL) when nothing is queued but a drop count moved since the
+   * last call, so a provider sees a loss that no later record follows. */
   void (*drain)(void *ctx, const tnd_event *ev, size_t n, uint32_t stride,
                 const uint64_t *dropped_by_class, size_t n_classes);
 } tnd_events_v1;

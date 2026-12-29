@@ -38,8 +38,12 @@ pass the dispatch NVLink barrier, which comes after the memset.
 from __future__ import annotations
 
 import contextlib
+import io
 import logging
 import os
+import re
+import sys
+import warnings
 
 import torch
 
@@ -463,6 +467,144 @@ class MegaBuffer:
         return self._rows[t]
 
 
+_EXC_LINE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception)(?::\s*(.+))?$")
+
+
+def _debug_mlopart_on() -> bool:
+    """``TND_DEBUG_MLOPART=1`` (default off): capture and log the full DeepGEMM MLOPart
+    warning and traceback when memory localization fails."""
+    return os.environ.get("TND_DEBUG_MLOPART", "").strip() == "1"
+
+
+def _is_mlopart_text(text: str) -> bool:
+    """True when a warning or stderr block comes from DeepGEMM's MLOPart helper."""
+    low = text.lower()
+    return (
+        "mlopart" in low
+        or "locality domain" in low
+        or "nvidia-cuda-mps-control" in low
+        or (
+            "localiz" in low
+            and ("deep_gemm" in low or "mps" in low or "disabl" in low or "fail" in low)
+        )
+    )
+
+
+def _extract_mlopart_reason(mlopart_warnings: list, stderr_text: str) -> str:
+    """One-line reason from captured DeepGEMM MLOPart warnings and stderr."""
+    lines = [ln.strip() for ln in stderr_text.splitlines() if ln.strip()]
+    bare_exc = None
+    for ln in reversed(lines):
+        m = _EXC_LINE_RE.match(ln)
+        if m:
+            if m.group(1):
+                return ln
+            bare_exc = bare_exc or ln
+    for w in mlopart_warnings:
+        msg = " ".join(str(w.message).split())
+        if msg:
+            return f"{bare_exc}: {msg}" if bare_exc else msg
+    if bare_exc:
+        return bare_exc
+    if lines:
+        return lines[-1]
+    return "MLOPart locality domain initialization failed"
+
+
+def _format_mlopart_detail(mlopart_warnings: list, stderr_text: str) -> str:
+    parts = [f"{w.category.__name__}: {w.message}" for w in mlopart_warnings]
+    st = stderr_text.strip()
+    if st:
+        parts.append(st)
+    return "\n".join(parts)
+
+
+def _reemit_warnings(items: list) -> None:
+    for w in items:
+        warnings.showwarning(w.message, w.category, w.filename, w.lineno,
+                             file=None, line=w.line)
+
+
+_TRACEBACK_HEAD = "Traceback (most recent call last):"
+
+
+def _stderr_blocks(text: str) -> list[str]:
+    """Split captured stderr into blocks, keeping line ends. A Python traceback (its
+    header, the indented frame lines under it, and the exception line) is one block.
+    Every other line is a block of its own."""
+    lines = text.splitlines(keepends=True)
+    blocks: list[str] = []
+    i = 0
+    while i < len(lines):
+        if lines[i].startswith(_TRACEBACK_HEAD):
+            j = i + 1
+            while j < len(lines) and lines[j].startswith((" ", "\t")):
+                j += 1
+            if j < len(lines):
+                j += 1  # the exception line that ends the traceback
+            blocks.append("".join(lines[i:j]))
+            i = j
+        else:
+            blocks.append(lines[i])
+            i += 1
+    return blocks
+
+
+def _split_mlopart_stderr(stderr_text: str, have_mlopart_warning: bool) -> tuple[str, str]:
+    """Return ``(mlopart_text, other_text)`` from captured stderr.
+
+    A block is MLOPart output when its own text names MLOPart, or when it is a traceback
+    ending in ``AssertionError`` while DeepGEMM also raised an MLOPart warning (DeepGEMM
+    prints the assert of its device-count check with no MLOPart words in it). Every other
+    block is someone else's output and goes back to stderr unchanged."""
+    mlopart: list[str] = []
+    other: list[str] = []
+    for block in _stderr_blocks(stderr_text):
+        low = block.lower()
+        is_mlopart = _is_mlopart_text(block) or (
+            have_mlopart_warning
+            and block.startswith(_TRACEBACK_HEAD)
+            and "assertionerror" in low
+        )
+        (mlopart if is_mlopart else other).append(block)
+    return "".join(mlopart), "".join(other)
+
+
+def _call_with_mlopart_guard(fn):
+    """Run ``fn`` (DeepGEMM Mega MoE symmetric-buffer init), capturing MLOPart warnings and
+    stderr tracebacks when localization fails.
+
+    Returns ``(result, off_reason, diagnostic)``. On a node where MLOPart succeeds (or emits
+    no MLOPart output), ``off_reason`` and ``diagnostic`` are ``None`` and ``fn`` runs
+    unchanged. Unrelated warnings and raised exceptions pass through. Captured stderr is
+    filtered block by block (`_split_mlopart_stderr`): only the MLOPart blocks are held
+    back, and every other line is written to stderr even when MLOPart text is present."""
+    stderr_buf = io.StringIO()
+    caught: list[warnings.WarningMessage] = []
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            with contextlib.redirect_stderr(stderr_buf):
+                result = fn()
+    except BaseException:
+        _reemit_warnings(caught)
+        stderr_text = stderr_buf.getvalue()
+        if stderr_text:
+            sys.stderr.write(stderr_text)
+        raise
+    stderr_text = stderr_buf.getvalue()
+    mlopart_warnings = [w for w in caught if _is_mlopart_text(str(w.message))]
+    other_warnings = [w for w in caught if not _is_mlopart_text(str(w.message))]
+    _reemit_warnings(other_warnings)
+    mlopart_stderr, other_stderr = _split_mlopart_stderr(stderr_text, bool(mlopart_warnings))
+    if other_stderr:
+        sys.stderr.write(other_stderr)
+    if not mlopart_warnings and not mlopart_stderr:
+        return result, None, None
+    reason = _extract_mlopart_reason(mlopart_warnings, mlopart_stderr)
+    detail = _format_mlopart_detail(mlopart_warnings, mlopart_stderr)
+    return result, reason, detail
+
+
 class MegaFFNContext:
     """Mega MoE's buffers for the process, and which one a call uses.
 
@@ -509,11 +651,29 @@ class MegaFFNContext:
         # barrier buffer per stream, made on the stream's first call, and making it
         # inside a capture asserts (mega_mhc.hpp:33, mega_gate.hpp:20)
         self._primed: set[int] = set()
+        self.mlopart_off_reason: str | None = None
+        self.mlopart_diagnostic: str | None = None
 
         def make(rows: int) -> MegaBuffer:
-            sym = deep_gemm.get_symm_buffer_for_mega_moe(
-                group if group is not None else _LocalGroup(), self.n_experts, int(rows), self.topk,
-                self.dim, self.inter, num_shared_experts=1, mma_type="fp8xfp4")
+            sym, off_reason, detail = _call_with_mlopart_guard(
+                lambda: deep_gemm.get_symm_buffer_for_mega_moe(
+                    group if group is not None else _LocalGroup(), self.n_experts, int(rows),
+                    self.topk, self.dim, self.inter, num_shared_experts=1, mma_type="fp8xfp4"))
+            if off_reason is not None:
+                if self.mlopart_off_reason is None:
+                    self.mlopart_off_reason = off_reason
+                    logger.warning(
+                        "V4 mega FFN: DeepGEMM memory localization is off (%s); continuing "
+                        "without MLOPart (set TND_DEBUG_MLOPART=1 for the full diagnostic)",
+                        off_reason,
+                    )
+                if _debug_mlopart_on() and detail:
+                    if self.mlopart_diagnostic is None:
+                        self.mlopart_diagnostic = detail
+                        logger.warning("V4 mega FFN: DeepGEMM MLOPart diagnostic:\n%s", detail)
+                    elif detail not in self.mlopart_diagnostic:
+                        self.mlopart_diagnostic = f"{self.mlopart_diagnostic}\n---\n{detail}"
+                        logger.warning("V4 mega FFN: DeepGEMM MLOPart diagnostic:\n%s", detail)
             return MegaBuffer(sym, world, self.n_experts, self.topk)
 
         if world > 1:

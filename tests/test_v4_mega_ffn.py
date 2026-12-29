@@ -22,10 +22,13 @@ one V4 layer's FFN half built from TND's modules in the TRT-LLM expert layout, c
 from __future__ import annotations
 
 import contextlib
+import io
+import logging
 import os
 import sys
 import types
 import unittest
+import warnings
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "python"))
@@ -201,6 +204,177 @@ class BufferChoiceTest(unittest.TestCase):
         self.assertEqual(ctx.slices(ctx.D, 8), [(0, 8)])
         with self.assertRaises(RuntimeError):
             ctx.slices(ctx.D, 9)
+
+
+_MLOPART_WARN = "Failed to initialize MLOPart memory localization; disabling localization"
+_MLOPART_TB = (
+    "Traceback (most recent call last):\n"
+    '  File "/opt/venv/lib/python3.12/site-packages/deep_gemm/utils/mlopart.py", line 142, in init\n'
+    '    assert len(devices) == 2, f"Expected 2 MLOPart devices, got {len(devices)}"\n'
+    "AssertionError: Expected 2 MLOPart devices, got 1\n"
+)
+
+
+class MlopartGuardTest(unittest.TestCase):
+    """DeepGEMM MLOPart failure handling in `MegaFFNContext.__init__` (CPU)."""
+
+    @staticmethod
+    def _build_ctx(on_init, env: dict | None = None):
+        dg = types.ModuleType("deep_gemm")
+        calls = []
+
+        def get_symm_buffer_for_mega_moe(group, n_experts, rows, topk, dim, inter, **kw):
+            calls.append((int(rows), kw))
+            on_init(int(rows))
+            aligned = -(-int(rows) // 960) * 960
+            return types.SimpleNamespace(num_max_tokens_per_rank=aligned,
+                                         buffer=torch.zeros(4096, dtype=torch.int8))
+
+        dg.get_symm_buffer_for_mega_moe = get_symm_buffer_for_mega_moe
+        dg.get_block_m_for_mega_moe = lambda *a: 64
+        layer = types.SimpleNamespace(n_local=256, topk=6, dim=4096, inter=2048)
+        patch_env = {} if env is None else env
+        with mock.patch.dict(sys.modules, {"deep_gemm": dg}), \
+                mock.patch.dict(os.environ, patch_env, clear=False):
+            if env is None or "TND_DEBUG_MLOPART" not in env:
+                os.environ.pop("TND_DEBUG_MLOPART", None)
+            ctx = mg.MegaFFNContext(types.SimpleNamespace(), [layer], 1, 0, 128, 1024)
+        return ctx, calls
+
+    def test_normal_path_preserves_mlopart_and_logs_no_warning(self):
+        outer_err = io.StringIO()
+        with warnings.catch_warnings(record=True) as outer_w, \
+                contextlib.redirect_stderr(outer_err), \
+                self.assertLogs(mg.logger, level="INFO") as logs:
+            warnings.simplefilter("always", UserWarning)
+            ctx, calls = self._build_ctx(lambda _rows: None)
+        self.assertEqual([r for r in logs.records if r.levelno >= logging.WARNING], [])
+        self.assertEqual(outer_w, [])
+        self.assertEqual(outer_err.getvalue(), "")
+        self.assertIsNone(ctx.mlopart_off_reason)
+        self.assertIsNone(ctx.mlopart_diagnostic)
+        self.assertEqual(
+            calls,
+            [(128, {"num_shared_experts": 1, "mma_type": "fp8xfp4"}),
+             (1024, {"num_shared_experts": 1, "mma_type": "fp8xfp4"})],
+        )
+
+    def test_mlopart_failure_suppresses_noise_and_logs_one_clean_line(self):
+        def fail_mlopart(_rows):
+            warnings.warn(_MLOPART_WARN, UserWarning)
+            sys.stderr.write(_MLOPART_TB)
+
+        outer_err = io.StringIO()
+        with warnings.catch_warnings(record=True) as outer_w, \
+                contextlib.redirect_stderr(outer_err), \
+                self.assertLogs(mg.logger, level="WARNING") as logs:
+            warnings.simplefilter("always", UserWarning)
+            ctx, calls = self._build_ctx(fail_mlopart)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(outer_w, [])
+        self.assertEqual(outer_err.getvalue(), "")
+        self.assertEqual(len(logs.records), 1)
+        msg = logs.records[0].getMessage()
+        self.assertIn("memory localization is off", msg)
+        self.assertIn("AssertionError: Expected 2 MLOPart devices, got 1", msg)
+        self.assertIn("TND_DEBUG_MLOPART=1", msg)
+        self.assertNotIn("Traceback (most recent call last)", msg)
+        self.assertEqual(ctx.mlopart_off_reason, "AssertionError: Expected 2 MLOPart devices, got 1")
+        self.assertIsNone(ctx.mlopart_diagnostic)
+
+    def test_debug_env_exposes_and_logs_full_diagnostic(self):
+        def fail_mlopart(_rows):
+            warnings.warn(_MLOPART_WARN, UserWarning)
+            sys.stderr.write(_MLOPART_TB)
+
+        outer_err = io.StringIO()
+        with warnings.catch_warnings(record=True) as outer_w, \
+                contextlib.redirect_stderr(outer_err), \
+                self.assertLogs(mg.logger, level="WARNING") as logs:
+            warnings.simplefilter("always", UserWarning)
+            ctx, _ = self._build_ctx(fail_mlopart, env={"TND_DEBUG_MLOPART": "1"})
+        self.assertEqual(outer_w, [])
+        self.assertEqual(outer_err.getvalue(), "")
+        self.assertEqual(len(logs.records), 2)
+        self.assertIn("memory localization is off", logs.records[0].getMessage())
+        diag_msg = logs.records[1].getMessage()
+        self.assertIn(_MLOPART_WARN, diag_msg)
+        self.assertIn("mlopart.py", diag_msg)
+        self.assertIn("AssertionError: Expected 2 MLOPart devices, got 1", diag_msg)
+        self.assertIsNotNone(ctx.mlopart_diagnostic)
+        self.assertIn(_MLOPART_WARN, ctx.mlopart_diagnostic)
+        self.assertIn("Traceback (most recent call last)", ctx.mlopart_diagnostic)
+
+    def test_unrelated_stderr_beside_mlopart_output_still_reaches_stderr(self):
+        """Only the MLOPart blocks are held back: a line from another library written in
+        the same call reaches stderr, and it does not leak into the reason."""
+        def fail_mlopart_with_neighbour(_rows):
+            sys.stderr.write("NCCL INFO ring 0 ready\n")
+            warnings.warn(_MLOPART_WARN, UserWarning)
+            sys.stderr.write(_MLOPART_TB)
+            sys.stderr.write("allocator: 4096 bytes reserved\n")
+
+        outer_err = io.StringIO()
+        with warnings.catch_warnings(record=True) as outer_w, \
+                contextlib.redirect_stderr(outer_err), \
+                self.assertLogs(mg.logger, level="WARNING") as logs:
+            warnings.simplefilter("always", UserWarning)
+            ctx, _ = self._build_ctx(fail_mlopart_with_neighbour)
+        self.assertEqual(outer_w, [])
+        # D and P each make one call, so each unrelated line shows twice.
+        self.assertEqual(
+            outer_err.getvalue(),
+            "NCCL INFO ring 0 ready\nallocator: 4096 bytes reserved\n" * 2,
+        )
+        self.assertNotIn("Traceback", outer_err.getvalue())
+        self.assertEqual(len(logs.records), 1)
+        self.assertEqual(ctx.mlopart_off_reason, "AssertionError: Expected 2 MLOPart devices, got 1")
+
+    def test_unrelated_output_warning_only_and_exceptions_pass_through(self):
+        def emit_unrelated(rows):
+            if rows == 128:
+                warnings.warn("unrelated allocator notice", UserWarning)
+                sys.stderr.write("unrelated stderr\n")
+
+        outer_err = io.StringIO()
+        with warnings.catch_warnings(record=True) as outer_w, \
+                contextlib.redirect_stderr(outer_err), \
+                self.assertLogs(mg.logger, level="INFO") as logs:
+            warnings.simplefilter("always", UserWarning)
+            ctx, _ = self._build_ctx(emit_unrelated)
+        self.assertEqual([r for r in logs.records if r.levelno >= logging.WARNING], [])
+        self.assertEqual([str(w.message) for w in outer_w], ["unrelated allocator notice"])
+        self.assertEqual(outer_err.getvalue(), "unrelated stderr\n")
+        self.assertIsNone(ctx.mlopart_off_reason)
+
+        def warn_only_paired_bare_assert(_rows):
+            warnings.warn(_MLOPART_WARN, UserWarning)
+            sys.stderr.write("Traceback (most recent call last):\nAssertionError\n")
+
+        outer_err = io.StringIO()
+        with warnings.catch_warnings(record=True) as outer_w, \
+                contextlib.redirect_stderr(outer_err), \
+                self.assertLogs(mg.logger, level="WARNING") as logs:
+            warnings.simplefilter("always", UserWarning)
+            ctx, _ = self._build_ctx(warn_only_paired_bare_assert)
+        self.assertEqual(outer_w, [])
+        self.assertEqual(outer_err.getvalue(), "")
+        self.assertEqual(ctx.mlopart_off_reason, f"AssertionError: {_MLOPART_WARN}")
+        self.assertEqual(len(logs.records), 1)
+
+        def boom(_rows):
+            warnings.warn("pre-crash notice", UserWarning)
+            sys.stderr.write("fatal detail\n")
+            raise RuntimeError("boom")
+
+        outer_err = io.StringIO()
+        with warnings.catch_warnings(record=True) as outer_w, \
+                contextlib.redirect_stderr(outer_err), \
+                self.assertRaisesRegex(RuntimeError, "boom"):
+            warnings.simplefilter("always", UserWarning)
+            self._build_ctx(boom)
+        self.assertEqual([str(w.message) for w in outer_w], ["pre-crash notice"])
+        self.assertEqual(outer_err.getvalue(), "fatal detail\n")
 
 
 def _mtp_self(ffn, fused: bool):

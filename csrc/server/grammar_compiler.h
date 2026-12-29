@@ -429,9 +429,12 @@ public:
   //     its thread (and lands in XGrammar's cache, so a retry finds it); one
   //     still waiting for a slot gives up when no other request waits for it.
   // Throws GrammarCompileError for a grammar XGrammar rejects.
+  // `req_id` and `rctx` name the request to the compile gate (CompileRequest);
+  // nothing else here reads them. `rctx` is read only during the gate's `admit`.
   std::shared_ptr<tnd::GrammarState> compile(const GrammarSpec &spec,
                                              uint64_t deadline_at_ns = 0, uint64_t owner = 0,
-                                             int http_held = 0);
+                                             int http_held = 0, uint64_t req_id = 0,
+                                             const tnd_request_ctx *rctx = nullptr);
 
   // One line for the start-up log: what was derived, and from what.
   const std::string &describe() const { return describe_; }
@@ -461,8 +464,9 @@ public:
   void set_admission_policy(AdmissionPolicy policy) { lanes_->set_policy(std::move(policy)); }
   // Asked before each compile queues, told after each ends (CompileGate,
   // grammar_compile_lanes.h). An empty gate puts "admit everything" back.
-  // These two calls are the whole seam for a per-tenant budget, and they are
-  // C++ only: nothing binds them to the plugin host yet.
+  // These two calls are the whole seam for a per-tenant budget.
+  // csrc/server/work_budget_binding.cpp binds a plugin's work-budget table
+  // (tnd/plugin/work_budget.h) to them.
   void set_compile_gate(CompileGate gate);
 
   // Counters since start-up, and the lanes' state now.
@@ -510,7 +514,8 @@ private:
   // Waits for another request's compile. Null: its leader gave up; start over.
   std::shared_ptr<tnd::GrammarState> join(InFlight &flight, uint64_t deadline_at_ns, int http_held);
   std::shared_ptr<tnd::GrammarState> compile_as_leader(const GrammarSpec &spec, uint64_t deadline_at_ns,
-                                                       uint64_t owner, int http_held, Lead lead);
+                                                       uint64_t owner, int http_held, Lead lead,
+                                                       uint64_t req_id, const tnd_request_ctx *rctx);
   GrammarCompileBusy busy(CompileLane lane) const; // the 503 of a request that may not wait
   explicit GrammarCompilerService(std::shared_ptr<Impl> impl, int vocab_size,
                                   std::string describe, GrammarCompilerOptions options);

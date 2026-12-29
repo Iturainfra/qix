@@ -272,6 +272,9 @@ struct RequestState {
     uint64_t extra_key_lo = 0;
     uint64_t extra_key_hi = 0;
 
+    // The request's tenant is NOT a field here: it sits in
+    // SchedulerCore::tenant_ids_, beside requests_, so this struct keeps its size.
+
     // How many leading blocks have been registered in the prefix cache. The
     // caching sites advance from here rather than deriving a window from
     // prev_computed, so a step that registers fewer blocks than it crossed
@@ -1360,6 +1363,19 @@ public:
     // memory cap, so the retried step is smaller. 0 = off.
     void set_oom_prefill_cap(int32_t rows) { oom_prefill_cap_ = rows > 0 ? rows : 0; }
     int32_t oom_prefill_cap() const { return oom_prefill_cap_; }
+    // A cap on the rows of a step, decode and prompt rows together, set after
+    // an out-of-memory that fewer prompt rows would not have avoided (the
+    // sampler's buffers grow with rows x vocabulary, whatever the rows are).
+    // schedule() then takes at most this many rows and admits no request past
+    // it. The running requests it did not reach go first on the next step, so
+    // every running request advances once in ceil(running / cap) steps.
+    // While the cap is on, Phase 1 keeps that order (no computed-rows-first
+    // partition) and request priority preempts nothing (arrival_preempt_): a
+    // classed head waits for a row like any other. UNMEASURED with priorities.
+    // 0 = off, and then schedule() compares the integer with 0 four times a
+    // step and changes nothing.
+    void set_oom_row_cap(int32_t rows) { oom_row_cap_ = rows > 0 ? rows : 0; }
+    int32_t oom_row_cap() const { return oom_row_cap_; }
 
     // ---- The prompt rows the EP group's memory carries ----
     //
@@ -1715,6 +1731,11 @@ public:
     //     (tnd_request_ctx.priority, vLLM's `priority`). 0 (default) keeps the
     //     waiting order and the preemption choice exactly as before. See
     //     RequestState::client_priority.
+    //   tenant_id: the tenant the identity stage of ADMISSION named
+    //     (tnd_request_ctx.tenant_id, include/tnd/plugin/request.h), kept in
+    //     tenant_ids_. 0 (default) = no tenant. With KV tracking on it is the KV
+    //     namespace of the request's slot, from this call until the request
+    //     retires; with tracking off nothing reads it.
     void add_request(uint64_t req_id, const int32_t* tokens, int32_t n,
                      int32_t max_output,
                      TaskType task = TaskType::GENERATE,
@@ -1722,7 +1743,12 @@ public:
                      int32_t num_spec_tokens = 0,
                      uint64_t extra_key_lo = 0, uint64_t extra_key_hi = 0,
                      int32_t eos_floor = 0, int64_t deadline_ms = 0,
-                     int32_t priority = 0, bool grammar_late_mask = false);
+                     int32_t priority = 0, bool grammar_late_mask = false,
+                     uint64_t tenant_id = 0);
+    // Give a request the session tag its KV event records carry (0 clears it).
+    // Call after add_request and before the next step: a block registered before
+    // the call is announced without a session. Unknown id: no effect.
+    void set_request_kv_session(uint64_t req_id, uint32_t tag);
     void abort_request(uint64_t req_id);
 
     // DEFERRED TOKEN MASK (async serve loop). On: a grammar request whose
@@ -2110,16 +2136,40 @@ public:
     // lpm_age_steps > 0 replaces B. Cost: O(1) per finish / admission plus the pinned blocks; a rotation
     // scans the members once.
     static constexpr int64_t kStayMinIdleSteps = 8;
-    // Seating order for waiting turns when the host tier is enabled (plan §17).
+    // Seating order for waiting turns (plan §17, §19).
     enum class SeatOrder : uint8_t {
         kStaySet = 0,
         kArrival = 1,
     };
-    // Under the host tier, seat waiting turns in arrival order while the host
-    // tier is spilling and has room for the conversations in play (default
-    // true; false restores the stay set and LPM queue order).
+    // Seat waiting turns in arrival order when either:
+    //   1. the host tier is spilling and GPU + host combined hold the
+    //      conversations in play (plan §17; controlled by
+    //      set_kv_host_arrival_order, default true), or
+    //   2. opt-in via set_kv_gpu_fit_arrival_order (default false; plan §19):
+    //      the server is row-bound (in_play > max_num_seqs_) and every
+    //      conversation's KV fits in the GPU pool alone (est_tokens <=
+    //      pool_tokens), with hysteresis deadband + min hold steps (all
+    //      UNMEASURED on GPU) to prevent per-step flipping and stay-set unpins.
+    static constexpr double kGpuFitExitRowsFactor = 0.85;   // UNMEASURED on GPU: exit Case 2 when in_play <= max_num_seqs_ - ceil((1 - factor) * max_num_seqs_)
+    static constexpr double kGpuFitExitPoolFactor = 1.05;   // UNMEASURED on GPU: exit Case 2 when est_tokens > factor * pool_tokens (or planes > factor * num_window_planes)
+    static constexpr int64_t kGpuFitMinHoldSteps = 8;       // UNMEASURED on GPU: min steps held in Case 2 after entry
     void set_kv_host_arrival_order(bool on);
     bool kv_host_arrival_order() const { return host_arrival_on_; }
+    void set_kv_gpu_fit_arrival_order(bool on);
+    bool kv_gpu_fit_arrival_order() const { return gpu_fit_arrival_on_; }
+    // Opt-in row-bound fair-share aging (default false; plan §19): cap
+    // fair_share_resident_() by max_num_seqs_ (m_eff = min(m_kv, max_num_seqs_))
+    // and activate stay_bound_steps() when in_play > max_num_seqs_ even while
+    // KV demand fits the pool (without the KV refill floor when !kv_overfull).
+    void set_kv_row_bound_aging(bool on) { row_bound_aging_on_ = on; }
+    bool kv_row_bound_aging() const { return row_bound_aging_on_; }
+    // Opt-in linear LPM aging (default false; plan §19): over [0, age_steps),
+    // order Tier-3 waiters by stationary score eff_cached - (M / B) * (q_r -
+    // epoch) so older waiters smoothly overtake smaller fresh hits before the
+    // hard kAgedBase cap while performing O(0) heap reorders per step on a
+    // steady queue (F6).
+    void set_lpm_linear_aging(bool on);
+    bool lpm_linear_aging() const { return lpm_linear_aging_on_; }
     SeatOrder seat_order() const;
     void set_kv_stay_set(bool on);
     bool kv_stay_set() const { return stay_on_; }
@@ -2399,6 +2449,12 @@ public:
 
     // Accessors
     const RequestState& get_request(uint64_t req_id) const;
+    // The tenant of a live request (tenant_ids_); 0 for a request with no tenant
+    // and for an id the scheduler does not hold.
+    uint64_t request_tenant(uint64_t req_id) const {
+        auto it = req_id_to_idx_.find(req_id);
+        return it == req_id_to_idx_.end() ? 0 : tenant_of_(it->second);
+    }
     const RequestState& get_request_by_index(int32_t idx) const { return requests_[idx]; }
     int32_t num_running() const { return static_cast<int32_t>(running_.size()); }
     int32_t num_waiting() const {
@@ -2643,6 +2699,10 @@ private:
     // Once per step, before admission: counts the steps seat_order() is kArrival and its flips
     // (StaySetStats), then sync_seat_order_() lets go of the stay pins and LPM holds.
     void seat_order_step_();
+    void sync_seat_order_latch_(bool count_step);
+    SeatOrder seat_order_eval_(bool *via_case2) const;
+    bool seat_order_case2_(int32_t in_play, int64_t est_tokens,
+                           int64_t pool_tokens) const;
     bool arrival_in_force_ = false;      // the decision the last step took
     int64_t arrival_order_steps_ = 0;
     int64_t arrival_order_flips_ = 0;
@@ -2681,6 +2741,22 @@ private:
     }
     int64_t stay_spilled_blocks_ = 0;
     BlockManager::KvReassign kv_reassign_;  // see kv_reassign()
+    // Give back the blocks of a request that lives on: a preempted request, a
+    // released hold, an admission that is undone. BlockManager::free_request()
+    // resets the slot's KV namespace to 0, so this names the request's tenant
+    // again for its next placement. A request that retires calls free_request()
+    // directly and its slot stays in namespace 0 until add_request() reuses it.
+    // With KV tracking off this is free_request() and one test.
+    void free_live_request_(int32_t req_idx) {
+        block_mgr_.free_request(req_idx);
+        if (block_mgr_.kv_sec_enabled()) [[unlikely]]
+            block_mgr_.set_slot_namespace(req_idx, tenant_of_(req_idx));
+    }
+    // The tenant of the request at requests_[idx]; 0 when tenant_ids_ does not
+    // reach idx (no tenant was ever set for that slot).
+    uint64_t tenant_of_(int32_t idx) const {
+        return static_cast<size_t>(idx) < tenant_ids_.size() ? tenant_ids_[idx] : 0;
+    }
     // Drops one pin other than `except`'s. False when there is none.
     // A member with no turn waiting goes first (the earliest joined).
     // Among members whose turn waits, the order depends on the pool:
@@ -2747,6 +2823,23 @@ private:
     // Request storage
     std::vector<RequestState> requests_;
     absl::flat_hash_map<uint64_t, int32_t> req_id_to_idx_;
+
+    // KV events: kv_session_tags_[i] is the session tag of the request at
+    // requests_[i], 0 for none. Empty until the first tag is set, so a server
+    // with events off never touches it. It is NOT a RequestState field: one more
+    // field there made the struct larger and every function that indexes
+    // requests_ slower (+0.59 % driver instructions per step with events off,
+    // scripts/plugin_abi/step_gate.sh, 2026-12-22).
+    std::vector<uint32_t> kv_session_tags_;
+
+    // tenant_ids_[i] is the tenant of the request at requests_[i]
+    // (add_request's tenant_id), 0 for none. Empty until the first
+    // request with a tenant, so an engine with no identity provider never
+    // writes it. Like kv_session_tags_, it is NOT a RequestState field: a
+    // 32-bit field there cost +0.56 % driver instructions per step
+    // (scripts/plugin_abi/step_gate.sh, 2026-12-28,
+    //_server.md §7.8), and this one is 64 bits.
+    std::vector<uint64_t> tenant_ids_;
 
     // Free indices in requests_ vector for reuse
     std::vector<int32_t> free_indices_;
@@ -2886,6 +2979,13 @@ private:
     std::vector<int32_t> preempt_order_scratch_;
     std::vector<int32_t> still_running_scratch_;
     std::vector<int32_t> waiting_indices_scratch_;
+    struct LpmProbeEntry {
+        int32_t req_idx;
+        int32_t eff_cached;
+        int32_t lead;
+        bool aged;
+    };
+    std::vector<LpmProbeEntry> lpm_probe_scratch_;
     std::vector<RequestView> preemption_views_scratch_;
 
     // Config
@@ -2903,6 +3003,8 @@ private:
     PromptMemoryBudget::Decision prompt_mem_last_;
     // Prompt-row cap after a forward out-of-memory (set_oom_prefill_cap). 0 = off.
     int32_t oom_prefill_cap_ = 0;
+    // Row cap after a forward out-of-memory (set_oom_row_cap). 0 = off.
+    int32_t oom_row_cap_ = 0;
     // This rank's own memory bound on prompt rows, as the last schedule()
     // applied it (prompt_rows_bound); 0 = none.
     int32_t prompt_rows_bound_ = 0;
@@ -3014,6 +3116,12 @@ private:
     // Stay set (see set_kv_stay_set).
     bool stay_on_ = false;
     bool host_arrival_on_ = true;
+    bool gpu_fit_arrival_on_ = false;
+    bool gpu_fit_arrival_active_ = false;
+    int64_t gpu_fit_entered_step_ = -1;
+    bool row_bound_aging_on_ = false;
+    bool lpm_linear_aging_on_ = false;
+    int64_t lpm_age_epoch_ = -1;
     absl::flat_hash_map<int32_t, StayMember> stay_;  // key: KvDemand conversation id
     int64_t stay_pinned_blocks_ = 0;
     int32_t stay_pinned_ = 0;
@@ -3071,8 +3179,9 @@ private:
     // finish rate: conversations x gap.
     int64_t fair_share_steps_() const;
     int32_t fair_share_convs_() const;
-    // m: the conversations the pool holds. B of the fair share, in steps
-    // (before the refill floor), for that m.
+    // m: the conversations the pool holds (or min(m_kv, max_num_seqs_) when
+    // set_kv_row_bound_aging(true)). B of the fair share, in steps (before the
+    // refill floor), for that m.
     double fair_share_resident_(int64_t pool, int64_t demand) const;
     double fair_share_bound_(double m) const;
     bool fair_share_in_force_() const;

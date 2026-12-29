@@ -41,6 +41,25 @@ class DelegateTest(unittest.TestCase):
         self.assertEqual(self._run(argv),
                          [["/usr/bin/tnd-serve", "--rank-python", sys.executable, "--", *argv]])
 
+    def test_the_api_key_goes_to_the_environment_not_to_tnd_serves_argv(self):
+        # --api-key: tnd-serve reads QIX_API_KEY, so the key is not on its command
+        # line nor in the "auto-config: exec" log line.
+        os.environ.pop("QIX_API_KEY", None)
+        seen = []
+
+        class _Stop(Exception):
+            pass
+
+        def fake_layout(args, raw_argv):
+            seen.append(list(raw_argv))
+            raise _Stop()
+
+        with mock.patch.object(serve, "_auto_config_layout", side_effect=fake_layout):
+            with self.assertRaises(_Stop):
+                serve.main(["--model", "m", "--api-key", "SENTINEL-KEY", "--port", "8000"])
+        self.assertEqual(seen, [["--model", "m", "--port", "8000"]])
+        self.assertEqual(os.environ.get("QIX_API_KEY"), "SENTINEL-KEY")
+
     def test_a_rank_started_by_tnd_serve_does_not_delegate_again(self):
         os.environ["TND_AUTOCONFIG_CHILD"] = "1"
         self.assertEqual(self._run(["--model", "m"]), [])

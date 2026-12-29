@@ -19,6 +19,11 @@ runs its built-in behaviour.
   machines. The open engine ships starter profiles ([supported-models.md](supported-models.md)).
 - **Per-tenant scheduling.** Weighted fair share across tenants, SLO classes, and per-tenant
   admission and quotas. The open scheduler has no notion of a tenant.
+- **Sign-in beyond one static key.** The open engine checks one shared key (`--api-key`,
+  [trusted-network.md](trusted-network.md#the-api-key)). Several keys, keys per team, rotation
+  without a restart, hashed keys read from a file, roles and an audit of key use are identity
+  providers that fill the `ADMISSION` hook. TLS client certificates (mutual TLS) are not in the
+  open engine either; server-side TLS is (`--ssl-certfile`, [trusted-network.md](trusted-network.md#tls)).
 - **Operations providers.** Providers that fill the operations hooks of the plugin ABI.
   The open engine carries the hooks and its own builtins only.
 - **The observability pack.** Per-tenant usage attribution, a flight recorder, and an external

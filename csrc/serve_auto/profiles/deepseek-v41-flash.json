@@ -71,7 +71,7 @@
       "env": {
         "TND_V41_SERVE": "1"
       },
-      "reason": "EP4 groups (two on 8 GPUs), the B200 measured shape; a B300 holds more KV per rank at the same width. UNMEASURED on B300."
+      "reason": "EP4 groups (two on 8 GPUs), the B200 measured shape; a B300 holds more KV per rank at the same width. Single-copy EP8 (1 group of 8 ranks; 79.5 GB of weights per GPU vs 140.9 GB at EP4) is opt-in with --layout ep --group-size 8 --groups 1 and UNMEASURED. UNMEASURED on B300."
     },
     {
       "refuse": "DeepSeek-V4.1-Flash has no measured layout on {gpus}x {gpu_name}: it runs as EP on 2 GPUs or in groups of 4 on B200 / B300 (sm_100 / sm_103 kernels). Pass the layout flags yourself to try anyway."

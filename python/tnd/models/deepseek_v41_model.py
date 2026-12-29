@@ -22,13 +22,16 @@ Part of the V4.1-Flash model port, Phases 2-6.
 
 from __future__ import annotations
 
+import logging
 import os
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from tnd.config import v41_fuse_dense_decision
 from tnd.models.deepseek_v41 import LayerRole, V41Config, layer_roles
+from tnd.models.deepseek_v41_dspark import DSparkDraftModel
 from tnd.models.deepseek_v41_engram import EngramLayout, NgramHasher
 from tnd.models.deepseek_v41_layers import (
     FP8_BLOCK,
@@ -42,6 +45,8 @@ from tnd.models.deepseek_v41_layers import (
 )
 
 __all__ = ["V41Attention", "V41Block", "V41Model", "window_slots"]
+
+logger = logging.getLogger(__name__)
 
 
 def _dense_linear(fp8: bool, bf: dict, device):
@@ -87,6 +92,62 @@ def _rope_tail(x: torch.Tensor, rd: int, freqs: torch.Tensor, inverse: bool = Fa
 _ROPE_FUSED_ENV = "TND_V41_ROPE_FUSED"
 _INDEX_FUSED_ENV = "TND_V41_INDEX_FUSED"
 _COMPRESS_FUSED_ENV = "TND_V41_COMPRESS_FUSED"
+# A dense pair that cannot be joined (`_join_dense_pair` returned None): it runs as two
+# GEMMs from then on, and the join is not tried again.
+_JOIN_FAILED = object()
+
+
+def _pair_live(joined, a: nn.Module, b: nn.Module) -> bool:
+    """True when ``joined`` still backs both ``a`` and ``b`` on the same device."""
+    if joined is None:
+        return False
+    if isinstance(joined, torch.Tensor):
+        s_ptr = joined.untyped_storage().data_ptr()
+        return (a.weight.untyped_storage().data_ptr() == s_ptr
+                and b.weight.untyped_storage().data_ptr() == s_ptr
+                and a.weight.device == joined.device
+                and b.weight.device == joined.device)
+    w_ptr = joined.weight.untyped_storage().data_ptr()
+    sc_ptr = joined.scale.untyped_storage().data_ptr()
+    return (a.weight.untyped_storage().data_ptr() == w_ptr
+            and b.weight.untyped_storage().data_ptr() == w_ptr
+            and a.scale.untyped_storage().data_ptr() == sc_ptr
+            and b.scale.untyped_storage().data_ptr() == sc_ptr
+            and a.weight.device == joined.weight.device
+            and b.weight.device == joined.weight.device)
+
+
+def _join_dense_pair(a: nn.Module, b: nn.Module):
+    """Concatenate ``[a, b]`` along dim 0 (bf16 ``nn.Linear`` or
+    ``Fp8BlockLinear`` with 32x32 scales — row concatenation of weights and
+    scales is mathematically exact). Returns None if incompatible."""
+    from tnd.kernels.v4_decode_fused import concat_fp8_linears, concat_linears
+    joined = concat_linears([a, b])
+    if joined is None:
+        joined = concat_fp8_linears([a, b])
+    return joined
+
+
+def _run_dense_pair(joined, a: nn.Module, b: nn.Module, x: torch.Tensor):
+    """Run ``joined`` (or ``a`` and ``b`` separately when None) on ``x [..., K]``,
+    returning ``(out_a [..., Na], out_b [..., Nb])``."""
+    if joined is None:
+        wdt = a.weight.dtype
+        xa = x.to(torch.bfloat16 if wdt == torch.uint8 else wdt)
+        wdt_b = b.weight.dtype
+        xb = x.to(torch.bfloat16 if wdt_b == torch.uint8 else wdt_b)
+        return a(xa), b(xb)
+    lead = x.shape[:-1]
+    x2 = x.reshape(-1, x.shape[-1])
+    if isinstance(joined, torch.Tensor):
+        xin = x2 if x2.dtype == joined.dtype else x2.to(joined.dtype)
+        y = F.linear(xin, joined)
+    else:
+        xin = x2 if x2.dtype == torch.bfloat16 else x2.to(torch.bfloat16)
+        y = joined(xin)
+    na, nb = a.out_features, b.out_features
+    ya, yb = y.split([na, nb], dim=-1)
+    return ya.reshape(*lead, na), yb.reshape(*lead, nb)
 
 
 def compress_fused(x: torch.Tensor, positions) -> bool:
@@ -186,6 +247,39 @@ class V41Attention(nn.Module):
                                    cfg.norm_eps, device=device, dense_fp8=dense_fp8)
                         if role.index_source else None)
 
+    def _joined_pair(self, attr: str, a: nn.Module, b: nn.Module):
+        """The joined ``a | b`` projection kept in plain attribute ``attr`` (the state dict
+        is unchanged), built on first use; None runs the pair as two GEMMs.
+
+        A pair that cannot be joined is recorded once, logged once, and never tried again.
+        A pair not built before a CUDA-graph capture runs as two GEMMs inside the capture:
+        a weight concatenated during capture would live in the graph's pool."""
+        joined = getattr(self, attr, None)
+        if joined is _JOIN_FAILED:
+            return None
+        if _pair_live(joined, a, b):
+            return joined
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            return None
+        joined = _join_dense_pair(a, b)
+        if joined is None:
+            logger.info("DeepSeek-V4.1 %s: %s and %s cannot be joined into one GEMM; they run "
+                        "as two", attr.strip("_"), type(a).__name__, type(b).__name__)
+            object.__setattr__(self, attr, _JOIN_FAILED)
+            return None
+        object.__setattr__(self, attr, joined)
+        return joined
+
+    def _wqa_wkv(self):
+        """The joined ``wq_a | wkv`` projection, or None (`_joined_pair`)."""
+        return self._joined_pair("_wqa_wkv_joined", self.wq_a, self.wkv)
+
+    def _wqb_ix_wqb(self):
+        """The joined ``attn.wq_b | indexer.wq_b`` projection (index sources only), or None."""
+        if self.indexer is None:
+            return None
+        return self._joined_pair("_wqb_ix_wqb_joined", self.wq_b, self.indexer.wq_b)
+
     def queries(self, x: torch.Tensor, freqs: torch.Tensor, positions=None, table=None):
         """``x`` ``[B, S, dim]`` -> ``(q [B, S, H, D], qr [B, S, q_lora_rank])``.
         ``freqs`` is each token's RoPE row ``[B, S, rd/2]`` (the torch chain);
@@ -203,15 +297,45 @@ class V41Attention(nn.Module):
         q = self.wq_b(qr).unflatten(-1, (self.n_heads, self.head_dim))
         return _rope_tail(q, self.rd, freqs), qr
 
-    def window_kv(self, x: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
+    def queries_with_wkv(self, x: torch.Tensor, freqs: torch.Tensor, positions=None,
+                         table=None, *, fuse_indexer: bool = False):
+        """Joined dense projection entry point (`V41Model.fuse_dense`, D3):
+        runs ``wq_a | wkv`` in one GEMM, and when ``fuse_indexer`` is True on an
+        index source layer runs ``attn.wq_b | indexer.wq_b`` in one GEMM.
+        Returns ``(q, qr, wkv_proj, ix_q_raw)``."""
+        B, S = x.shape[:2]
+        q_a, wkv_proj = _run_dense_pair(self._wqa_wkv(), self.wq_a, self.wkv, x)
+        use_rope = rope_fused(x, positions)
+        if use_rope:
+            from tnd.kernels.v4_decode_fused import heads_rope, rms_weighted
+            qr = rms_weighted(q_a.contiguous(), self.q_norm.weight, self.q_norm.eps)
+        else:
+            qr = self.q_norm(q_a)
+        ix_q_raw = None
+        if fuse_indexer and self.indexer is not None:
+            q_raw, ix_q_raw = _run_dense_pair(self._wqb_ix_wqb(), self.wq_b,
+                                              self.indexer.wq_b, qr)
+        else:
+            q_raw = self.wq_b(qr)
+        if use_rope:
+            q = heads_rope(q_raw.reshape(B * S, self.n_heads, self.head_dim), table,
+                           positions.reshape(-1), self.rd).view(B, S, self.n_heads, self.head_dim)
+        else:
+            q = _rope_tail(q_raw.unflatten(-1, (self.n_heads, self.head_dim)), self.rd, freqs)
+        return q, qr, wkv_proj, ix_q_raw
+
+    def window_kv(self, x: torch.Tensor, freqs: torch.Tensor,
+                  wkv_proj: torch.Tensor | None = None) -> torch.Tensor:
         """This layer's window K/V for ``x``: norm, RoPE tail, FP8 round trip with a
         power-of-two scale per 32 (the whole vector, RoPE tail included)."""
         from tnd.kernels.v4_fp8_linear import fp8_round_trip
-        kv = _rope_tail(self.kv_norm(self.wkv(x)), self.rd, freqs)
+        raw = self.wkv(x) if wkv_proj is None else wkv_proj
+        kv = _rope_tail(self.kv_norm(raw), self.rd, freqs)
         return fp8_round_trip(kv, 32)
 
     def window_kv_write(self, x: torch.Tensor, freqs: torch.Tensor, window, layer: int,
-                        slots: torch.Tensor, positions=None, table=None) -> torch.Tensor:
+                        slots: torch.Tensor, positions=None, table=None,
+                        wkv_proj: torch.Tensor | None = None) -> torch.Tensor:
         """`window_kv` and its write into ``window`` (`V41WindowStore.write` at
         ``slots [B*S]``, -1 = trash) as one call: the fused kernel
         (`norm_rope_write_v41`) when `rope_fused`, else the two torch steps.
@@ -219,11 +343,12 @@ class V41Attention(nn.Module):
         B, S = x.shape[:2]
         if rope_fused(x, positions):
             from tnd.kernels.v4_decode_fused import norm_rope_write_v41
-            kv = norm_rope_write_v41(self.wkv(x).reshape(B * S, self.head_dim), self.kv_norm.weight,
+            raw = self.wkv(x) if wkv_proj is None else wkv_proj
+            kv = norm_rope_write_v41(raw.reshape(B * S, self.head_dim), self.kv_norm.weight,
                                      self.kv_norm.eps, table, positions.reshape(-1), window, layer,
                                      slots, self.rd)
             return kv.view(B, S, self.head_dim)
-        kv = self.window_kv(x, freqs)
+        kv = self.window_kv(x, freqs, wkv_proj=wkv_proj)
         window.write(layer, slots, kv.reshape(B * S, -1))
         return kv
 
@@ -361,10 +486,16 @@ class V41Block(nn.Module):
 class V41Model(nn.Module):
     """The V4.1 backbone and head. See the module docstring."""
 
+    # Develop's path for a model built without ``__init__``; ``__init__`` sets both from
+    # `tnd.config.v41_fuse_dense_decision`, once.
+    fuse_dense = False
+    fuse_dense_reason = "not decided (built without __init__)"
+
     def __init__(self, cfg: V41Config, hasher: NgramHasher | None, max_batch_size: int,
                  max_seq_len: int, device=None, stacked_experts: bool = False,
                  engram_shard: tuple[int, int] = (0, 1), eager_caches: bool = True,
-                 engram_offload: bool = False, dense_fp8: bool = False):
+                 engram_offload: bool = False, dense_fp8: bool = False,
+                 load_dspark: bool | None = None):
         """``stacked_experts``: routed experts as packed FP4 stacks
         (``V4StackedExperts``), this EP rank's share only (``TND_EP_WORLD_SIZE`` /
         ``TND_EP_RANK``). ``engram_shard``: ``(rank, world)`` row shard of each
@@ -376,10 +507,22 @@ class V41Model(nn.Module):
         (``EngramTable(offload=True)``). ``dense_fp8``: the attention and indexer
         projections keep the checkpoint's FP8 bytes and 32x32 scales
         (``Fp8BlockLinear(block=32)``) and compute the reference's FP8 GEMM, instead
-        of bf16 weights dequantised at load."""
+        of bf16 weights dequantised at load. ``load_dspark``: ``True`` keeps the draft
+        roles and attaches the replicated-expert DSpark draft stages at ``self.mtp``
+        (a library caller); ``None`` asks `tnd.config.v41_dspark_decision`, which is
+        off in serving and refuses ``TND_DSPARK=1``."""
         super().__init__()
         self.cfg = cfg
-        self.roles = [r for r in layer_roles(cfg) if not r.is_draft]
+        # Joined dense GEMMs (D3), read once per model; `V41PagedRunner` logs it.
+        self.fuse_dense, self.fuse_dense_reason = v41_fuse_dense_decision()
+        all_roles = layer_roles(cfg)
+        self.roles = [r for r in all_roles if not r.is_draft]
+        if load_dspark is None:
+            from tnd.config import v41_dspark_decision
+            use_dspark, _why = v41_dspark_decision()
+        else:
+            use_dspark = bool(load_dspark)
+        self.draft_roles = [r for r in all_roles if r.is_draft] if use_dspark else []
         self.max_batch_size, self.max_seq_len = max_batch_size, max_seq_len
         layout = EngramLayout.from_config(cfg)
         if cfg.engram_layer_ids and hasher is None:
@@ -400,6 +543,19 @@ class V41Model(nn.Module):
         self.norm = V41RMSNorm(cfg.dim, cfg.norm_eps, device=device)
         self.head = nn.Module()
         self.head.weight = nn.Parameter(torch.zeros(cfg.vocab_size, cfg.dim, device=device))
+        self.mtp: DSparkDraftModel | None = None
+        if use_dspark and self.draft_roles and cfg.dspark_block_size > 0:
+            self.mtp = DSparkDraftModel(
+                cfg,
+                self.draft_roles,
+                max_batch_size=max_batch_size,
+                device=device,
+                stacked_experts=stacked_experts,
+                dense_fp8=dense_fp8,
+                replicated_experts=True,
+                alloc_ring=eager_caches,
+            )
+        self._last_main_hidden: torch.Tensor | None = None
         self._engram_index = {lid: i for i, lid in enumerate(layout.layer_ids)} if layout else {}
         # Two RoPE tables: compressed layers use YaRN with compress_rope_theta, window-only
         # layers plain rope_theta (reference Attention.__init__).
@@ -447,9 +603,15 @@ class V41Model(nn.Module):
         B, S = x.shape[:2]
         freqs = self._freqs(r)
         f_tok = freqs[start:start + S]
-        q, qr = a.queries(x, f_tok)
+        ix_q_raw = None
+        if self.fuse_dense:
+            q, qr, wkv_proj, ix_q_raw = a.queries_with_wkv(
+                x, f_tok, fuse_indexer=bool(r.ratio and r.index_source and a.indexer is not None))
+            wkv = a.window_kv(x, f_tok, wkv_proj=wkv_proj)
+        else:
+            q, qr = a.queries(x, f_tok)
+            wkv = a.window_kv(x, f_tok)
         win = cfg.window_size
-        wkv = a.window_kv(x, f_tok)
         cache = self.window[r.layer]
         if start == 0:
             if S <= win:
@@ -468,7 +630,8 @@ class V41Model(nn.Module):
             if r.kv_source:
                 latent = self._compress(blk, x, start)
             if r.index_source:
-                sel = self._select(blk, x, qr, latent, start, f_tok, kv.size(1), n_ent)
+                sel = self._select(blk, x, qr, latent, start, f_tok, kv.size(1), n_ent,
+                                   ix_q_raw=ix_q_raw)
                 picked[r.layer] = sel
             else:
                 sel = picked[r.topk_from]
@@ -501,7 +664,7 @@ class V41Model(nn.Module):
         self.partial[blk.role.layer] = None
         return c.pool(pk, ps, x.dtype)
 
-    def _select(self, blk, x, qr, latent, start, f_tok, offset, n_ent):
+    def _select(self, blk, x, qr, latent, start, f_tok, offset, n_ent, ix_q_raw=None):
         r, ix, cfg = blk.role, blk.attn.indexer, self.cfg
         B, S = x.shape[:2]
         if n_ent == 0:
@@ -513,7 +676,7 @@ class V41Model(nn.Module):
             k = ix.keys(latent, f_ent)
             self.keys[r.layer][:B, start // r.ratio: start // r.ratio + k.size(1)] = k
         index_k = self.keys[r.index_keys_from][:B, :n_ent]
-        s = ix.scores(x, qr, f_tok, index_k)
+        s = ix.scores(x, qr, f_tok, index_k, q_raw=ix_q_raw)
         if start == 0:
             lens, hidden = prefill_visibility(S, r.ratio, x.device)
             s = s.masked_fill(hidden, float("-inf"))
@@ -528,8 +691,14 @@ class V41Model(nn.Module):
 
     # ---- the model ------------------------------------------------------------
     @torch.inference_mode()
-    def forward(self, input_ids: torch.Tensor, start_pos: int = 0) -> torch.Tensor:
-        """``input_ids`` ``[B, S]`` -> the last position's logits ``[B, vocab]`` fp32."""
+    def forward(self, input_ids: torch.Tensor, start_pos: int = 0,
+                return_main_hidden: bool = False):
+        """``input_ids`` ``[B, S]`` -> the last position's logits ``[B, vocab]`` fp32.
+
+        When ``return_main_hidden=True``, returns ``(logits, main_hidden)`` where
+        ``main_hidden`` concatenates ``h.mean(dim=2)`` at the attention inputs of
+        ``cfg.dspark_target_layer_ids`` (``None`` when empty).
+        """
         B, S = input_ids.shape
         if start_pos and S != 1:
             raise ValueError("after the prefill, one token per step (as the reference)")
@@ -547,12 +716,17 @@ class V41Model(nn.Module):
         h = self.embed(input_ids).unsqueeze(2).repeat(1, 1, self.cfg.hc_mult, 1)
         pre = h.new_zeros(B, S, self.cfg.hc_mult, dtype=torch.float32)
         pre[..., 0] = 1.0
+        track_main = self.mtp is not None or return_main_hidden
+        target_ids = self.cfg.dspark_target_layer_ids
+        main_hiddens: list[torch.Tensor] = []
         picked: dict = {}
         for blk in self.layers:
             if blk.engram is not None:
                 h = blk.engram(h, hashes[:, :, self._engram_index[blk.role.layer], :],
                                reduce=self.engram_reduce,
                                lookup=(self.engram_lookup or {}).get(blk.role.layer))
+            if track_main and blk.role.layer in target_ids:
+                main_hiddens.append(h.mean(dim=2))
             residual = h
             a_pre, a_post, a_comb = blk.hc_mixes(h, blk.hc_attn_fn, blk.hc_attn_scale,
                                                   blk.hc_attn_base)
@@ -567,4 +741,44 @@ class V41Model(nn.Module):
             pre = f_pre
         h = V41Block.hc_pre(h, pre)
         last = self.norm(h)[:, -1]
-        return F.linear(last.float(), self.head.weight)
+        logits = F.linear(last.float(), self.head.weight)
+        main_hidden = torch.cat(main_hiddens, dim=-1) if main_hiddens else None
+        if self.mtp is not None:
+            self._last_main_hidden = main_hidden
+        if return_main_hidden:
+            return logits, main_hidden
+        return logits
+
+    @torch.inference_mode()
+    def forward_spec(self, input_ids: torch.Tensor,
+                     main_hidden: torch.Tensor | None = None,
+                     start_pos: int | torch.Tensor = 0, *,
+                     slot_ids: torch.Tensor | None = None,
+                     temperature: float = 0.0,
+                     generator: torch.Generator | None = None,
+                     return_probs: bool = False):
+        """Run DSpark draft stages (``self.mtp``) when enabled."""
+        if self.mtp is None:
+            raise RuntimeError(
+                "DSpark draft stages are not loaded (build V41Model with load_dspark=True)"
+            )
+        mh = self._last_main_hidden if main_hidden is None else main_hidden
+        # The stash holds one step's [B, S, dim * targets] activations; drop it once read
+        # so it does not pin them across steps.
+        self._last_main_hidden = None
+        if mh is None:
+            raise ValueError(
+                "forward_spec requires main_hidden (or a prior forward() with self.mtp enabled)"
+            )
+        return self.mtp.forward_spec(
+            input_ids,
+            mh,
+            start_pos=start_pos,
+            embed=self.embed,
+            head=self.head,
+            freqs_plain=self.freqs_plain,
+            slot_ids=slot_ids,
+            temperature=temperature,
+            generator=generator,
+            return_probs=return_probs,
+        )

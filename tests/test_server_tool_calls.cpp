@@ -5,7 +5,8 @@
 //                         non-streaming content and arguments
 //   Schema.Tool*          the request fields and their 400 cases
 //   ChatTemplate.*Tool*   the tools array and tool messages reach the template
-//   ToolParser.*          the Hermes and Harmony parsers, whole-text and growing-text
+//   ToolParser.*          the Hermes, Qwen XML and Harmony parsers, whole-text and
+//                         growing-text
 //   ToolCallsHttpTest.*   a real HttpServer and ServeLoop whose stub forward is
 //                         scripted to emit a Hermes tool call; the AStream*
 //                         cases read the SSE chunks
@@ -59,6 +60,45 @@ const char kHermesTemplate[] =
 // A template with no tool support at all.
 const char kPlainTemplate[] =
     "{%- for m in messages %}<|{{ m.role }}|>\n{{ m.content }}\n{%- endfor %}<|assistant|>\n";
+
+// A Jinja chat template in DeepSeek-V4.1's style: `</think>` history handling
+// (so ChatTemplate::think_split() is true) and DSML tool-call markup built
+// through a `dsml_token` variable.
+const char kV41DsmlTemplate[] =
+    "{%- set dsml_token = '｜DSML｜' %}"
+    "{%- if tools %}<|system|>\n"
+    "{%- for tool in tools %}\n{{ tool | tojson }}{%- endfor %}\n"
+    "Call tools with <{{ dsml_token }}tool_calls>\n"
+    "<{{ dsml_token }}invoke name=\"NAME\">\n"
+    "<{{ dsml_token }}parameter name=\"KEY\" string=\"true\">VAL</{{ dsml_token }}parameter>\n"
+    "</{{ dsml_token }}invoke>\n</{{ dsml_token }}tool_calls>\n"
+    "{%- endif %}"
+    "{%- for m in messages %}"
+    "{%- set content = m.content %}"
+    "{%- if m.role == 'assistant' and '</think>' in content %}"
+    "{%- set content = content.split('</think>')[-1] %}"
+    "{%- endif %}<|{{ m.role }}|>\n{{ content }}\n"
+    "{%- endfor %}"
+    "{%- if add_generation_prompt %}<|assistant|>\n<think>\n{%- endif %}";
+
+// Same DSML Jinja template, without `<think>\n` in the generation prompt so
+// the thinking split runs in ThinkStart::kInReply mode.
+const char kV41DsmlInReplyTemplate[] =
+    "{%- set dsml_token = '｜DSML｜' %}"
+    "{%- if tools %}<|system|>\n"
+    "{%- for tool in tools %}\n{{ tool | tojson }}{%- endfor %}\n"
+    "Call tools with <{{ dsml_token }}tool_calls>\n"
+    "<{{ dsml_token }}invoke name=\"NAME\">\n"
+    "<{{ dsml_token }}parameter name=\"KEY\" string=\"true\">VAL</{{ dsml_token }}parameter>\n"
+    "</{{ dsml_token }}invoke>\n</{{ dsml_token }}tool_calls>\n"
+    "{%- endif %}"
+    "{%- for m in messages %}"
+    "{%- set content = m.content %}"
+    "{%- if m.role == 'assistant' and '</think>' in content %}"
+    "{%- set content = content.split('</think>')[-1] %}"
+    "{%- endif %}<|{{ m.role }}|>\n{{ content }}\n"
+    "{%- endfor %}"
+    "{%- if add_generation_prompt %}<|assistant|>\n{%- endif %}";
 
 const char kWeatherTool[] =
     "{\"type\":\"function\",\"function\":{\"name\":\"get_weather\","
@@ -252,9 +292,9 @@ TEST(ToolParser, FormatComesFromTheTemplateAndTheTokenizer) {
   EXPECT_EQ(detect_tool_format(false, ""), ToolFormat::kNone);
   EXPECT_EQ(detect_tool_format(true, kPlainTemplate), ToolFormat::kHarmony);
   // The tags alone are not Hermes. Qwen3-Coder's template puts an XML body
-  // between them and GLM-4.6's puts arg_key/arg_value pairs: no known format,
-  // so a tools request gets the 400 and not a 200 with markup as content.
-  // The lines are the marker lines of those two template sources.
+  // between them, its own format. GLM-4.6's puts arg_key/arg_value pairs: no
+  // known format, so a tools request gets the 400 and not a 200 with markup as
+  // content. The lines are the marker lines of those two template sources.
   const char kQwen3Coder[] =
       "{{- '<tool_call>\\n<function=example_function_name>\\n<parameter=example_parameter_1>"
       "\\nvalue_1\\n</parameter>\\n</function>\\n</tool_call>' }}"
@@ -264,7 +304,11 @@ TEST(ToolParser, FormatComesFromTheTemplateAndTheTokenizer) {
       "<tool_call>{function-name}\n<arg_key>{arg-key-1}</arg_key>\n"
       "<arg_value>{arg-value-1}</arg_value>\n</tool_call>"
       "{{ '\\n<tool_call>' + tc.name }}{% set _args = tc.arguments or {} %}</tool_call>";
-  EXPECT_EQ(detect_tool_format(false, kQwen3Coder), ToolFormat::kNone);
+  EXPECT_EQ(detect_tool_format(false, kQwen3Coder), ToolFormat::kQwenXml);
+  // Both bodies shown: the template does not say which one the model writes.
+  EXPECT_EQ(detect_tool_format(false, std::string(kQwen3Coder) + kHermesTemplate + "</tool_call>" +
+                                          "<tool_call>\n{\"name\": 1}"),
+            ToolFormat::kNone);
   EXPECT_EQ(detect_tool_format(false, kGlm46), ToolFormat::kNone);
   // Tags with no JSON body shown: not Hermes either.
   EXPECT_EQ(detect_tool_format(false, "<tool_call>{{ x }}</tool_call>"), ToolFormat::kNone);
@@ -279,6 +323,102 @@ TEST(ToolParser, FormatComesFromTheTemplateAndTheTokenizer) {
                                "{{- '\", \"arguments\": ' }}{{- '}\\n</tool_call>' }}"),
             ToolFormat::kHermes);
   EXPECT_EQ(make_tool_call_parser(ToolFormat::kNone), nullptr);
+}
+
+TEST(ToolParser, DetectsDsmlJinjaTemplatesAndRejectsPartialMatches) {
+  // Literal DSML markup (both block keywords present).
+  EXPECT_EQ(detect_tool_format(
+                false,
+                "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"f\"></｜DSML｜invoke>\n"
+                "</｜DSML｜tool_calls>"),
+            ToolFormat::kDeepseekV4);
+  // Jinja variable-concatenated DSML template (DeepSeek-V4.1-Flash style).
+  EXPECT_EQ(detect_tool_format(false, kV41DsmlTemplate), ToolFormat::kDeepseekV4);
+  EXPECT_EQ(detect_tool_format(false, kV41DsmlTemplate, /*deepseek_v4_chat=*/false),
+            ToolFormat::kDeepseekV4);
+  // A Harmony tokenizer still takes precedence over DSML markup.
+  EXPECT_EQ(detect_tool_format(true, kV41DsmlTemplate), ToolFormat::kHarmony);
+  // The tags built by string concatenation inside Jinja expressions.
+  EXPECT_EQ(detect_tool_format(
+                false,
+                "{%- set dsml_token = \"｜DSML｜\" -%}"
+                "{{- '<' + dsml_token + 'tool_calls>\\n' ~ '<' ~ dsml_token ~ 'invoke name=\"' "
+                "+ tc.name + '\">\\n' }}"),
+            ToolFormat::kDeepseekV4);
+  EXPECT_EQ(detect_tool_format(false,
+                               "{{- '<｜DSML｜tool_calls>\\n' + \"<｜DSML｜invoke name=\\\"\" + f }}"),
+            ToolFormat::kDeepseekV4);
+  // Missing any of the three markers must stay kNone.
+  for (const char* partial : {
+           "｜DSML｜",
+           "<｜DSML｜tool_calls></｜DSML｜tool_calls>",
+           "<｜DSML｜invoke name=\"f\"></｜DSML｜invoke>",
+           "tool_calls invoke",
+       }) {
+    EXPECT_EQ(detect_tool_format(false, partial), ToolFormat::kNone) << partial;
+  }
+  // Request admission rules for kDeepseekV4.
+  auto auto_req = ChatCompletionRequest::from_json(body_with(tools_field()));
+  EXPECT_NO_THROW(check_tool_request(auto_req, ToolFormat::kDeepseekV4));
+  auto none_req =
+      ChatCompletionRequest::from_json(body_with(tools_field() + ",\"tool_choice\":\"none\""));
+  EXPECT_NO_THROW(check_tool_request(none_req, ToolFormat::kDeepseekV4));
+  auto required_req =
+      ChatCompletionRequest::from_json(body_with(tools_field() + ",\"tool_choice\":\"required\""));
+  EXPECT_THROW(check_tool_request(required_req, ToolFormat::kDeepseekV4), std::invalid_argument);
+  auto named_req = ChatCompletionRequest::from_json(
+      body_with(tools_field() +
+                ",\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"get_weather\"}}"));
+  EXPECT_THROW(check_tool_request(named_req, ToolFormat::kDeepseekV4), std::invalid_argument);
+  // Structured output stays allowed when thinking is omitted or false, and refused when true.
+  auto json_req =
+      ChatCompletionRequest::from_json(body_with(",\"response_format\":{\"type\":\"json_object\"}"));
+  EXPECT_NO_THROW(check_structured_output_request(json_req, ToolFormat::kDeepseekV4));
+  auto json_nothink = ChatCompletionRequest::from_json(
+      body_with(",\"response_format\":{\"type\":\"json_object\"},"
+                "\"chat_template_kwargs\":{\"thinking\":false}"));
+  EXPECT_NO_THROW(check_structured_output_request(json_nothink, ToolFormat::kDeepseekV4));
+  auto json_think = ChatCompletionRequest::from_json(
+      body_with(",\"response_format\":{\"type\":\"json_object\"},"
+                "\"chat_template_kwargs\":{\"thinking\":true}"));
+  EXPECT_THROW(check_structured_output_request(json_think, ToolFormat::kDeepseekV4),
+               std::invalid_argument);
+}
+
+// V4.1's output was once recorded as `<｜DSML｜ invoke ...>`, with a space. The
+// parser does not read that form, so the format is kNone and a tools request
+// keeps its 400 instead of a 200 with raw markup in `content`.
+TEST(ToolParser, ASpacedDsmlTagIsNotAFormatTheParserReads) {
+  const std::string spaced =
+      "<｜DSML｜ tool_calls>\n<｜DSML｜ invoke name=\"f\">\n</｜DSML｜ invoke>\n</｜DSML｜ tool_calls>";
+  const ToolParseResult r = parse_tool_calls(ToolFormat::kDeepseekV4, spaced);
+  EXPECT_TRUE(r.calls.empty());
+  EXPECT_EQ(r.content, spaced);
+  for (const std::string& source : {
+           spaced,
+           std::string("<｜DSML｜tool_calls>\n<｜DSML｜ invoke name=\"f\">"),
+           std::string("{% set dsml_token = '｜DSML｜' %}<{{ dsml_token }}tool_calls>\n"
+                       "<{{ dsml_token }} invoke name=\"f\">"),
+           std::string("{% set dsml_token = '｜DSML｜ ' %}<{{ dsml_token }}tool_calls>\n"
+                       "<{{ dsml_token }}invoke name=\"f\">"),
+       }) {
+    EXPECT_EQ(detect_tool_format(false, source), ToolFormat::kNone) << source;
+  }
+}
+
+// Reading `message.tool_calls` is not showing a `tool_calls` block: this
+// template's block is `function_calls`, which the parser does not read.
+TEST(ToolParser, ADsmlTemplateWithAnotherBlockNameIsNotTheParsersFormat) {
+  EXPECT_EQ(detect_tool_format(
+                false,
+                "{%- set dsml_token = '｜DSML｜' %}"
+                "Call tools with <{{ dsml_token }}function_calls>\n"
+                "<{{ dsml_token }}invoke name=\"NAME\">\n"
+                "{%- for m in messages %}{%- if m.tool_calls %}"
+                "{%- for tc in message.tool_calls %}"
+                "{{- '<' + dsml_token + 'invoke name=\"' + tc.name + '\">\\n' }}"
+                "{%- endfor %}{%- endif %}{%- endfor %}"),
+            ToolFormat::kNone);
 }
 
 TEST(ToolParser, OneHermesCall) {
@@ -342,6 +482,114 @@ TEST(ToolParser, AnUnterminatedLastCallStillParses) {
                                   "<tool_call>\n{\"name\": \"f\", \"arguments\": {\"x\": 1}}");
   ASSERT_EQ(r.calls.size(), 1u);
   EXPECT_EQ(r.calls[0].arguments, "{\"x\": 1}");
+}
+
+namespace {
+// One parameter of every JSON type, `opt` as pydantic writes Optional[int].
+const char kTypedTools[] = R"([{"type":"function","function":{"name":"f","parameters":{
+  "type":"object","$defs":{"Box":{"type":"object"}},"properties":{
+  "s":{"type":"string"},"i":{"type":"integer"},"n":{"type":"number"},"b":{"type":"boolean"},
+  "o":{"$ref":"#/$defs/Box"},"a":{"type":"array"},"z":{"type":["string","null"]},
+  "opt":{"anyOf":[{"type":"integer"},{"type":"null"}]},"bad":{"type":"integer"}}}}}])";
+
+std::string qwen_param(const std::string& key, const std::string& value) {
+  return "<parameter=" + key + ">\n" + value + "\n</parameter>\n";
+}
+std::string qwen_call(const std::string& name, const std::string& params) {
+  return "<tool_call>\n<function=" + name + ">\n" + params + "</function>\n</tool_call>";
+}
+}  // namespace
+
+TEST(ToolParser, QwenXmlValuesTakeTheDeclaredTypes) {
+  const ojson tools = ojson::parse(kTypedTools);
+  // Lines, `<`, partial and lone closing tags, and the value's own newlines.
+  const std::string s = "\nif a < b:\n  x = \"</param\" + \"</parameter>\" + \"</function>\"\n";
+  const std::string text =
+      "I will.\n" +
+      qwen_call("f", qwen_param("s", s) + qwen_param("i", "42") + qwen_param("n", "1.5") +
+                         qwen_param("b", "True") + qwen_param("o", "{\"k\": [1, \"<\"]}") +
+                         qwen_param("a", "[1,\n2]") + qwen_param("z", "null") +
+                         qwen_param("opt", "7") + qwen_param("bad", "seven") +
+                         qwen_param("undeclared", "3")) +
+      "\n" + qwen_call("g", "");
+  const ToolParseResult r = parse_tool_calls(ToolFormat::kQwenXml, text, tools);
+  ASSERT_EQ(r.calls.size(), 2u);
+  EXPECT_EQ(r.content, "I will.\n");
+  EXPECT_EQ(r.calls[0].name, "f");
+  const ojson want = {{"s", s}, {"i", 42}, {"n", 1.5}, {"b", true},
+                      {"o", {{"k", {1, "<"}}}}, {"a", {1, 2}}, {"z", nullptr},
+                      {"opt", 7}, {"bad", "seven"}, {"undeclared", "3"}};
+  EXPECT_EQ(r.calls[0].arguments, python_json_dumps(want));
+  EXPECT_EQ(r.calls[1].name, "g");
+  EXPECT_EQ(r.calls[1].arguments, "{}");
+  // A forced choice is served through the grammar, as for Hermes.
+  EXPECT_NO_THROW(check_tool_request(
+      ChatCompletionRequest::from_json(body_with(tools_field() + ",\"tool_choice\":\"required\"")),
+      ToolFormat::kQwenXml));
+
+  // Streamed, cut in two at every byte and in small steps: the same bytes.
+  const auto check = [&](const std::vector<std::string>& pieces) {
+    ToolStream stream(ToolFormat::kQwenXml, /*parallel=*/true, nullptr, tools);
+    std::string content, seen;
+    std::vector<ParsedToolCall> calls;
+    for (size_t i = 0; i <= pieces.size(); ++i) {
+      const ToolStreamDelta d = stream.push(i < pieces.size() ? pieces[i] : "", i == pieces.size());
+      content += d.content;
+      for (const auto& e : d.tool_calls) {
+        if (e.contains("id")) calls.push_back({e["function"]["name"], ""});
+        else calls.back().arguments += e["function"]["arguments"].get<std::string>();
+      }
+    }
+    ASSERT_EQ(calls.size(), 2u) << pieces.front().size();
+    EXPECT_EQ(content, r.content) << pieces.front().size();
+    EXPECT_EQ(calls[0].arguments, r.calls[0].arguments) << pieces.front().size();
+    EXPECT_EQ(calls[1].name, "g");
+  };
+  for (size_t cut = 1; cut < text.size(); ++cut) check({text.substr(0, cut), text.substr(cut)});
+  for (size_t step : {size_t(1), size_t(3)}) {
+    std::vector<std::string> pieces;
+    for (size_t at = 0; at < text.size(); at += step) pieces.push_back(text.substr(at, step));
+    check(pieces);
+  }
+}
+
+TEST(ToolParser, QwenXmlACutOrMalformedBlockStaysText) {
+  const ojson tools = ojson::parse(kTypedTools);
+  const std::string good = qwen_call("f", qwen_param("i", "1"));
+  const std::string open = "<tool_call>\n<function=f>\n<parameter=s>\nv\n";
+  std::vector<std::string> bad = {
+      "Use the <tool_call> tag.",
+      "<tool_call>\n{\"name\": \"f\", \"arguments\": {}}\n</tool_call>",
+      "<tool_call>\n<function=f\n</function>\n</tool_call>",
+      open + "</function>\n</tool_call>",                               // no </parameter>
+      open + "</parameter>\n</tool_call>",                              // no </function>
+      open + "<parameter=i>\n1\n</parameter>\n</function>\n</tool_call>",  // no </parameter>
+      // A whole call quoted inside a value that is then cut must not run.
+      open + good,
+  };
+  // Cut at every byte before `</function>` is complete.
+  for (size_t n = 1; n < good.find("</function>") + 11; ++n) bad.push_back(good.substr(0, n));
+  for (const std::string& text : bad) {
+    const ToolParseResult r = parse_tool_calls(ToolFormat::kQwenXml, text, tools);
+    EXPECT_TRUE(r.calls.empty()) << text;
+    EXPECT_EQ(r.content, text);
+    for (size_t step : {size_t(1), size_t(5)}) {
+      auto p = make_tool_call_parser(ToolFormat::kQwenXml, tools);
+      std::string content;
+      for (size_t n = step; n < text.size() + step; n += step)
+        for (const auto& e : p->feed(text.substr(0, n), n >= text.size())) {
+          EXPECT_EQ(e.kind, ToolParseEvent::kText) << text;
+          content += e.text;
+        }
+      EXPECT_EQ(content, text) << "step " << step;
+    }
+  }
+  // After `</function>` nothing of the call is missing.
+  for (size_t n = good.find("</function>") + 11; n <= good.size(); ++n) {
+    const ToolParseResult r = parse_tool_calls(ToolFormat::kQwenXml, good.substr(0, n), tools);
+    ASSERT_EQ(r.calls.size(), 1u) << n;
+    EXPECT_EQ(r.calls[0].arguments, "{\"i\": 1}");
+  }
 }
 
 TEST(ToolParser, HarmonyCommentaryCallToAFunction) {
@@ -1084,4 +1332,136 @@ TEST_F(ToolCallsHttpTest, AModelWithNoKnownToolFormatAnswers400ToARequestWithToo
   r = post(tools_field() + ",\"tool_choice\":\"none\"");
   ASSERT_TRUE(r != nullptr);
   EXPECT_EQ(r->status, 200) << r->body;
+}
+
+TEST_F(ToolCallsHttpTest, AV41JinjaDsmlTemplateSplitsThinkingAndParsesCalls) {
+  start(kV41DsmlTemplate,
+        {"Need ",
+         "weather.\n</think>\n\n",
+         "<｜DSML｜tool_calls>\n",
+         "<｜DSML｜invoke name=\"get_weather\">\n",
+         "<｜DSML｜parameter name=\"city\" string=\"true\">Paris</｜DSML｜parameter>\n",
+         "</｜DSML｜invoke>\n",
+         "<｜DSML｜invoke name=\"get_time\">\n",
+         "<｜DSML｜parameter name=\"tz\" string=\"true\">UTC</｜DSML｜parameter>\n",
+         "<｜DSML｜parameter name=\"offset\" string=\"false\">1</｜DSML｜parameter>\n",
+         "</｜DSML｜invoke>\n",
+         "</｜DSML｜tool_calls>"});
+
+  // Non-streaming: splits </think> into reasoning_content and parses both DSML calls.
+  auto r = post(tools_field());
+  ASSERT_TRUE(r != nullptr);
+  ASSERT_EQ(r->status, 200) << r->body;
+  const json j = json::parse(r->body);
+  EXPECT_EQ(j["choices"][0]["finish_reason"], "tool_calls");
+  const json& msg = j["choices"][0]["message"];
+  EXPECT_EQ(msg["reasoning_content"], "Need weather.");
+  EXPECT_TRUE(msg["content"].is_null()) << r->body;
+  ASSERT_EQ(msg["tool_calls"].size(), 2u);
+  EXPECT_EQ(msg["tool_calls"][0]["function"]["name"], "get_weather");
+  EXPECT_EQ(msg["tool_calls"][0]["function"]["arguments"], "{\"city\": \"Paris\"}");
+  EXPECT_EQ(msg["tool_calls"][1]["function"]["name"], "get_time");
+  EXPECT_EQ(msg["tool_calls"][1]["function"]["arguments"], "{\"tz\": \"UTC\", \"offset\": 1}");
+
+  // Streaming SSE: role chunk, reasoning_content, both calls, finish_reason=tool_calls, usage.
+  const std::vector<json> chunks =
+      post_stream(tools_field() + ",\"stream_options\":{\"include_usage\":true}");
+  ASSERT_GE(chunks.size(), 4u) << json(chunks).dump(1);
+  EXPECT_EQ(chunks[0]["choices"][0]["delta"], json({{"role", "assistant"}, {"content", ""}}));
+  std::string reasoning;
+  std::string content;
+  std::vector<ParsedToolCall> calls;
+  for (size_t i = 1; i + 1 < chunks.size(); ++i) {
+    const json& d = chunks[i]["choices"][0]["delta"];
+    if (d.contains("reasoning_content") && !d["reasoning_content"].is_null())
+      reasoning += d["reasoning_content"].get<std::string>();
+    if (d.contains("content") && !d["content"].is_null())
+      content += d["content"].get<std::string>();
+    if (d.contains("tool_calls") && d["tool_calls"].is_array()) {
+      for (const json& e : d["tool_calls"]) {
+        const size_t idx = e["index"].get<size_t>();
+        if (e.contains("id")) {
+          ASSERT_EQ(idx, calls.size());
+          calls.push_back({e["function"]["name"].get<std::string>(), ""});
+        } else {
+          ASSERT_LT(idx, calls.size());
+          calls[idx].arguments += e["function"]["arguments"].get<std::string>();
+        }
+      }
+    }
+  }
+  EXPECT_EQ(reasoning, "Need weather.");
+  EXPECT_EQ(content, "");
+  ASSERT_EQ(calls.size(), 2u);
+  EXPECT_EQ(calls[0].name, "get_weather");
+  EXPECT_EQ(calls[0].arguments, "{\"city\": \"Paris\"}");
+  EXPECT_EQ(calls[1].name, "get_time");
+  EXPECT_EQ(calls[1].arguments, "{\"tz\": \"UTC\", \"offset\": 1}");
+  EXPECT_EQ(chunks[chunks.size() - 2]["choices"][0]["finish_reason"], "tool_calls");
+  EXPECT_TRUE(chunks.back()["choices"].empty());
+  EXPECT_GT(chunks.back()["usage"]["completion_tokens"].get<int>(), 0);
+
+  // tool_choice "none": raw DSML markup remains content and finish_reason is stop.
+  auto none = post(tools_field() + ",\"tool_choice\":\"none\"");
+  ASSERT_TRUE(none != nullptr);
+  ASSERT_EQ(none->status, 200) << none->body;
+  const json nj = json::parse(none->body);
+  EXPECT_EQ(nj["choices"][0]["finish_reason"], "stop");
+  EXPECT_FALSE(nj["choices"][0]["message"].contains("tool_calls"));
+  EXPECT_NE(nj["choices"][0]["message"]["content"].get<std::string>().find("<｜DSML｜tool_calls>"),
+            std::string::npos);
+}
+
+TEST_F(ToolCallsHttpTest, AV41JinjaDsmlInReplyAndEosStripping) {
+  start(kV41DsmlInReplyTemplate,
+        {"Checking now.",
+         "<｜end▁of▁sentence｜>\n\n",
+         "<｜DSML｜tool_calls>\n",
+         "<｜DSML｜invoke name=\"get_weather\">\n",
+         "<｜DSML｜parameter name=\"city\" string=\"true\">Paris</｜DSML｜parameter>\n",
+         "</｜DSML｜invoke>\n",
+         "</｜DSML｜tool_calls>"});
+
+  auto r = post(tools_field());
+  ASSERT_TRUE(r != nullptr);
+  ASSERT_EQ(r->status, 200) << r->body;
+  const json j = json::parse(r->body);
+  EXPECT_EQ(j["choices"][0]["finish_reason"], "tool_calls");
+  const json& msg = j["choices"][0]["message"];
+  EXPECT_EQ(msg["content"], "Checking now.");
+  EXPECT_TRUE(!msg.contains("reasoning_content") || msg["reasoning_content"].is_null());
+  ASSERT_EQ(msg["tool_calls"].size(), 1u);
+  EXPECT_EQ(msg["tool_calls"][0]["function"]["name"], "get_weather");
+  EXPECT_EQ(msg["tool_calls"][0]["function"]["arguments"], "{\"city\": \"Paris\"}");
+
+  const std::vector<json> chunks = post_stream(tools_field());
+  ASSERT_GE(chunks.size(), 3u) << json(chunks).dump(1);
+  std::string content;
+  std::string reasoning;
+  std::vector<ParsedToolCall> calls;
+  for (size_t i = 1; i < chunks.size(); ++i) {
+    const json& d = chunks[i]["choices"][0]["delta"];
+    if (d.contains("reasoning_content") && !d["reasoning_content"].is_null())
+      reasoning += d["reasoning_content"].get<std::string>();
+    if (d.contains("content") && !d["content"].is_null())
+      content += d["content"].get<std::string>();
+    if (d.contains("tool_calls") && d["tool_calls"].is_array()) {
+      for (const json& e : d["tool_calls"]) {
+        const size_t idx = e["index"].get<size_t>();
+        if (e.contains("id")) {
+          ASSERT_EQ(idx, calls.size());
+          calls.push_back({e["function"]["name"].get<std::string>(), ""});
+        } else {
+          ASSERT_LT(idx, calls.size());
+          calls[idx].arguments += e["function"]["arguments"].get<std::string>();
+        }
+      }
+    }
+  }
+  EXPECT_EQ(content, "Checking now.");
+  EXPECT_EQ(reasoning, "");
+  ASSERT_EQ(calls.size(), 1u);
+  EXPECT_EQ(calls[0].name, "get_weather");
+  EXPECT_EQ(calls[0].arguments, "{\"city\": \"Paris\"}");
+  EXPECT_EQ(chunks.back()["choices"][0]["finish_reason"], "tool_calls");
 }

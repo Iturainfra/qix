@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <set>
 #include <string>
+#include <cstdlib>
 #include <thread>
 #include <tuple>
 #include <vector>
@@ -37,10 +38,12 @@
 
 #include "csrc/distributed/node_router.h"
 #include "csrc/distributed/node_router_metrics.h"
+#include "csrc/server/client_socket.h"
 #include "csrc/plugin_host/plugin_host.h"
 #include "tnd/plugin/admission.h"
 #include "fd_fill.h"
 #include "raw_http.h"
+#include "tls_test_cert.h"
 
 using namespace tnd::distributed;
 using json = nlohmann::json;
@@ -4900,4 +4903,235 @@ TEST(NodeRouterRequestId, TheIdReachesTheClientTheCopyAndTheDoneLine) {
     logged.insert(field(line, "request_id"));
   EXPECT_EQ(logged, (std::multiset<std::string>{"trace-7", "trace-8", generated, replaced})) << log;
   EXPECT_EQ(log.find("two words"), std::string::npos) << "a refused id is never logged";
+}
+
+// --api-key on the router (csrc/server/static_key.h). With no identity
+// provider every router route but /health needs `Authorization: Bearer <key>`;
+// a refused client gets 401 and reaches no copy. With the key the request is
+// forwarded with its Authorization, so a copy that holds the same key admits
+// it. The health probe carries no credential and still marks the copy up.
+TEST(NodeRouterApiKey, EveryRouteButHealthNeedsTheKeyAndTheKeyReachesTheCopy) {
+  FakeCopy a("a");
+  NodeRouterConfig cfg;
+  cfg.upstreams = {"http://127.0.0.1:" + std::to_string(a.port)};
+  cfg.host = "127.0.0.1";
+  cfg.port = 0;
+  cfg.health_interval_s = 60;
+  cfg.api_key = "router-key";
+  NodeRouter router(cfg);
+  const int port = router.bind();
+  ASSERT_GT(port, 0);
+  Serving serving(router);
+  ASSERT_TRUE(wait_ready(port, 10)) << "/health is open and the probe needs no key";
+  const std::string body = json({{"model", "m"}, {"prompt", "hello"}}).dump();
+  const httplib::Headers wrong = {{"Authorization", "Bearer router-ke"}};
+  const httplib::Headers right = {{"Authorization", "Bearer router-key"}};
+  for (const httplib::Headers &h : {httplib::Headers(), wrong}) {
+    EXPECT_EQ(router_get(port, "/v1/models", h), 401);
+    EXPECT_EQ(router_get(port, "/metrics", h), 401);
+    EXPECT_EQ(router_post(port, "/v1/completions", body, h), 401);
+    EXPECT_EQ(router_post(port, "/v1/chat/completions", body, h), 401);
+  }
+  EXPECT_EQ(a.posts.load(), 0) << "a refused request never reaches a copy";
+  EXPECT_EQ(router_get(port, "/metrics", right), 200);
+  EXPECT_EQ(router_post(port, "/v1/completions", body, right), 200);
+  EXPECT_EQ(a.posts.load(), 1);
+  EXPECT_EQ(a.header("Authorization"), "Bearer router-key")
+      << "the copy holds the same key and needs the client's credential";
+}
+
+// A POST without the key that declares a large body (1 GB, none of it sent),
+// or sends one chunked, is answered 401 before the router reads the body, and
+// the connection closes. A router that read the body first would wait here,
+// and raw_http would time out with no answer.
+TEST(NodeRouterApiKey, ALargeBodyWithoutTheKeyIsRefusedBeforeItIsRead) {
+  FakeCopy a("a");
+  NodeRouterConfig cfg;
+  cfg.upstreams = {"http://127.0.0.1:" + std::to_string(a.port)};
+  cfg.host = "127.0.0.1";
+  cfg.port = 0;
+  cfg.health_interval_s = 60;
+  cfg.api_key = "router-key";
+  NodeRouter router(cfg);
+  const int port = router.bind();
+  ASSERT_GT(port, 0);
+  Serving serving(router);
+  ASSERT_TRUE(wait_ready(port, 10));
+  const std::string declared = "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n"
+                               "Content-Type: application/json\r\n"
+                               "Content-Length: 1000000000\r\n\r\n{\"model\":";
+  const std::string chunked = "POST /v1/completions HTTP/1.1\r\nHost: x\r\n"
+                              "Content-Type: application/json\r\n"
+                              "Transfer-Encoding: chunked\r\n\r\n4\r\n{\"m\"\r\n";
+  for (const std::string &req : {declared, chunked}) {
+    const auto r = tnd_test::raw_http(port, req, 5000, /*wait_close=*/true);
+    ASSERT_TRUE(r.complete) << "no answer before the body: " << req.substr(0, 40);
+    EXPECT_EQ(r.status, 401);
+    EXPECT_TRUE(r.closed) << "the connection must close: its unread body is not a next request";
+  }
+  EXPECT_EQ(a.posts.load(), 0);
+}
+
+TEST(NodeRouterApiKey, AKeyThatCannotBeOneStopsTheStart) {
+  NodeRouterConfig cfg;
+  cfg.upstreams = {"http://127.0.0.1:1"};
+  cfg.api_key = "two words";
+  try {
+    NodeRouter router(cfg);
+    ADD_FAILURE() << "a key with a space was accepted";
+  } catch (const std::invalid_argument &e) {
+    EXPECT_EQ(std::string(e.what()).find("two words"), std::string::npos)
+        << "the reason never quotes the key";
+  }
+}
+
+#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
+namespace {
+using tnd::test::TestCert;
+
+std::unique_ptr<httplib::SSLClient> tls_client(int port, const std::string &ca) {
+  auto cli = std::make_unique<httplib::SSLClient>("127.0.0.1", port);
+  cli->set_ca_cert_path(ca.c_str());
+  cli->enable_server_certificate_verification(true);
+  cli->set_read_timeout(10, 0);
+  return cli;
+}
+
+bool wait_ready_tls(int port, const std::string &ca, int seconds) {
+  for (int i = 0; i < seconds * 20; ++i) {
+    auto cli = tls_client(port, ca);
+    if (auto r = cli->Get("/health"); r && r->status == 200) return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  return false;
+}
+} // namespace
+
+// --ssl-certfile / --ssl-keyfile on the router: its listener speaks https only,
+// verified against the test's own CA; a streamed answer arrives whole; a plain
+// HTTP client on the TLS port gets no answer and the worker keeps serving; the
+// key and TLS together work end to end. The call to the copy stays plain HTTP.
+TEST(NodeRouterTls, HttpsWithTheKeyReachesThePlainCopyAndPlainHttpIsRefused) {
+  TestCert tc;
+  if (tc.cert.empty()) GTEST_SKIP() << "no openssl command to make a test certificate";
+  FakeCopy a("a");
+  NodeRouterConfig cfg;
+  cfg.upstreams = {"http://127.0.0.1:" + std::to_string(a.port)};
+  cfg.host = "127.0.0.1";
+  cfg.port = 0;
+  cfg.health_interval_s = 60;
+  cfg.api_key = "router-key";
+  cfg.ssl_certfile = tc.cert;
+  cfg.ssl_keyfile = tc.key;
+  NodeRouter router(cfg);
+  ASSERT_TRUE(router.tls_enabled());
+  const int port = router.bind();
+  ASSERT_GT(port, 0);
+  Serving serving(router);
+  ASSERT_TRUE(wait_ready_tls(port, tc.cert, 10));
+
+  {
+    httplib::Client plain("127.0.0.1", port);
+    plain.set_read_timeout(3, 0);
+    auto r = plain.Get("/health");
+    EXPECT_TRUE(!r || r->status != 200) << "plain HTTP on the TLS port must not be served";
+  }
+  const httplib::Headers right = {{"Authorization", "Bearer router-key"}};
+  auto cli = tls_client(port, tc.cert);
+  auto no_key = cli->Get("/metrics");
+  ASSERT_TRUE(no_key) << "the worker still serves after the plain-HTTP client";
+  EXPECT_EQ(no_key->status, 401);
+
+  httplib::Request req;
+  req.method = "POST";
+  req.path = "/v1/completions";
+  req.headers = right;
+  req.set_header("Content-Type", "application/json");
+  req.body = json({{"prompt", "hello"}, {"stream", true}}).dump();
+  std::string body;
+  req.content_receiver = [&](const char *d, size_t n, uint64_t, uint64_t) {
+    body.append(d, n);
+    return true;
+  };
+  auto r = cli->send(req);
+  ASSERT_TRUE(r);
+  EXPECT_EQ(r->status, 200);
+  EXPECT_EQ(body, "data: a0\n\ndata: a1\n\ndata: a2\n\n") << "every SSE chunk crosses TLS";
+  EXPECT_EQ(a.header("Authorization"), "Bearer router-key");
+}
+
+TEST(NodeRouterTls, ACertificateThatDoesNotLoadStopsTheStart) {
+  TestCert tc;
+  if (tc.cert.empty()) GTEST_SKIP() << "no openssl command to make a test certificate";
+  NodeRouterConfig cfg;
+  cfg.upstreams = {"http://127.0.0.1:1"};
+  cfg.ssl_certfile = tc.cert;
+  cfg.ssl_keyfile = tc.cert; // a certificate is not a key
+  EXPECT_THROW(NodeRouter{cfg}, std::invalid_argument);
+  cfg.ssl_keyfile = tc.dir + "/missing.pem";
+  EXPECT_THROW(NodeRouter{cfg}, std::invalid_argument);
+  cfg.ssl_keyfile.clear();
+  EXPECT_THROW(NodeRouter{cfg}, std::invalid_argument) << "one of the two flags alone";
+}
+
+// A key protected by a passphrase is refused at once with a plain reason.
+// OpenSSL's default passphrase callback would prompt on the terminal, so a
+// router started from an interactive shell would wait there.
+TEST(NodeRouterTls, AKeyWithAPassphraseIsRefusedWithoutAPrompt) {
+  TestCert tc;
+  if (tc.cert.empty()) GTEST_SKIP() << "no openssl command to make a test certificate";
+  const std::string enc = tc.dir + "/enc.pem";
+  ASSERT_EQ(std::system(("openssl pkey -in '" + tc.key + "' -aes256 -passout pass:secret -out '" +
+                         enc + "' >/dev/null 2>&1")
+                            .c_str()),
+            0);
+  NodeRouterConfig cfg;
+  cfg.upstreams = {"http://127.0.0.1:1"};
+  cfg.ssl_certfile = tc.cert;
+  cfg.ssl_keyfile = enc;
+  const auto t0 = std::chrono::steady_clock::now();
+  try {
+    NodeRouter router(cfg);
+    ADD_FAILURE() << "an encrypted key was accepted";
+  } catch (const std::invalid_argument &e) {
+    EXPECT_NE(std::string(e.what()).find("passphrase is not supported"), std::string::npos)
+        << e.what();
+  }
+  EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::seconds(5)) << "no prompt, no wait";
+}
+#endif // CPPHTTPLIB_OPENSSL_SUPPORT
+
+// The client-gone check under TLS (client_socket.h tls_client_alive). A TLS
+// client's close_notify alert usually arrives before its FIN and sits unread,
+// so a plain peek would call a gone client alive. On Linux, POLLRDHUP sees the
+// FIN whatever is unread; that is the path production runs. Elsewhere the
+// check falls back to the peek, and the second half of this test is skipped.
+TEST(ClientSocketTls, AClientThatClosedIsGoneEvenWithBytesUnread) {
+  const int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(lfd, 0);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  ASSERT_EQ(::bind(lfd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)), 0);
+  ASSERT_EQ(::listen(lfd, 1), 0);
+  socklen_t len = sizeof(addr);
+  ASSERT_EQ(::getsockname(lfd, reinterpret_cast<sockaddr *>(&addr), &len), 0);
+  const int cfd = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_EQ(::connect(cfd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)), 0);
+  const int sfd = ::accept(lfd, nullptr, nullptr);
+  ASSERT_GE(sfd, 0);
+  // Stands in for the close_notify alert: bytes the server has not read.
+  ASSERT_EQ(::send(cfd, "\x15\x03\x03", 3, 0), 3);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  EXPECT_TRUE(tls_client_alive(sfd)) << "a connected client with unread bytes is alive";
+  ::close(cfd);
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+#ifdef POLLRDHUP
+  EXPECT_FALSE(tls_client_alive(sfd)) << "the FIN arrived; the unread bytes must not hide it";
+#endif
+  ::close(sfd);
+  ::close(lfd);
+#ifndef POLLRDHUP
+  GTEST_SKIP() << "no POLLRDHUP here: the gone case is checked on Linux only";
+#endif
 }

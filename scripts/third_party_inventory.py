@@ -62,7 +62,7 @@ INVENTORY = "docs/delivery/third-party-inventory.json"
 # Directories whose files are scanned for licence and provenance markers. docs/ is not scanned:
 # it quotes licences in prose on purpose. The vendored copies under docs/ are listed by hand.
 SCAN_ROOTS = ("csrc/", "include/", "python/", "tests/", "cmake/", "driver/", "preload/", "plugins/")
-SCAN_SUFFIXES = (".c", ".cc", ".cpp", ".cu", ".cuh", ".h", ".hpp", ".inl", ".py", ".cmake", ".txt", ".md")
+SCAN_SUFFIXES = (".c", ".cc", ".cpp", ".cu", ".cuh", ".h", ".hpp", ".inl", ".mm", ".metal", ".py", ".cmake", ".txt", ".md")
 
 MARKER = re.compile(
     r"SPDX-License-Identifier"

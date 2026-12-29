@@ -637,6 +637,7 @@ class Grower:
         self.margin = step_margin(self.rows, probe, self.step_rows)
         self.keep = self.margin
         self.serve_step = None  # (transient, persistent) of the serving steps, once measured
+        self.worst_step = None  # (label, transient bytes) of the largest measured step
         self.keep_util_share = bool(keep_util_share)
         self.block_size = int(block_size)
         self.set_blocks = set_blocks

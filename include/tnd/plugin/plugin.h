@@ -14,6 +14,7 @@
 #include "tnd/plugin/routing.h"
 #include "tnd/plugin/fused_block.h"
 #include "tnd/plugin/admission.h"
+#include "tnd/plugin/work_budget.h"
 #include "tnd/plugin/events.h"
 #include "tnd/plugin/model_source.h"
 /* version 0 */
@@ -24,5 +25,6 @@
 #include "tnd/plugin/channel_security.h"
 #include "tnd/plugin/scheduling.h"
 #include "tnd/plugin/kv_tier.h"
+#include "tnd/plugin/posture.h"
 
 #endif /* TND_PLUGIN_PLUGIN_H */

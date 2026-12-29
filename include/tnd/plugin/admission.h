@@ -87,6 +87,8 @@
 extern "C" {
 #endif
 
+struct tnd_work_budget_v0; /* work_budget.h */
+
 /* ---- Stages ---------------------------------------------------------------- */
 #define TND_ADMIT_STAGE_IDENTITY 1u
 #define TND_ADMIT_STAGE_QUOTA    2u
@@ -223,7 +225,19 @@ typedef struct tnd_admission_v1 {
   tnd_status (*admit_tokens)(void *ctx, const tnd_request_ctx *rctx,
                              const tnd_admit_info *info, tnd_admit_verdict *out);
   void (*release)(void *ctx, uint64_t req_id, const tnd_usage *usage);
+  /* Appended in ABI 1.3 (40 bytes from here on; a 32-byte table still loads).
+   * An engine at TND_WORK_BUDGET_ABI_MINOR or above calls the quota stage and
+   * reads this field; an older one does neither.
+   * The host-work budget table of work_budget.h, version 0. Read only when
+   * struct_size covers this field, and only from the QUOTA-stage provider; the
+   * loader refuses a provider of another stage whose table names one. NULL =
+   * none: the engine makes no work-budget call. */
+  const struct tnd_work_budget_v0 *work_budget;
 } tnd_admission_v1;
+
+/* The size of tnd_admission_v1 as v1.0 published it, through `release`. The
+ * loader accepts any table at least this large. */
+#define TND_ADMISSION_V1_MIN_SIZE 32u
 
 #ifdef __cplusplus
 } /* extern "C" */

@@ -308,6 +308,39 @@ TEST(ServeLoop, AReservedRequestIdIsTheIdTheDriverUses) {
   EXPECT_EQ(seen, (std::set<uint64_t>{reserved, r2.id}));
 }
 
+// The tenant the identity stage wrote into the request context reaches the
+// scheduler's RequestState. A request submitted with no context is
+// the zero context: tenant 0.
+TEST(ServeLoop, TheContextsTenantReachesTheScheduler) {
+  ForwardSampleFn stub = [&](const tnd::BatchAssembler::AssembledBatch& b,
+      const ServerSamplingParams&, const std::vector<std::vector<int32_t>>*, const RowSampling*,
+      uint64_t* rid, int32_t* tok, bool* fin,
+      int32_t*, int32_t*, int32_t*) -> int32_t {
+    for (int i = 0; i < b.num_reqs; ++i) { rid[i] = b.req_ids[i]; tok[i] = 5; fin[i] = false; }
+    return b.num_reqs;
+  };
+  DecodeFn decode = [](const std::vector<int32_t>& ids){ return std::string(ids.size(), 'x'); };
+  ServeConfig cfg; cfg.num_blocks = 256; cfg.max_num_seqs = 16; cfg.max_num_tokens = 4096;
+  ServeLoop loop(cfg, stub, decode);
+  loop.open_for_test();
+
+  ServerSamplingParams sp; sp.max_new_tokens = 8;
+  tnd_request_ctx ctx{};
+  ctx.tenant_id = 42;
+  auto s1 = std::make_shared<CollectingSink>();
+  auto s2 = std::make_shared<CollectingSink>();
+  const SubmitResult with_tenant = loop.submit({1, 2, 3}, sp, s1, 0, {}, &ctx);
+  const SubmitResult no_ctx = loop.submit({4, 5, 6}, sp, s2);
+  ASSERT_TRUE(with_tenant.accepted);
+  ASSERT_TRUE(no_ctx.accepted);
+  loop.run_iteration_for_test();  // admits both; neither has finished
+  EXPECT_EQ(loop.request_tenant_for_test(with_tenant.id), 42u);
+  EXPECT_EQ(loop.request_tenant_for_test(no_ctx.id), 0u);
+  loop.run_until_drained_for_test(/*max_steps=*/50);
+  EXPECT_TRUE(s1->done);
+  EXPECT_TRUE(s2->done);
+}
+
 // A step whose rows all share the batch-wide settings is `uniform`, and `step`
 // carries exactly those settings -- the Python side then takes the scalar path
 // it always took (CUDA graph included). Distinct seeds do not break uniformity:
@@ -670,6 +703,47 @@ TEST(ServeLoop, KvEvictionComesFromTheEnvironment) {
   ::unsetenv("TND_KV_EVICTION_DEPTH");
 }
 
+// TND_KV_EVICTION=lrfu with no half-life keeps the fixed H = 4096 of develop;
+// TND_KV_EVICTION_HALF_LIFE=adaptive is the only way to the adaptive mode. The
+// start-up line names the mode in force, so it is the observable here.
+TEST(ServeLoop, AdaptiveHalfLifeIsOptInAndNamedAtStartup) {
+  ForwardSampleFn stub = [&](const tnd::BatchAssembler::AssembledBatch& b,
+      const ServerSamplingParams&, const std::vector<std::vector<int32_t>>*, const RowSampling*,
+      uint64_t* rid, int32_t* tok, bool* fin,
+      int32_t*, int32_t*, int32_t*) -> int32_t {
+    for (int i = 0; i < b.num_reqs; ++i) {
+      rid[i] = b.req_ids[i];
+      tok[i] = 5;
+      fin[i] = false;
+    }
+    return b.num_reqs;
+  };
+  DecodeFn decode = [](const std::vector<int32_t>& ids) { return std::string(ids.size(), 'x'); };
+  ServeConfig cfg; cfg.num_blocks = 256; cfg.max_num_seqs = 4;
+  cfg.max_num_tokens = 4096;
+  ::unsetenv("TND_KV_EVICTION_HALF_LIFE");
+  ::unsetenv("TND_KV_EVICTION_DEPTH");
+  ::setenv("TND_KV_EVICTION", "lrfu", 1);
+  {
+    ::testing::internal::CaptureStderr();
+    ServeLoop loop(cfg, stub, decode);
+    const std::string log = ::testing::internal::GetCapturedStderr();
+    EXPECT_EQ(loop.kv_eviction_half_life(), 4096.0);
+    EXPECT_NE(log.find("half-life 4096 steps (fixed)"), std::string::npos) << log;
+    EXPECT_EQ(log.find("adaptive"), std::string::npos) << log;
+  }
+  ::setenv("TND_KV_EVICTION_HALF_LIFE", "adaptive", 1);
+  {
+    ::testing::internal::CaptureStderr();
+    ServeLoop loop(cfg, stub, decode);
+    const std::string log = ::testing::internal::GetCapturedStderr();
+    EXPECT_NE(log.find("half-life adaptive"), std::string::npos) << log;
+    EXPECT_EQ(log.find("(fixed)"), std::string::npos) << log;
+  }
+  ::unsetenv("TND_KV_EVICTION");
+  ::unsetenv("TND_KV_EVICTION_HALF_LIFE");
+}
+
 // TND_KV_FIT_CAP* / TND_LPM_* (published by serve.py --kv-fit-cap ...) reach
 // the scheduler. Unset: LPM + fit cap + linger 1 when prefix caching is on and
 // no EP/TP world is set (kv_admission_auto_on); all off without caching or
@@ -744,24 +818,45 @@ TEST(ServeLoop, AdmissionKnobsComeFromTheEnvironment) {
   ::setenv("TND_KV_FIT_CAP_LINGER", "32", 1);
   ::setenv("TND_LPM_AGE_STEPS", "256", 1);
   ::setenv("TND_LPM_HOLD", "1", 1);
+  ::setenv("TND_LPM_LINEAR_AGING", "1", 1);
+  ::setenv("TND_KV_GPU_FIT_ARRIVAL_ORDER", "1", 1);
+  ::setenv("TND_KV_ROW_BOUND_AGING", "1", 1);
+  ::setenv("TND_KV_STAY_SET", "0", 1);
   {
     ServeLoop loop(cfg, stub, decode);
     EXPECT_TRUE(loop.kv_fit_cap());
     EXPECT_EQ(loop.kv_fit_cap_linger_steps(), 32);
     EXPECT_EQ(loop.lpm_age_steps(), 0) << "LPM is off: the age term is ignored";
     EXPECT_FALSE(loop.lpm_hold()) << "LPM is off: the hold is ignored";
+    EXPECT_FALSE(loop.lpm_linear_aging()) << "LPM is off: linear aging is ignored";
+    EXPECT_FALSE(loop.kv_row_bound_aging()) << "LPM is off: row-bound aging is ignored";
+    EXPECT_FALSE(loop.kv_gpu_fit_arrival_order())
+        << "LPM and stay set are off: GPU-fit arrival order is ignored";
   }
+  ::unsetenv("TND_KV_STAY_SET");
   ::setenv("TND_LPM_SCHEDULING", "1", 1);
   {
     ServeLoop loop(cfg, stub, decode);
     EXPECT_EQ(loop.lpm_age_steps(), 256);
     EXPECT_TRUE(loop.lpm_hold());
+    EXPECT_TRUE(loop.lpm_linear_aging());
+    EXPECT_TRUE(loop.kv_row_bound_aging());
+    EXPECT_TRUE(loop.kv_gpu_fit_arrival_order());
   }
   ::unsetenv("TND_LPM_SCHEDULING");
   ::unsetenv("TND_KV_FIT_CAP");
   ::unsetenv("TND_KV_FIT_CAP_LINGER");
   ::unsetenv("TND_LPM_AGE_STEPS");
   ::unsetenv("TND_LPM_HOLD");
+  ::unsetenv("TND_LPM_LINEAR_AGING");
+  ::unsetenv("TND_KV_GPU_FIT_ARRIVAL_ORDER");
+  ::unsetenv("TND_KV_ROW_BOUND_AGING");
+  {
+    ServeLoop loop(cfg, stub, decode);
+    EXPECT_FALSE(loop.lpm_linear_aging()) << "default off";
+    EXPECT_FALSE(loop.kv_row_bound_aging()) << "default off";
+    EXPECT_FALSE(loop.kv_gpu_fit_arrival_order()) << "default off";
+  }
 }
 
 TEST(ServeLoop, UsageCountsGeneratedTokensNotEmittedDeltas) {
@@ -2106,6 +2201,8 @@ struct OomRun {
   std::vector<std::string> text, reason;
   std::vector<bool> done;
   uint64_t events = 0, requeued = 0, failed = 0;
+  int32_t row_cap = 0;     // ServeLoop::oom_row_cap() when the run ended
+  int32_t most_rows = 0;   // the most rows a forward that ran carried
 };
 
 // `fail_at`: forward calls (0-based) that raise ForwardOutOfMemory.
@@ -2114,6 +2211,10 @@ struct OomRun {
 // `fail_above`: when > 0, every call whose batch carries more than this many prompt
 // tokens raises (a step that fits only when it is cut smaller); the server then runs
 // with 64 tokens a step.
+// `fail_rows_above`: when > 0, every call whose batch carries more than this many ROWS
+// raises, as a sampler whose buffers grow with rows x vocabulary does.
+// `in_sampling`: what those failures tell the serve loop (ForwardOutOfMemory::in_sampling).
+// `fail_rid_always`: `fail_rid` fails every step it is in, decode steps too.
 int prompt_tokens_of(const tnd::BatchAssembler::AssembledBatch& b) {
   int t = 0;
   for (int i = 0; i < b.num_reqs; ++i) {
@@ -2124,12 +2225,20 @@ int prompt_tokens_of(const tnd::BatchAssembler::AssembledBatch& b) {
 }
 
 OomRun run_loop(bool async, std::set<int> fail_at, uint64_t fail_rid = 0, bool decode_only = false,
-                int fail_above = 0) {
+                int fail_above = 0, int fail_rows_above = 0, bool in_sampling = false,
+                bool fail_rid_always = false) {
   int calls = 0;
+  int most_rows = 0;
+  auto oom = [&](const char* what) {
+    ForwardOutOfMemory e(what);
+    e.in_sampling = in_sampling;
+    return e;
+  };
   auto should_fail = [&](const tnd::BatchAssembler::AssembledBatch& b) {
     const int c = calls++;
+    if (fail_rows_above > 0 && b.num_reqs > fail_rows_above) return true;
     if (fail_above > 0 && prompt_tokens_of(b) > fail_above) return true;
-    if (fail_rid != 0 && has_prefill(b)) {
+    if (fail_rid != 0 && (fail_rid_always || has_prefill(b))) {
       for (int i = 0; i < b.num_reqs; ++i)
         if (b.req_ids[i] == fail_rid) return true;
     }
@@ -2141,7 +2250,8 @@ OomRun run_loop(bool async, std::set<int> fail_at, uint64_t fail_rid = 0, bool d
       const ServerSamplingParams&, const std::vector<std::vector<int32_t>>*,
       const RowSampling*, uint64_t* rid, int32_t* tok, bool* fin,
       int32_t*, int32_t*, int32_t*) -> int32_t {
-    if (should_fail(b)) throw ForwardOutOfMemory("CUDA out of memory. Tried to allocate 512.00 MiB");
+    if (should_fail(b)) throw oom("CUDA out of memory. Tried to allocate 512.00 MiB");
+    most_rows = std::max(most_rows, b.num_reqs);
     for (int i = 0; i < b.num_reqs; ++i) {
       rid[i] = b.req_ids[i]; tok[i] = tok_of(b.req_ids[i], b.seq_lens[i]); fin[i] = false;
     }
@@ -2157,7 +2267,8 @@ OomRun run_loop(bool async, std::set<int> fail_at, uint64_t fail_rid = 0, bool d
     AsyncForwardFns fns;
     fns.launch = [&](const tnd::BatchAssembler::AssembledBatch& b,
                      const ServerSamplingParams&, const RowSampling*, int32_t slot) {
-      if (should_fail(b)) throw ForwardOutOfMemory("CUDA out of memory (async)");
+      if (should_fail(b)) throw oom("CUDA out of memory (async)");
+      most_rows = std::max(most_rows, b.num_reqs);
       auto& v = pending[slot];
       v.clear();
       for (int i = 0; i < b.num_reqs; ++i)
@@ -2198,6 +2309,8 @@ OomRun run_loop(bool async, std::set<int> fail_at, uint64_t fail_rid = 0, bool d
   out.events = loop.forward_oom_events();
   out.requeued = loop.forward_oom_requeued_rows();
   out.failed = loop.forward_oom_failed_rows();
+  out.row_cap = loop.oom_row_cap();
+  out.most_rows = most_rows;
   EXPECT_FALSE(loop.fatal()) << "an out-of-memory stopped the server";
   return out;
 }
@@ -2284,6 +2397,129 @@ TEST(ForwardOomServe, AStepThatFitsOnlyWhenCutSmallerIsHalvedUntilItFitsAndNoReq
     EXPECT_EQ(got.failed, 0u) << "async=" << async;
     expect_same(ref, got);
   }
+}
+
+//. 1x A100-40, Qwen3-0.6B, 128 requests at once: every step of 70 or more
+// rows ran out of memory in the sampler, whose buffers grow with rows x vocabulary.
+// The serve loop cut the prompt rows 15 times; the decode rows stayed, so the 16th
+// step was as large and 70 requests failed with HTTP 503.
+TEST(ForwardOomServe, AStepWithTooManyRowsIsRetriedWithFewerRowsAndNoRequestFails) {
+  for (bool async : {false, true}) {
+    for (bool in_sampling : {true, false}) {
+      const OomRun ref = run_loop(async, {});
+      EXPECT_EQ(ref.most_rows, 4) << "the run needs steps of more than two rows to mean anything";
+      // Any step of more than two rows runs out, whatever its rows are.
+      const OomRun got = run_loop(async, {}, 0, false, 0, /*fail_rows_above=*/2, in_sampling);
+      const std::string what = std::string("async=") + (async ? "1" : "0") +
+                               " in_sampling=" + (in_sampling ? "1" : "0");
+      EXPECT_GE(got.events, 1u) << what;
+      EXPECT_GE(got.requeued, 1u) << what;
+      EXPECT_EQ(got.failed, 0u) << what << ": no request may get a 503";
+      expect_same(ref, got);
+      EXPECT_LE(got.most_rows, 2) << what;
+      EXPECT_GT(got.row_cap, 0) << what << ": the cap is still in force";
+      EXPECT_LE(got.row_cap, 2) << what;
+      // Told that the sampler ran out, the loop cuts the rows at the first failure
+      // (4 -> 2 at the default fit fraction of 0.5). Not told, it first finds that
+      // the prompt rows cannot shrink, which is the same step here.
+      if (in_sampling) EXPECT_EQ(got.events, 1u) << what;
+    }
+  }
+}
+
+TEST(ForwardOomServe, OnlyTheRequestThatFitsAtNoSizeFailsAndOnlyAfterItsRetries) {
+  // Request id 3 runs out of memory in every step it is in. Its first failed
+  // step has three rows and the cap takes the next ones to one row (3 x 0.5).
+  // Alone in its step it gets one more retry, then fails. Its batch-mates shared the failed steps and all finish: before, the
+  // second failed step failed every request in it.
+  for (bool async : {false, true}) {
+    const OomRun ref = run_loop(false, {});
+    const OomRun got = run_loop(async, {}, /*fail_rid=*/3, false, 0, 0, /*in_sampling=*/true,
+                                /*fail_rid_always=*/true);
+    EXPECT_EQ(got.failed, 1u) << "async=" << async;
+    EXPECT_GE(got.events, 3u) << "async=" << async << ": 3 rows, 1 row, 1 row again";
+    EXPECT_GE(got.requeued, 3u) << "async=" << async;
+    // Rows were not what that request lacked: the cap the run learned is gone,
+    // or the whole server would serve one row a step for the next 256 steps.
+    EXPECT_EQ(got.row_cap, 0) << "async=" << async;
+    for (size_t i = 0; i < ref.text.size(); ++i) {
+      EXPECT_TRUE(got.done[i]) << "request " << i;
+      if (i == 2) {
+        EXPECT_EQ(got.reason[i], "error") << "async=" << async;
+      } else {
+        EXPECT_EQ(got.text[i], ref.text[i]) << "request " << i << " async=" << async;
+        EXPECT_EQ(got.reason[i], ref.reason[i]) << "request " << i << " async=" << async;
+      }
+    }
+  }
+}
+
+TEST(ForwardOomServe, TheRowCapIsBelowTheStepAndTheRetryLimitCountsTheCuts) {
+  using tnd::server::oom_retry_limit;
+  using tnd::server::oom_row_cap_rows;
+  // The failed steps of 86 rows at fit fraction 0.75, 70 rows at 0.90.
+  EXPECT_EQ(oom_row_cap_rows(86, 0.75), 64);
+  EXPECT_EQ(oom_row_cap_rows(70, 0.90), 63);
+  EXPECT_EQ(oom_row_cap_rows(70, 0.0), 35);   // unmeasured: half
+  EXPECT_EQ(oom_row_cap_rows(2, 0.9), 1);
+  EXPECT_EQ(oom_row_cap_rows(1, 0.9), 1);     // never zero rows
+  for (int rows = 2; rows <= 1024; ++rows)
+    EXPECT_LT(oom_row_cap_rows(rows, 0.9), rows);
+  // The limit is the cuts from the largest step to the smallest at the slowest
+  // rate, plus one: count them the long way.
+  int cuts = 1;
+  for (int rows = 267; rows > 1; rows = oom_row_cap_rows(rows, 0.9)) ++cuts;
+  EXPECT_EQ(oom_retry_limit(267, 16, 16), cuts);   // prompt rows already at one block
+  EXPECT_GT(oom_retry_limit(267, 8192, 16), cuts);
+  EXPECT_GT(oom_retry_limit(1024, 8192, 16), oom_retry_limit(267, 8192, 16));
+  EXPECT_EQ(oom_retry_limit(1, 16, 16), 1);
+}
+
+TEST(ForwardOomServe, TheRowCapClimbsBackWhileFullStepsSucceed) {
+  using tnd::server::oom_row_cap_climb;
+  using tnd::server::oom_row_cap_climb_every_next;
+  // 1x A100-40, 2026-12-26: four kinds of burst cut the cap to 22 rows of 267 and it
+  // stayed there for 256 to 512 steps. One eighth more per climb, at least one row.
+  EXPECT_EQ(oom_row_cap_climb(22, 267), 24);
+  EXPECT_EQ(oom_row_cap_climb(1, 267), 2);
+  EXPECT_EQ(oom_row_cap_climb(165, 267), 185);
+  EXPECT_EQ(oom_row_cap_climb(0, 267), 0);
+  // At the full step the cap is lifted (0), never set above it.
+  EXPECT_EQ(oom_row_cap_climb(240, 267), 0);
+  EXPECT_EQ(oom_row_cap_climb(266, 267), 0);
+  // From 22 rows the cap is back at the full step after 23 climbs (368 full steps at 16 a climb).
+  int climbs = 0;
+  for (int cap = 22; cap != 0; cap = oom_row_cap_climb(cap, 267)) {
+    ASSERT_LT(cap, 267);
+    ++climbs;
+  }
+  EXPECT_EQ(climbs, 23);
+  // The wait between climbs: 16 full steps at first; the same after a failure the
+  // climb did not cause; twice as long when the cap had climbed, up to 4,096.
+  EXPECT_EQ(oom_row_cap_climb_every_next(0, false, 16, 4096), 16);
+  EXPECT_EQ(oom_row_cap_climb_every_next(0, true, 16, 4096), 16);
+  EXPECT_EQ(oom_row_cap_climb_every_next(16, false, 16, 4096), 16);
+  EXPECT_EQ(oom_row_cap_climb_every_next(16, true, 16, 4096), 32);
+  EXPECT_EQ(oom_row_cap_climb_every_next(2048, true, 16, 4096), 4096);
+  EXPECT_EQ(oom_row_cap_climb_every_next(4096, true, 16, 4096), 4096);
+}
+
+TEST(ForwardOomServe, ARowCapThisFailureJustDroppedComesBackForTheSameSpan) {
+  using tnd::server::oom_row_cap_span_next;
+  // The first cap of a server: 256 steps.
+  EXPECT_EQ(oom_row_cap_span_next(0, false, false, 256), 256);
+  EXPECT_EQ(oom_row_cap_span_next(0, false, true, 256), 256);
+  // Another failure while the cap is in force: the span stays.
+  EXPECT_EQ(oom_row_cap_span_next(256, true, false, 256), 256);
+  // The cap had lifted and the step ran out again: twice as long, without overflow.
+  EXPECT_EQ(oom_row_cap_span_next(256, false, false, 256), 512);
+  EXPECT_EQ(oom_row_cap_span_next(2000000000, false, false, 256), 2000000000);
+  // A request used up its retries in a step of several rows, so the caps of its run
+  // were dropped by this same failure and the cap reads 0. That is not a cap that
+  // lifted: the rows put back get it again for the span it had (review of PR #1385:
+  // the span was doubled).
+  EXPECT_EQ(oom_row_cap_span_next(256, false, true, 256), 256);
+  EXPECT_EQ(oom_row_cap_span_next(512, false, true, 256), 512);
 }
 
 }  // namespace

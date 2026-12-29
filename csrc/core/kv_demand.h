@@ -201,6 +201,9 @@ public:
     // Mean steps between two arrivals of one conversation; 0 before any
     // conversation came back.
     double turn_period() const { return gap_mean_; }
+    // Number of returning-turn gap samples observed (capped at 4096 as in
+    // on_arrival). 0 before any conversation came back.
+    int64_t turn_period_samples() const { return gaps_; }
     // Steps from the reply's finish to the arrival on_arrival just matched
     // (a follow-up that came after its turn finished); -1 otherwise.
     int64_t last_think() const { return last_think_; }

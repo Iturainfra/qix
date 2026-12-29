@@ -1567,6 +1567,25 @@ TEST(GrammarCompileLaneChoice, TheGateRefusesOrDemotesBeforeTheQueueAndHearsWhat
   const std::string prom = svc->prometheus("");
   EXPECT_NE(prom.find("tnd_grammar_compile_refusals_total{reason=\"gate\"} 6\n"), std::string::npos) << prom;
   EXPECT_NE(prom.find("tnd_grammar_compile_gate_errors_total 1\n"), std::string::npos) << prom;
+  // A budget gate (fail_closed, as work_budget_binding.cpp installs it) that
+  // throws refuses the compile with 500 and owes no `done`: never unbudgeted.
+  {
+    CompileGate closed = gate;
+    closed.fail_closed = true;
+    svc->set_compile_gate(closed);
+    count(&a, &d);
+    try {
+      svc->compile(spec_of(R, "(fails|closed)"), 0, 99);
+      ADD_FAILURE() << "a budget gate that throws admitted the compile";
+    } catch (const GrammarCompileRefused &e) {
+      EXPECT_EQ(e.http_status(), 500);
+    }
+    size_t a1 = 0, d1 = 0;
+    count(&a1, &d1);
+    EXPECT_EQ(a1, a + 1);
+    EXPECT_EQ(d1, d) << "a refused compile gets no done";
+    EXPECT_EQ(svc->stats().gate_errors, 2u);
+  }
   // An empty gate: everything is admitted again and nobody is asked.
   count(&a, &d);
   svc->set_compile_gate(CompileGate{});

@@ -331,5 +331,44 @@ class TheV4ChecksNoLongerMatchV41(unittest.TestCase):
         self.assertEqual(_dsa_indexer_policy(cfg), "optional")
 
 
+class HotPathDecisions(unittest.TestCase):
+    """`tnd.config`'s V4.1 decisions: a set variable is the A/B override; without one, a
+    measured case takes its measured value and every other case keeps develop's path."""
+
+    def test_selection_budget_follows_the_device_and_the_override(self):
+        from tnd.config import v41_select_budget_decision as decide
+        with mock.patch.dict(os.environ, {"TND_V41_SELECT_MB": ""}):
+            self.assertEqual(decide((10, 0))[0], 4096 * 2 ** 20)   # measured on 4x B200
+            for cap in ((9, 0), (10, 3), None):                   # not measured: develop's whole table
+                budget, why = decide(cap)
+                self.assertEqual(budget, 0)
+                self.assertIn("UNMEASURED", why)
+        with mock.patch.dict(os.environ, {"TND_V41_SELECT_MB": "64"}):
+            budget, why = decide((9, 0))
+            self.assertEqual(budget, 64 * 2 ** 20)
+            self.assertIn("explicit A/B override", why)
+        with mock.patch.dict(os.environ, {"TND_V41_SELECT_MB": "lots"}):
+            with self.assertRaises(ValueError):
+                decide((10, 0))
+
+    def test_unmeasured_switches_stay_off_unless_set(self):
+        from tnd import config
+        for fn, env in ((config.v41_kv_fp4_decision, "TND_V41_KV_FP4"),
+                        (config.v41_one_forward_nosync_decision, "TND_V41_ONE_FORWARD_NOSYNC"),
+                        (config.v41_fuse_dense_decision, "TND_V41_FUSE_DENSE"),
+                        (config.v41_glue_fused_decision, "TND_V41_GLUE_FUSED"),
+                        (config.v41_mhc_onepass_decision, "TND_V41_MHC_ONEPASS"),
+                        (config.v41_engram_overlap_decision, "TND_V41_ENGRAM_OVERLAP"),
+                        (config.v41_prefill_cand_first_decision, "TND_V41_PREFILL_CAND_FIRST"),
+                        (config.v41_a2a_skip_sanitize_decision, "TND_V41_A2A_SKIP_SANITIZE")):
+            on, why = fn({})
+            self.assertFalse(on, env)
+            self.assertIn("UNMEASURED", why)
+            self.assertEqual(fn({env: "1"}), (True, f"{env}=1 (explicit A/B override)"))
+            self.assertFalse(fn({env: "0"})[0])
+            with self.assertRaises(ValueError):
+                fn({env: "yes"})
+
+
 if __name__ == "__main__":
     unittest.main()

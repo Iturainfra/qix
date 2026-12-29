@@ -169,6 +169,7 @@ A process does not open a library whose entry lists no kind it resolves.
 | `plugins[].name` | required, non-empty, used once |
 | `plugins[].path` | required; the library to load |
 | `plugins[].enabled` | optional, default `true`; `false` skips the entry |
+| `plugins[].required` | optional, default `false`; `true` makes any refusal of this entry (a library that does not load, a provider that fails its checks, an `init` that fails) stop start-up, as a model source or admission provider always does. Use it for a plugin the engine must not serve without, such as an audit record. |
 | `plugins[].kinds` | required, non-empty; kind names in lower case (`model_source`, `kernels`, ...). A provider of a kind the entry does not list is refused. |
 | `plugins[].config` | optional; an object of strings the plugin reads through the host's `config_get` call |
 | `prefer` | optional; kind name to provider name, to pick one when two plugins offer the same kind |
@@ -223,25 +224,102 @@ runs: the table row reads `loaded; not called in this build`.
 | Kind | What the engine calls | Where |
 |---|---|---|
 | `MODEL_SOURCE` | `open` before the first read of the model, in `qix-serve` and again in each rank; the rank then reads every model file under the directory the provider returned | `csrc/plugin_host/loader.cpp:686-769`, `python/tnd/_plugins.py:113-153` |
-| `ADMISSION` | the identity stage only: `admit` on every request of all 10 HTTP routes, before the handler, and `release` when an inference request ends. The quota and capacity stages are not called. | `csrc/server/http_server.cpp:372-457`, `:953-1030` |
+| `ADMISSION` | the identity stage: `admit` on every request of all 10 HTTP routes, before the handler, and `release` when an inference request ends. The quota stage (ABI 1.3): `admit` once per chat or completion request, after the identity stage and before any grammar compile, and `release` when the request ends, before the identity stage's. A quota table's `work_budget` (`work_budget.h`, version 0): `attach` once, `admit` before each structured-output compile that would queue, `done` when that compile ends. The capacity stage is not called. A loaded identity provider replaces the open `--api-key` check: the provider decides, and the key is not checked ([trusted-network.md](trusted-network.md#the-api-key)). | `csrc/server/http_server.cpp:IdentityRelease`, `:HttpServer::prepare_and_bind`; `csrc/server/identity_stage.h:admission_stage_admits`; `csrc/server/work_budget_binding.cpp` |
 | `EVENTS` | `drain`, when the provider's own thread calls the host's `events_pump`. The engine writes request, usage, security and admin events for the classes the provider subscribed to. | `csrc/plugin_host/events.h`, `csrc/plugin_host/events.cpp:300-303` |
 | `CHANNEL_SECURITY` | `on_connect` and `on_accept` on the four rank sockets, before the first byte, and `close` when a connection with a session ends. A provider that asks for the per-frame seal is refused and the socket is closed: the sealed path is not built. | `csrc/distributed/channel_hook.h`, `csrc/distributed/channel_hook.cpp:70-100` |
 
 Not called at this commit: `TUNING`, `KERNELS`, `ALLOCATOR`, `COMM`, `ROUTING`, `FUSED_BLOCK`,
 `CONTROL`, `TOKEN_POLICY`, `STREAM_FILTER`, `KV_LIFECYCLE`, `SCHEDULING`, `KV_TIER`.
 
-Three more facts about the kinds that are called:
+More facts about the kinds that are called:
 
 - **Identity verdicts.** `ADMIT` goes on. `DEGRADE` goes on and may lower the request's
   `max_tokens`. Any other verdict refuses the request with the status the provider names, else
   `403` for `REJECT` and `503` for the rest. A provider call that fails answers `500`
-  (`csrc/server/http_server.cpp:408-427`). The identity check runs before each route's own
-  checks, for example before the loopback rule of the sleep routes.
+  (`csrc/server/identity_stage.h:admission_stage_admits`). The identity check runs before each
+  route's own checks, for example before the loopback rule of the sleep routes.
+- **Quota verdicts.** The same rule as identity, through the same call. A `429` carries error
+  type `rate_limit_error` and a `Retry-After` header. A `REJECT`, or a call that fails, gets no
+  `release`; a `SHED` does. A quota refusal posts no `TND_EV_SEC_ADMIT_REJECT`: a limit is not a
+  security event. A plugin learns that the engine calls the quota stage from
+  `host->abi_minor >= TND_WORK_BUDGET_ABI_MINOR` (3).
+- **Quota without identity.** With no identity provider, every request has `tenant_id` 0, so the
+  quota stage sees one tenant and its limits apply to all requests together. The server prints
+  one start-up line that says so.
 - **The `EVENTS` table row.** The row of a loaded `EVENTS` provider also says `loaded; not called
   in this build` (`csrc/plugin_host/builtins.cpp:30-31` marks the kind as not wired), although the
   host does call its `drain`.
+- **Writing your own security and admin records.** A plugin posts a `SECURITY` or `ADMIN`
+  record through `tnd_host_api.events` (`tnd_events_host_v0`, version 0, in `tnd_plugin.h`),
+  with a code at or above `TND_EV_CODE_PROVIDER`; the engine's own codes stay below it. The
+  table was appended in ABI 1.2 at offset 88, after the ABI 1.1 slot `posture` at offset 80
+  (`tnd_host_api` is 96 bytes). A plugin built for an older minor never reads it. A plugin
+  that needs it checks `host->abi_minor >= TND_EVENTS_HOST_ABI_MINOR`,
+  `host->struct_size >= offsetof(tnd_host_api, events) + sizeof(void *)`, that the pointer
+  is not NULL and that `events->version == TND_EVENTS_HOST_VERSION`.
 - **With no provider** of a kind, the engine makes no call for that kind. The HTTP server and
   the rank sockets read their provider pointer once at start and test it afterwards.
+
+### Start-up report and ready gate
+
+A plugin can read how the server started and stop the start when it does not
+like what it reads (`include/tnd/plugin/posture.h`, version 0). The
+engine only reports; it judges nothing. A plugin does the judging.
+
+- **The table.** `tnd_host_api.posture`, appended in ABI 1.1 at offset 80. The
+  table grows when later tables are appended (the events table, ABI 1.2, sits at
+  offset 88), so a plugin reads `struct_size`, never a fixed size. A plugin built
+  for 1.0 never reads it. A plugin that needs it checks
+  `host->abi_minor >= TND_POSTURE_ABI_MINOR`,
+  `host->struct_size >= offsetof(tnd_host_api, posture) + sizeof(void *)`, that
+  the pointer is not NULL and that `posture->version == TND_POSTURE_VERSION`.
+  The minor check matters: a later table appended to `tnd_host_api` can have the
+  same size and shape.
+- **The report.** `posture->report(buf, cap)` returns one JSON object with schema
+  `tnd.posture.v0`. Keys: `stage` (`selected`, `final`), `role` (`launcher`,
+  `router`, `rank`), `abi`, `config`, `start_up_stopped`, `kinds` (one row per
+  kind: `provider`, `builtin`, `plugin`, `path`, `version`, `hosted`, `wired`,
+  `note`), `admission` (the provider of the `identity`, `quota` and `capacity`
+  stages, or null), `plugins` (each configured entry and whether it loaded),
+  `refusals`, `ready_gates` and `facts`. It holds no prompt, no key and no
+  credential.
+- **The facts.** Engine code deposits them before it asks the gates:
+  - a rank, before the load: `facts.flags` = `offline`, `offline_flag`
+    (`--offline` itself), `flashinfer_no_download`, `pickle_weights`,
+    `trust_remote_code`, `sleep_remote`, `host`, `port`, `tp_size`, `ep_size`
+    (`python/tnd/_plugins.py:flag_facts`);
+  - a rank, before ready: `facts.loading`, the loading part of the start-up
+    report (`offline`, `outbound`, `model_files`, `weight_files_read`,
+    `pickle_weights`, `trust_remote_code`);
+  - `qix-serve`, before its load: `facts.flags` = `offline_flag`,
+    `trust_remote_code`, `sleep_remote`, `pickle_weights`, read from the flags it
+    forwards;
+  - reserved, not deposited yet: `facts.http` = `api_key` (bool),
+    `api_key_routes` (the route classes the static key guards: `inference`,
+    `admin`, `metrics`) and `tls` (bool), from the open static API key and TLS
+    work.
+- **The gate.** `posture->gate_ready(fn)`, called from `init`, registers one gate
+  for the plugin. The engine calls it at the end of every plugin load
+  (`TND_POSTURE_STAGE_SELECTED`, in `qix-serve`, the router and each rank,
+  `qix-serve --dry-run` included) and once more in each rank
+  (`TND_POSTURE_STAGE_FINAL`): rank 0 just before it reports ready, and a
+  tensor-parallel follower just before it starts to follow rank 0. The router
+  and `qix-serve` have no FINAL stage. A plugin is loaded only in a process that
+  hosts one of the kinds its entry lists, so a plugin that lists only
+  `model_source` is not loaded in the router at all. A gate that returns anything but `TND_OK`
+  stops start-up: the process exits with status 2 and prints the gate's reason.
+  The table prints `plugins: N ready gate(s): <names>`.
+- **Threads.** `init` and the gates run while the engine holds its plugin-host
+  lock. Call `report()` and `gate_ready()` on that same thread. A thread the
+  plugin started that calls `report()` waits until `init` or the gate returns,
+  so `init` and the gate must never wait on such a thread. The engine's own
+  `tnd_ph_*` functions are not for plugins: one called from inside `init` or a
+  gate is refused (it prints `[plugins] error: <name> was called from inside a
+  plugin's init or ready gate` and returns its failure value) instead of waiting
+  on the lock forever.
+- **Cost.** With no plugin config the engine builds no report and calls no gate.
+  A gate never runs on a step or a request.
+
 
 ## The Python provider registry
 

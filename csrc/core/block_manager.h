@@ -9,6 +9,7 @@
 #include "absl/container/flat_hash_map.h"
 #include "csrc/core/block_arena.h"
 #include "csrc/core/host_tier.h"
+#include "csrc/core/kv_event_ring.h"
 #include "csrc/core/prefix_hash_map.h"
 #include "csrc/core/scored_heap.h"
 
@@ -85,6 +86,24 @@ public:
     // Cache completed full blocks (register their content hashes).
     void cache_full_blocks(int32_t req_idx, const uint64_t* hash_lo_chunk,
                            const uint64_t* hash_hi_chunk, int32_t start_index, int32_t n);
+
+    // KV events (csrc/core/kv_event_ring.h). Null, the default, means off: no
+    // record is written and each hook costs one pointer test. The ring must
+    // outlive this object or be detached with nullptr first. Call under the
+    // engine lock, like every other mutation here.
+    void set_kv_event_ring(KvEventRing* ring);
+    bool kv_events_on() const { return kv_events_ != nullptr; }
+    // Announce blocks [start_index, start_index + n) of the request as stored:
+    // one record per block that is registered under its hash and not announced
+    // yet. `tokens` holds n * block_size ids, the blocks' own tokens in order.
+    // `hash_lo_chunk[i]` is block start_index + i's hash; `has_parent` and
+    // `parent_lo` describe the block before start_index. The caller decides
+    // which requests are announced: a request with a cache key is not
+    // (SchedulerCore::register_computed_blocks_). `session_tag` is the request's
+    // session tag, 0 for none; each record carries it.
+    void publish_stored_blocks(int32_t req_idx, const uint64_t* hash_lo_chunk, int32_t start_index,
+                               int32_t n, const int32_t* tokens, bool has_parent,
+                               uint64_t parent_lo, uint32_t session_tag = 0);
 
     // A forward that wrote this request's blocks failed (out of memory): drop
     // the hash of every block at position >= from_pos that the request holds
@@ -182,34 +201,58 @@ public:
     void reset_prefix_cache();
 
     // Select the free-pool eviction policy. LRU (default) and NEWEST are
-    // implemented in FreeBlockList; PRIORITY/LARGEST fall back to LRU (see
-    // parse_eviction_policy). LRFU is below. Switching moves the free blocks
-    // between the list and the LRFU heap; call it before serving.
+    // implemented in FreeBlockList; LRFU is below. Switching moves the free
+    // blocks between the list and the LRFU heap; call it before serving.
     void set_eviction_policy(EvictionPolicy p);
     EvictionPolicy eviction_policy() const { return policy_; }
 
-    // Parse a policy string ("lru"|"newest"|"lrfu"|"priority"|"largest");
-    // unknown or not-yet-implemented values fail open to LRU.
+    // Parse a policy string ("lru"|"newest"|"lrfu"); unknown values fail open
+    // to LRU.
     static EvictionPolicy parse_eviction_policy(const std::string& name);
 
     // ---- LRFU eviction ----
     //
-    // Each cached block carries L = log2(crf), in half-lives, referenced to
-    // step 0. crf ("combined recency and frequency") adds 2^(t / H) per hit at
-    // step t; L is updated in the log domain only, so it stays finite on a
-    // server that runs for ever. A free cached block is evicted lowest key first:
+    // Each cached block carries L = log2(crf), in cumulative half-lives
+    // (now_half_lives()), referenced to step 0. crf ("combined recency and
+    // frequency") adds 2^(now) per hit. now advances 1 / H_t per tick(); with
+    // an H that never changes it is clock_ / H, as on develop. L is
+    // updated in the log domain only, so it stays finite on a server that runs
+    // for ever and changing H_t online preserves the order of every block in
+    // cached_pool_ in O(1) without rebuilding the heap. A free cached block is
+    // evicted lowest key first:
     //   key = L + log2(1 + 1/depth)     (the depth term only when depth is on)
     // depth = the block's index in its hash chain, from 1. A block cached at
-    // step t starts at L = min(t / H, L of its parent block), so a child never
+    // phase P starts at L = min(P, L of its parent block), so a child never
     // outranks its parent. Uncached free blocks go before every cached one.
     // The cached window planes keep their own LRU: ordering them all by this
     // key changed no hit in the replays (plan §6, step 0). Plane protect
     // (below) holds back only the plane at each free chain's end.
     //
     // Time is the scheduler step: SchedulerCore::schedule() calls tick() once.
-    // H is in steps. H -> infinity tends to LFU, H -> 0 to LRU.
+    // H is in steps. H -> infinity tends to LFU, H -> 0 to LRU. By default,
+    // adaptive half-life is OFF and H is the configured half-life
+    // (SchedulerConfig.eviction_half_life, 4096 on develop): no GPU run has
+    // measured adaptation. set_eviction_adaptive_half_life(true) turns it on
+    // (config.eviction_half_life_decision; serve_loop reads
+    // TND_KV_EVICTION_HALF_LIFE=adaptive); SchedulerCore then feeds KvDemand's
+    // turn period and return share into update_adaptive_half_life(). The
+    // first update, before kAdaptiveMinGaps returning turns, sets H to
+    // kAdaptiveColdHalfLife (KvDemand::kMinHorizon, 256 steps), so the
+    // configured H holds only until the first multi-turn arrival.
+    // set_eviction_half_life(steps) pins H and turns adaptation off.
+    static constexpr double kAdaptiveGapFactor = 0.35;      // UNMEASURED on GPU; 50%-pool CPU replay bound: H <= 0.35 * gap_mean
+    static constexpr int64_t kAdaptiveMinGaps = 4;          // UNMEASURED: min returning-turn samples before adapting
+    static constexpr double kAdaptiveColdHalfLife = 256.0;  // UNMEASURED: warm-up H before gaps >= kAdaptiveMinGaps; KvDemand::kMinHorizon (static_assert in block_manager.cpp)
+    static constexpr double kAdaptiveReturnShareRef = 0.25; // UNMEASURED: return_share below which H scales down toward recency floor
+    static constexpr double kAdaptiveMinHalfLife = 16.0;    // UNMEASURED: recency (LRU-like) floor in steps
+    static constexpr double kAdaptiveMaxHalfLife = 65536.0; // UNMEASURED: frequency ceiling in steps
+    static constexpr double kAdaptiveEmaAlpha = 0.25;       // UNMEASURED: EMA smoothing weight per arrival update
+
     void set_eviction_half_life(double steps);
     double eviction_half_life() const { return half_life_; }
+    void set_eviction_adaptive_half_life(bool on);
+    bool eviction_adaptive_half_life() const { return adaptive_half_life_; }
+    void update_adaptive_half_life(double gap_mean, int64_t gaps, double return_share);
     void set_eviction_depth(bool on);
     bool eviction_depth() const { return depth_term_; }
     void tick() { ++clock_; }
@@ -223,6 +266,17 @@ public:
     double block_eviction_key(int32_t block_id) const;
     // True when block_id is free (held by no request), cached or not.
     bool is_free_block(int32_t block_id) const { return pool_contains(block_id); }
+    // Every block's state in id order, for a KV map: 2 = a request holds it, 1 =
+    // no request holds it and its content hash is still registered (a later
+    // prompt can reuse it), 0 = neither. A block the stay set pins for a finished
+    // conversation is state 1, though num_free_blocks() does not count it.
+    // O(blocks + held blocks). `out` holds num_total_blocks() bytes.
+    void block_states(uint8_t* out) const {
+        for (int32_t i = 0; i < arena_.size(); ++i)
+            out[i] = enable_caching_ && arena_[i].content_hash != 0 ? 1 : 0;
+        for (const auto& entry : req_entries_)
+            for (const int32_t b : entry.blocks) out[b] = 2;
+    }
     // Score gate (SchedulerCore::set_score_gate): how many free blocks an
     // allocation can take without evicting a cached block whose key is at or
     // above `key_threshold`. Uncached free blocks always count; cached free
@@ -231,8 +285,15 @@ public:
     int32_t num_free_below_key(double key_threshold) const {
         return free_list_.num_free() + cached_pool_.count_below(key_threshold);
     }
-    // The clock in half-lives: the L a block hit now moves towards.
-    double now_half_lives() const { return static_cast<double>(clock_) / half_life_; }
+    // The cumulative clock in half-lives: the L a block hit now moves towards.
+    // phase_base_ is the clock at step phase_clock_, the last change of H; the
+    // steps since then count 1 / H each. An H that never changes gives
+    // clock_ / H, develop's value. A change of H (set_eviction_half_life, or
+    // the adaptive update) rebases first, so the clock stays continuous and
+    // every cached block keeps its order.
+    double now_half_lives() const {
+        return phase_base_ + static_cast<double>(clock_ - phase_clock_) / half_life_;
+    }
     bool lrfu_active() const { return policy_ == EvictionPolicy::LRFU && enable_caching_; }
 
     // ---- Plane trim: LRFU with window planes ----
@@ -1215,9 +1276,18 @@ private:
     void resize_lrfu_arrays(int32_t num_blocks);
 
     EvictionPolicy policy_ = EvictionPolicy::LRU;
-    double half_life_ = 4096.0;     // LRFU half-life H, in scheduler steps
+    double half_life_ = 4096.0;     // LRFU half-life H_t, in scheduler steps
+    bool adaptive_half_life_ = false;  // derive H_t online from KvDemand when true; opt-in, unmeasured on GPU
+    bool adaptive_warmed_ = false;     // snapped once after kAdaptiveMinGaps samples
     bool depth_term_ = true;        // LRFU: add log2(1 + 1/depth) to the key
     int64_t clock_ = 0;             // scheduler steps (tick())
+    double phase_base_ = 0.0;       // now_half_lives() at step phase_clock_, the last change of H
+    int64_t phase_clock_ = 0;       // clock_ at the last change of H
+    // Moves the phase base to now; call before half_life_ changes.
+    void rebase_phase_() {
+        phase_base_ = now_half_lives();
+        phase_clock_ = clock_;
+    }
     std::vector<double> crf_log2_;  // per block: L = log2(crf), in half-lives
     std::vector<int32_t> depth_;    // per block: chain index from 1; 0 = unknown
     ScoredHeap cached_pool_;        // LRFU: cached blocks with ref_cnt 0
@@ -1297,6 +1367,15 @@ private:
     // Side array: hash_hi per block (indexed by block_id).
     // Avoids repurposing BlockMeta::hash_bucket/kv_group_id for hash storage.
     std::vector<uint64_t> block_hash_hi_;
+
+    // KV events. kv_announced_[block] is 1 while a stored record for that
+    // block's hash is out and no removed record has followed. Empty when off.
+    KvEventRing* kv_events_ = nullptr;
+    std::vector<uint8_t> kv_announced_;
+    // The block lost its hash (lo, hi), already removed from hash_map_. Writes
+    // a removed record when the block was announced and no other block still
+    // holds the hash; otherwise the announcement moves to that block.
+    void kv_note_hash_removed(int32_t block_id, uint64_t lo, uint64_t hi);
 
     // Prefix-cache hit-rate counters. mutable: incremented from the const
     // find_longest_cache_hit query path.

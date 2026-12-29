@@ -64,6 +64,7 @@ kernels, step A.
 
 from __future__ import annotations
 
+from bisect import bisect_right
 import logging
 import os
 
@@ -71,10 +72,20 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from tnd.config import (v41_engram_overlap_decision, v41_glue_fused_decision,
+                        v41_kv_fp4_decision, v41_mhc_onepass_decision,
+                        v41_one_forward_nosync_decision, v41_prefill_cand_first_decision,
+                        v41_select_budget_decision)
+from tnd.models.deepseek_v41_fp4_kv import V41Fp4EntryStore, V41Fp4IndexKeyStore
 from tnd.models.deepseek_v41_graphs import V41DecodeGraphs  # noqa: F401  (the bank lives on the runner)
-from tnd.models.deepseek_v41_layers import (V41Indexer, _index_score_budget_bytes,
-                                             select_candidate_blocks)
+from tnd.models.deepseek_v41_layers import (SELECT_BYTES_PER_SCORE, V41Indexer,
+                                             _index_score_budget_bytes, expand_candidate_blocks,
+                                             select_candidate_blocks,
+                                             select_candidate_blocks_with_ids)
 from tnd.kernels.v4_index_score import TOPK_FLAT_MAX_KC, wide_topk_available
+from tnd.kernels.v41_decode_glue_triton import (build_entry_flat_ids_triton,
+                                                build_window_widx_triton,
+                                                glue_fused)
 from tnd.kernels.v41_window_triton import window_read, window_read_fused
 from tnd.models.deepseek_v41_model import V41Block, V41Model, index_fused, select_fusable
 from tnd.models.deepseek_v41_window import V41WindowStore
@@ -89,6 +100,39 @@ _ONE_FORWARD_ENV = "TND_V41_ONE_FORWARD"
 def _one_forward() -> bool:
     """``TND_V41_ONE_FORWARD=1``: one layer loop per step (module docstring). Default off."""
     return os.environ.get(_ONE_FORWARD_ENV, "0") == "1"
+
+
+def _build_si_targets(qsl: list[int], si_list: list[int], n: int,
+                      skip: frozenset = frozenset()) -> list[list[tuple[int, int]]]:
+    """Map each requested flat token position in ``si_list`` to ``(row_offset, out_idx)``."""
+    per_row: list[list[tuple[int, int]]] = [[] for _ in range(n)]
+    T = qsl[-1]
+    for out_idx, p in enumerate(si_list):
+        if p < 0 or p >= T:
+            raise ValueError(f"sample_indices entry {p} is outside [0, {T})")
+        row = bisect_right(qsl, p) - 1
+        if row in skip:
+            raise ValueError(f"sample_indices entry {p} points into skipped pad row {row}")
+        per_row[row].append((p - qsl[row], out_idx))
+    return per_row
+
+
+def _validate_verify_sample_indices(qsl: list[int], verify_mask_host: list[bool],
+                                    si_list: list[int]) -> None:
+    """Ensure ``sample_indices`` stays in bounds and covers every verify position."""
+    T = qsl[-1]
+    si_set = set()
+    for p in si_list:
+        if p < 0 or p >= T:
+            raise ValueError(f"sample_indices entry {p} is outside [0, {T})")
+        si_set.add(p)
+    missing = [p for i, is_v in enumerate(verify_mask_host) if is_v
+               for p in range(qsl[i], qsl[i + 1]) if p not in si_set]
+    if missing:
+        raise ValueError(
+            f"speculative verify sample_indices is missing verify token positions "
+            f"{missing[:16]} (pass LogitRows.gather containing all K+1 positions "
+            f"for every verify row)")
 
 
 _DECODE_ROAD_ENV = "TND_V41_DECODE_ROAD"
@@ -263,8 +307,11 @@ class _MhcStep:
     norms it; `expand` only expands (before an Engram layer and after the last
     layer, when the stream itself is needed)."""
 
-    def __init__(self, mode: str):
+    def __init__(self, mode: str, onepass: bool | None = None):
         self.mode = mode
+        # True: the one-pass mHC form at width 5,120 (`tnd.config.v41_mhc_onepass_decision`);
+        # None: the kernels' own choice, as develop.
+        self.onepass = onepass
 
     @staticmethod
     def _chain_expand(pend):
@@ -278,7 +325,7 @@ class _MhcStep:
         x, stream, post, comb = pend
         step = hc_step if self.mode == "kernel" else hc_step_tiled_torch
         return step(x, stream, post, comb, None, None, None, stream.shape[-2], 0, 0.0, 0.0,
-                    None)[0]
+                    None, onepass=self.onepass)[0]
 
     def collapse(self, pend, blk: "V41Block", which: str, pre_in: torch.Tensor):
         """Returns ``(stream, x_normed, post, comb, pre_out)``: the expanded stream,
@@ -294,7 +341,7 @@ class _MhcStep:
         step = hc_step_chained if self.mode == "kernel" else hc_step_chained_torch
         x, stream, post, comb = pend
         return step(x, stream, post, comb, fn, scale, base, blk.hc, blk.iters, blk.norm_eps,
-                    blk.hc_eps, norm.weight, pre_in)
+                    blk.hc_eps, norm.weight, pre_in, onepass=self.onepass)
 
 
 def calibrate_mhc(model: V41Model) -> None:
@@ -359,8 +406,12 @@ def calibrate_mhc(model: V41Model) -> None:
 class V41PagedRunner(nn.Module):
     """``V41Model``'s forward over block arenas. See the module docstring."""
 
+    # Develop's path for a runner built without ``__init__`` (tests that build only the
+    # exchange plan); ``__init__`` sets it from `tnd.config.v41_engram_overlap_decision`.
+    _engram_overlap = False
+
     def __init__(self, model: V41Model, num_blocks: int, block_size: int, device=None,
-                 window_planes: int = 0):
+                 window_planes: int = 0, kv_fp4: bool | None = None):
         super().__init__()
         cfg = model.cfg
         for r in model.roles:
@@ -371,6 +422,27 @@ class V41PagedRunner(nn.Module):
         self.cfg = cfg
         self.block_size = block_size
         self.num_blocks = num_blocks
+        # The runner's auto-config decisions (`tnd.config`), read once here and logged at
+        # the end of construction; ``decisions`` maps each to (value, reason).
+        decisions = {}
+        if kv_fp4 is None:
+            self.kv_fp4, why = v41_kv_fp4_decision()
+        else:
+            self.kv_fp4, why = bool(kv_fp4), "set by the caller"
+        decisions["packed FP4 KV"] = (self.kv_fp4, why)
+        # One-forward steps with no host read (`_pass_packed`, `_chunk_at`).
+        self._nosync, why = v41_one_forward_nosync_decision()
+        decisions["one-forward no-sync road"] = (self._nosync, why)
+        # PR #1420's parity paths; the joined dense GEMMs are the model's (`V41Model.fuse_dense`).
+        self._glue_fused, why = v41_glue_fused_decision()
+        decisions["Triton addressing glue"] = (self._glue_fused, why)
+        self._cand_first, why = v41_prefill_cand_first_decision()
+        decisions["candidate-first prompt scoring"] = (self._cand_first, why)
+        self._engram_overlap, why = v41_engram_overlap_decision()
+        decisions["Engram exchange overlap"] = (self._engram_overlap, why)
+        self._mhc_onepass, why = v41_mhc_onepass_decision()
+        decisions["one-pass mHC at width 5,120"] = (self._mhc_onepass, why)
+        decisions["joined dense GEMMs"] = (model.fuse_dense, model.fuse_dense_reason)
         dev = device or model.embed.weight.device
         nb = num_blocks + 1                       # the last block is the trash block
         self.trash_block = num_blocks
@@ -387,17 +459,25 @@ class V41PagedRunner(nn.Module):
         for r in model.roles:
             per = block_size // r.ratio if r.ratio else 0
             if r.kv_source:
-                self.comp[r.layer] = torch.zeros(nb, per, cfg.head_dim, dtype=torch.bfloat16,
-                                                 device=dev)
+                if self.kv_fp4:
+                    self.comp[r.layer] = V41Fp4EntryStore(nb, per, cfg.head_dim, device=dev)
+                else:
+                    self.comp[r.layer] = torch.zeros(nb, per, cfg.head_dim, dtype=torch.bfloat16,
+                                                     device=dev)
                 if r.ratio > 1:
                     self.pend[r.layer] = (
                         torch.zeros(nb, r.ratio - 1, cfg.head_dim, device=dev),
                         torch.zeros(nb, r.ratio - 1, cfg.head_dim, device=dev))
             if r.index_source and r.index_keys_from == r.layer:
-                self.keys[r.layer] = torch.zeros(nb, per, cfg.index_head_dim,
-                                                 dtype=torch.bfloat16, device=dev)
+                if self.kv_fp4:
+                    self.keys[r.layer] = V41Fp4IndexKeyStore(nb, per, cfg.index_head_dim,
+                                                              device=dev)
+                else:
+                    self.keys[r.layer] = torch.zeros(nb, per, cfg.index_head_dim,
+                                                     dtype=torch.bfloat16, device=dev)
         self.tokens = torch.zeros(nb * block_size, dtype=torch.int64, device=dev)
         self._ep_plan = None
+        self._step_plan = None
         self._planes = None
         self._one_forward_logged = False
         # The step's host max_seq_len on a pure-decode step (forward); 0 otherwise.
@@ -431,6 +511,323 @@ class V41PagedRunner(nn.Module):
         self._select_audit_steps = 0
         self._select_audit_first = next((r.layer for r in model.roles
                                          if r.index_source and not r.candidate_source), None)
+        # The chunk road's selection budget (`_select_chunk`): decided once here, from the
+        # device (`tnd.config.v41_select_budget_decision`); 0 builds the whole table.
+        cap = (torch.cuda.get_device_capability(dev) if torch.device(dev).type == "cuda"
+               else None)
+        self._select_budget, why = v41_select_budget_decision(cap)
+        decisions["chunk selection budget MiB"] = (self._select_budget >> 20, why)
+        logger.info("DeepSeek-V4.1 runner decisions: %s",
+                    "; ".join(f"{k}={v} ({w})" for k, (v, w) in decisions.items()))
+        # Per-slot pending-group shadow scratch for speculative verify (DSpark plan D2).
+        # Allocated only after `enable_spec_verify` (or an explicit alloc_pend_shadow),
+        # which serving never calls, so serving and kv_bytes_per_block allocate 0 bytes.
+        self.spec_verify = False
+        self._spec_gamma_default: int | None = None
+        self.pend_shadow: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+        self._pend_shadow_slots = 0
+        self._pend_shadow_gamma = 0
+        self._spec_slot_space = 0
+        self._pend_ratios = {r.layer: r.ratio for r in model.roles
+                             if r.kv_source and r.ratio > 1}
+
+    # ---- speculative verify pend shadow & rollback (DSpark plan D2) ---------------
+    def enable_spec_verify(self, on: bool = True) -> None:
+        """Accept speculative verify rows in `forward` (DSpark plan D2). A library switch for
+        the CPU oracle tests and ``benchmarks/bench_v41_spec_verify.py``. Serving never sets
+        it (`tnd.config.v41_spec_verify_decision`): the pend rollback has no serving caller,
+        and this road reads its metadata on the host (``.tolist()`` per step, ``int()`` per
+        verify row and layer), which the hot path must not do."""
+        self.spec_verify = bool(on)
+        if self.spec_verify and self._spec_slot_space:
+            self.alloc_pend_shadow(self._spec_slot_space)
+
+    def _default_spec_gamma(self) -> int:
+        """`tnd.config.v41_spec_max_k_decision`, read once per runner and logged once."""
+        if self._spec_gamma_default is None:
+            from tnd.config import v41_spec_max_k_decision
+            k, why = v41_spec_max_k_decision(getattr(self.cfg, "dspark_block_size", 0))
+            logger.info("DeepSeek-V4.1 pend shadow sized for drafts up to %d tokens (%s)",
+                        k, why)
+            self._spec_gamma_default = k
+        return self._spec_gamma_default
+
+    def set_spec_slot_space(self, max_slots: int, max_gamma: int | None = None) -> None:
+        """Record the per-request speculative slot space. Allocates ``pend_shadow``
+        eagerly only after `enable_spec_verify`."""
+        if max_slots < 0:
+            raise ValueError(f"max_slots must be non-negative, got {max_slots}")
+        self._spec_slot_space = int(max_slots)
+        if self.spec_verify and max_slots > 0:
+            self.alloc_pend_shadow(max_slots, max_gamma=max_gamma)
+
+    def pend_shadow_bytes_per_slot(self, max_gamma: int | None = None) -> int:
+        """Bytes of ``pend_shadow`` scratch per speculative slot at ``max_gamma``."""
+        gamma = self._default_spec_gamma() if max_gamma is None else int(max_gamma)
+        if gamma < 0:
+            raise ValueError(f"max_gamma must be non-negative, got {gamma}")
+        depth = gamma + 2
+        hd = int(self.cfg.head_dim)
+        # fp32 (kv, score) [depth, ratio - 1, head_dim] + int64 blk [depth]
+        return sum(depth * (2 * (ratio - 1) * hd * 4 + 8)
+                   for ratio in self._pend_ratios.values())
+
+    def pend_shadow_bytes(self) -> int:
+        """Total bytes currently allocated for ``self.pend_shadow``."""
+        return sum(t.numel() * t.element_size()
+                   for triple in self.pend_shadow.values() for t in triple)
+
+    def alloc_pend_shadow(self, max_slots: int, max_gamma: int | None = None) -> None:
+        """Ensure per-slot ``pend_shadow`` holds at least ``max_slots`` slots and
+        ``max_gamma + 2`` snapshots (index 0 = pre-step, indices ``1..gamma+1`` =
+        after verify tokens ``0..gamma``). Preserves live rows when growing."""
+        slots = int(max_slots)
+        gamma = self._default_spec_gamma() if max_gamma is None else int(max_gamma)
+        if slots <= 0:
+            return
+        if gamma < 0:
+            raise ValueError(f"max_gamma must be non-negative, got {gamma}")
+        if slots <= self._pend_shadow_slots and gamma <= self._pend_shadow_gamma:
+            return
+        new_slots = max(slots, self._pend_shadow_slots)
+        new_gamma = max(gamma, self._pend_shadow_gamma)
+        if not self.pend:
+            self._pend_shadow_slots = new_slots
+            self._pend_shadow_gamma = new_gamma
+            return
+        dev = next(iter(self.pend.values()))[0].device
+        if dev.type == "cuda" and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "cannot allocate or grow V41PagedRunner.pend_shadow during CUDA graph "
+                "capture; pre-size via alloc_pend_shadow / set_spec_slot_space first")
+        depth = new_gamma + 2
+        hd = int(self.cfg.head_dim)
+        # Allocate outside inference_mode so later rollback outside inference_mode
+        # can mutate/grow the scratch tensors without raising.
+        with torch.inference_mode(False):
+            new_shadow: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+            for layer, ratio in self._pend_ratios.items():
+                sh_kv = torch.zeros(new_slots, depth, ratio - 1, hd,
+                                    dtype=torch.float32, device=dev)
+                sh_score = torch.zeros(new_slots, depth, ratio - 1, hd,
+                                       dtype=torch.float32, device=dev)
+                sh_blk = torch.full((new_slots, depth), -1,
+                                    dtype=torch.int64, device=dev)
+                old = self.pend_shadow.get(layer)
+                if old is not None:
+                    os_, od_ = old[2].shape
+                    sh_kv[:os_, :od_].copy_(old[0])
+                    sh_score[:os_, :od_].copy_(old[1])
+                    sh_blk[:os_, :od_].copy_(old[2])
+                new_shadow[layer] = (sh_kv, sh_score, sh_blk)
+        self.pend_shadow = new_shadow
+        self._pend_shadow_slots = new_slots
+        self._pend_shadow_gamma = new_gamma
+
+    @torch.no_grad()
+    def _record_pend_snapshots(self, layer: int, slot: int, bt_row: torch.Tensor,
+                               g0: torch.Tensor | int, lead: torch.Tensor | int,
+                               S: int, rk: torch.Tensor, rs: torch.Tensor,
+                               ratio: int, shift: int | torch.Tensor = 0) -> None:
+        """Record pre-step (index 0) and post-token (indices ``1..S``) pending
+        rows for one verify sequence into ``self.pend_shadow[layer][slot]``.
+        Must be called before ``self.pend[layer]`` is overwritten for the step."""
+        sh_kv, sh_score, sh_blk = self.pend_shadow[layer]
+        if slot < 0:
+            return
+        if slot >= self._pend_shadow_slots or S > self._pend_shadow_gamma + 1:
+            raise RuntimeError(
+                f"pend_shadow too small for slot={slot}, S={S} "
+                f"(capacity slots={self._pend_shadow_slots}, "
+                f"max_gamma={self._pend_shadow_gamma})")
+        dev = rk.device
+        lead_t = torch.as_tensor(lead, dtype=torch.long, device=dev).reshape(())
+        g0_t = torch.as_tensor(g0, dtype=torch.long, device=dev).reshape(())
+        shift_t = torch.as_tensor(shift, dtype=torch.long, device=dev).reshape(())
+        sh_blk[slot].fill_(-1)
+        total_t = lead_t + torch.arange(S + 1, dtype=torch.long, device=dev)
+        tail_t = total_t % ratio
+        valid_t = tail_t > 0
+        g_t = torch.where(valid_t, g0_t + total_t // ratio,
+                          torch.full_like(total_t, -1))
+        blk_t = self._entry_addr(bt_row, g_t.view(1, -1), ratio)[0].view(-1)
+        sh_blk[slot, :S + 1] = torch.where(valid_t, blk_t, torch.full_like(blk_t, -1))
+        j = torch.arange(ratio - 1, dtype=torch.long, device=dev).view(1, -1)
+        keep_j = (j < tail_t.view(-1, 1)).unsqueeze(-1)
+        phys_j = (total_t.view(-1, 1) - tail_t.view(-1, 1) + j + shift_t).clamp(
+            min=0, max=max(rk.shape[0] - 1, 0))
+        sh_kv[slot, :S + 1] = rk[phys_j] * keep_j.to(rk.dtype)
+        sh_score[slot, :S + 1] = rs[phys_j] * keep_j.to(rs.dtype)
+
+    @torch.no_grad()
+    def _record_decode_pend_snapshots(self, layer: int, verify_slots, gblk: torch.Tensor,
+                                      lead: torch.Tensor, closes: torch.Tensor,
+                                      kv_row: torch.Tensor, score_row: torch.Tensor,
+                                      ratio: int) -> None:
+        """Record pre-step (index 0) and post-token (index 1) pending rows for
+        1-token verify rows inside ``_compress_decode``, before ``pend`` is mutated."""
+        sh_kv, sh_score, sh_blk = self.pend_shadow[layer]
+        pk, ps = self.pend[layer]
+        for b, raw_slot in enumerate(verify_slots):
+            slot = int(raw_slot)
+            if slot < 0:
+                continue
+            if slot >= self._pend_shadow_slots:
+                raise RuntimeError(
+                    f"pend_shadow too small for slot={slot} "
+                    f"(capacity slots={self._pend_shadow_slots})")
+            sh_blk[slot].fill_(-1)
+            lead_b = int(lead[b])
+            blk_b = int(gblk[b])
+            if lead_b > 0:
+                sh_blk[slot, 0] = blk_b
+                sh_kv[slot, 0].zero_()
+                sh_score[slot, 0].zero_()
+                sh_kv[slot, 0, :lead_b].copy_(pk[blk_b, :lead_b])
+                sh_score[slot, 0, :lead_b].copy_(ps[blk_b, :lead_b])
+            if not bool(closes[b]):
+                sh_blk[slot, 1] = blk_b
+                sh_kv[slot, 1].zero_()
+                sh_score[slot, 1].zero_()
+                if lead_b > 0:
+                    sh_kv[slot, 1, :lead_b].copy_(pk[blk_b, :lead_b])
+                    sh_score[slot, 1, :lead_b].copy_(ps[blk_b, :lead_b])
+                sh_kv[slot, 1, lead_b].copy_(kv_row[b])
+                sh_score[slot, 1, lead_b].copy_(score_row[b])
+
+    @torch.no_grad()
+    def snapshot_pend(self, slot_ids, block_table: torch.Tensor, starts,
+                      *, max_gamma: int | None = None) -> None:
+        """Snapshot the pre-step (index 0) pending rows of ``slot_ids`` from
+        ``self.pend`` for every ratio-r (r > 1) KV source layer."""
+        slots_list = ([int(v) for v in slot_ids.tolist()]
+                      if torch.is_tensor(slot_ids) else [int(v) for v in slot_ids])
+        starts_list = ([int(v) for v in starts.tolist()]
+                       if torch.is_tensor(starts) else [int(v) for v in starts])
+        if len(slots_list) != len(starts_list):
+            raise ValueError(
+                f"snapshot_pend got {len(slots_list)} slot_ids and {len(starts_list)} starts")
+        if block_table.shape[0] != len(slots_list):
+            raise ValueError(
+                f"snapshot_pend got block_table with {block_table.shape[0]} rows "
+                f"for {len(slots_list)} slot_ids")
+        max_slot = max((s for s in slots_list if s >= 0), default=-1)
+        if max_slot < 0 or not self.pend:
+            return
+        self.alloc_pend_shadow(max(self._pend_shadow_slots, max_slot + 1,
+                                   self._spec_slot_space), max_gamma=max_gamma)
+        for layer, ratio in self._pend_ratios.items():
+            pk, ps = self.pend[layer]
+            sh_kv, sh_score, sh_blk = self.pend_shadow[layer]
+            for i, (slot, start) in enumerate(zip(slots_list, starts_list)):
+                if slot < 0:
+                    continue
+                sh_blk[slot].fill_(-1)
+                lead = start % ratio
+                if lead > 0:
+                    g0 = start // ratio
+                    blk0 = int(self._entry_addr(
+                        block_table[i:i + 1],
+                        torch.tensor([[g0]], device=block_table.device), ratio)[0])
+                    sh_blk[slot, 0] = blk0
+                    sh_kv[slot, 0].zero_()
+                    sh_score[slot, 0].zero_()
+                    sh_kv[slot, 0, :lead].copy_(pk[blk0, :lead])
+                    sh_score[slot, 0, :lead].copy_(ps[blk0, :lead])
+
+    @torch.no_grad()
+    def restore_pend_after_accept(self, slot_ids, accepted_counts,
+                                  *, includes_bonus: bool = False) -> None:
+        """Restore ``self.pend[layer]`` to the exact pending row for the last
+        accepted position of each verify slot (DSpark plan D2).
+
+        Args:
+            slot_ids: per-row speculative slot ids (``< 0`` entries are skipped).
+            accepted_counts: per-row accepted **draft** count ``a`` in ``[0, K]``
+                (``a = -1`` restores the pre-step snapshot before token 0) when
+                ``includes_bonus=False`` (default), or ``1 + a`` in ``[1, K + 1]``
+                (matching ``model_runner.spec_accept_outputs["accepted_counts"]``)
+                when ``includes_bonus=True``.
+            includes_bonus: whether ``accepted_counts`` includes the confirmed
+                (bonus) token 0.
+
+        On CUDA with device tensors, runs with zero ``.item()`` / host sync by
+        routing closed or skipped rows to ``self.trash_block``. On host inputs,
+        validates slot and count bounds loudly.
+        """
+        if not self.pend:
+            return
+        bonus = 1 if includes_bonus else 0
+        dev = next(iter(self.pend.values()))[0].device
+        cuda_device_tensors = (
+            torch.is_tensor(slot_ids) and slot_ids.is_cuda
+            and torch.is_tensor(accepted_counts) and accepted_counts.is_cuda)
+        if cuda_device_tensors:
+            if not self.pend_shadow:
+                raise RuntimeError(
+                    "pend_shadow has not been allocated; run a verify step after "
+                    "enable_spec_verify() or call alloc_pend_shadow first")
+            s_t = slot_ids.to(device=dev, dtype=torch.long).reshape(-1)
+            c_t = accepted_counts.to(device=dev, dtype=torch.long).reshape(-1)
+            if s_t.shape[0] != c_t.shape[0]:
+                raise ValueError(
+                    f"restore_pend_after_accept got {s_t.shape[0]} slot_ids and "
+                    f"{c_t.shape[0]} accepted_counts")
+            if s_t.numel() == 0:
+                return
+            idx_t = (c_t - bonus + 1).clamp(min=0, max=self._pend_shadow_gamma + 1)
+            valid_s = (s_t >= 0) & (s_t < self._pend_shadow_slots)
+            safe_s = s_t.clamp(min=0, max=max(self._pend_shadow_slots - 1, 0))
+            for layer, (sh_kv, sh_score, sh_blk) in self.pend_shadow.items():
+                pk, ps = self.pend[layer]
+                blk_t = sh_blk[safe_s, idx_t]
+                active = valid_s & (blk_t >= 0)
+                dst_blk = torch.where(active, blk_t, torch.full_like(blk_t, self.trash_block))
+                pk[dst_blk] = sh_kv[safe_s, idx_t]
+                ps[dst_blk] = sh_score[safe_s, idx_t]
+            return
+        slots_list = ([int(v) for v in slot_ids.tolist()]
+                      if torch.is_tensor(slot_ids) else [int(v) for v in slot_ids])
+        counts_list = ([int(v) for v in accepted_counts.tolist()]
+                       if torch.is_tensor(accepted_counts) else [int(v) for v in accepted_counts])
+        if len(slots_list) != len(counts_list):
+            raise ValueError(
+                f"restore_pend_after_accept got {len(slots_list)} slot_ids and "
+                f"{len(counts_list)} accepted_counts")
+        if not any(s >= 0 for s in slots_list):
+            return
+        if not self.pend_shadow:
+            raise RuntimeError(
+                "pend_shadow has not been allocated; run a verify step after "
+                "enable_spec_verify() or call alloc_pend_shadow first")
+        for s, c in zip(slots_list, counts_list):
+            if s < 0:
+                continue
+            if s >= self._pend_shadow_slots:
+                raise IndexError(
+                    f"slot_id {s} is out of range for pend_shadow "
+                    f"(allocated {self._pend_shadow_slots} slots)")
+            a = c - bonus
+            if a < -1 or a > self._pend_shadow_gamma:
+                raise ValueError(
+                    f"accepted draft count {a} is outside [-1, {self._pend_shadow_gamma}] "
+                    f"(raw accepted_count={c}, includes_bonus={includes_bonus})")
+            idx = a + 1
+            for layer, (sh_kv, sh_score, sh_blk) in self.pend_shadow.items():
+                blk = int(sh_blk[s, idx].item())
+                if blk >= 0:
+                    pk, ps = self.pend[layer]
+                    pk[blk].copy_(sh_kv[s, idx])
+                    ps[blk].copy_(sh_score[s, idx])
+
+    def commit_verify_accepted(self, slot_ids, accepted_counts,
+                               *, includes_bonus: bool = False) -> None:
+        """Commit accepted counts after a speculative verify step by restoring
+        every ratio-r (r > 1) compressor's ``pend`` row to the last accepted
+        position (window, entries, keys, and tokens need no rollback because
+        rejected addresses are overwritten next step)."""
+        self.restore_pend_after_accept(slot_ids, accepted_counts,
+                                       includes_bonus=includes_bonus)
 
     # ---- EP convoy lockstep -------------------------------------------------------
     def set_ep_lockstep(self, plan) -> None:
@@ -442,11 +839,31 @@ class V41PagedRunner(nn.Module):
         return [blk.ffn for blk in self.model.layers
                 if getattr(blk.ffn, "_ep_dispatcher", None) is not None]
 
+    def _engram_overlap_schedule(self) -> dict[int, list[int]]:
+        """When the Engram overlap is on (`tnd.config.v41_engram_overlap_decision`), maps
+        each trigger point (``-1`` = right after ``_hashes`` before layer 0; else the layer
+        index whose completion triggers the next Engram exchange) to the Engram layer
+        indices issued there. Only layers with an attached ``EngramExchange`` are
+        scheduled, keeping ``ep_exchange_plan``, ``_dummy_pass``, ``_pass``, and
+        ``_layers_packed`` in identical collective order."""
+        if not self._engram_overlap:
+            return {}
+        lookups = self.model.engram_lookup or {}
+        eids = [blk.role.layer for blk in self.model.layers
+                if blk.engram is not None and lookups.get(blk.role.layer) is not None]
+        if not eids:
+            return {}
+        sched: dict[int, list[int]] = {-1: [eids[0]]}
+        for prev, nxt in zip(eids, eids[1:]):
+            sched.setdefault(prev, []).append(nxt)
+        return sched
+
     def ep_exchange_plan(self, plan, batch: dict):
         """The exchanges of this convoy step for the exchange ledger
         (`tnd._ep_ledger`): ``(units, [(forwards, pad_rows)])``. ``units``: one
         pass's exchanges in layer order, each Engram lookup (`EngramExchange`)
-        before its layer's MoE, as `_pass` and `_dummy_pass` run them. Passes:
+        before its layer's MoE (or prefetched per `_engram_overlap_schedule` when
+        the Engram overlap is on). Passes:
 
         * ``TND_V41_ONE_FORWARD=1`` (`_forward_one`): one pass, bounded by the
           dispatcher's ``max_tokens`` when the group prefills, else by T_group;
@@ -456,14 +873,17 @@ class V41PagedRunner(nn.Module):
           its graph, or the lockstep) it takes."""
         m = self.model
         lookups = m.engram_lookup or {}
-        units = []
+        sched = self._engram_overlap_schedule()
+        units = [lookups[eid] for eid in sched.get(-1, ())]
         for blk in m.layers:
-            if blk.engram is not None and lookups.get(blk.role.layer) is not None:
+            if not sched and blk.engram is not None and lookups.get(blk.role.layer) is not None:
                 units.append(lookups[blk.role.layer])
             ffn = blk.ffn
             ex = getattr(ffn, "ep_exchanges", None)
             if getattr(ffn, "_ep_dispatcher", None) is not None and callable(ex) and ex():
                 units.append(ffn)
+            for eid in sched.get(blk.role.layer, ()):
+                units.append(lookups[eid])
         T = int(plan.tokens)
         if _one_forward():
             bound = self._ep_bound if (plan.has_prefill and self._ep_bound) else T
@@ -475,12 +895,18 @@ class V41PagedRunner(nn.Module):
         layer's two exchanges and each MoE layer's dispatch + combine, nothing
         else. The same collectives, in the same order, as a real pass."""
         m = self.model
+        lookups = m.engram_lookup or {}
+        sched = self._engram_overlap_schedule()
+        for eid in sched.get(-1, ()):
+            lookups[eid].dummy()
         for blk in m.layers:
-            if blk.engram is not None:
-                lk = (m.engram_lookup or {}).get(blk.role.layer)
+            if not sched and blk.engram is not None:
+                lk = lookups.get(blk.role.layer)
                 if lk is not None:
                     lk.dummy()
             blk.ffn.ep_dummy_dispatch()
+            for eid in sched.get(blk.role.layer, ()):
+                lookups[eid].dummy()
 
     # ---- addressing -------------------------------------------------------------
     def _token_slots(self, bt: torch.Tensor, pos: torch.Tensor, safe: bool = False) -> torch.Tensor:
@@ -515,11 +941,41 @@ class V41PagedRunner(nn.Module):
                         per_block: int) -> torch.Tensor:
         """Flat ids ``[B, width]`` of entries ``0 .. n_ent[b] - 1`` of each row in an arena
         of ``per_block`` entries per block; -1 past a row's end."""
+        if glue_fused(bt, self._glue_fused):
+            return build_entry_flat_ids_triton(bt, n_ent, width, ratio, self.block_size,
+                                               self.trash_block, per_block=per_block)[0]
         B = n_ent.numel()
         e = torch.arange(width, device=bt.device).expand(B, width)
         e = torch.where(e < n_ent.view(B, 1), e, torch.full_like(e, -1))
         blk, off = self._entry_addr(bt, e, ratio)
         return torch.where(e >= 0, blk * per_block + off, torch.full_like(blk, -1))
+
+    def _decode_flat_ids_and_valid(self, ctx: dict, bt: torch.Tensor, n_ent: torch.Tensor,
+                                   width: int, ratio: int, per_block: int):
+        """Cached ``(flat_ids [B, width], valid [B, width])`` per decode pass and ratio
+        (D2a + D2-rem). With the glue decision on (`tnd.config.v41_glue_fused_decision`), one
+        Triton launch builds both."""
+        key = (ratio, width, per_block)
+        cache = ctx.setdefault("flat_ids", {})
+        vcache = ctx.setdefault("flat_valid", {})
+        hit = cache.get(key)
+        if hit is None:
+            if glue_fused(bt, self._glue_fused):
+                ids, valid = build_entry_flat_ids_triton(
+                    bt, n_ent, width, ratio, self.block_size, self.trash_block,
+                    per_block=per_block)
+            else:
+                ids = self._index_flat_ids(bt, n_ent, width, ratio, per_block)
+                valid = ids >= 0
+            hit = cache[key] = (bt, n_ent, ids)
+            vcache[key] = valid
+        elif hit[0] is not bt or hit[1] is not n_ent:
+            raise RuntimeError(f"V4.1 address list at ratio {ratio}: another block table or entry "
+                               "count in the same decode pass")
+        valid = vcache.get(key)
+        if valid is None:
+            valid = vcache[key] = hit[2] >= 0
+        return hit[2], valid
 
     def _decode_flat_ids(self, ctx: dict, bt: torch.Tensor, n_ent: torch.Tensor, width: int,
                          ratio: int, per_block: int) -> torch.Tensor:
@@ -529,15 +985,7 @@ class V41PagedRunner(nn.Module):
         layers). The list lives in the pass's ``ctx`` only, never across steps or groups;
         another block table or entry count within the pass raises (perf/v41-select-fused
         36ee230b)."""
-        key = (ratio, width, per_block)
-        cache = ctx.setdefault("flat_ids", {})
-        hit = cache.get(key)
-        if hit is None:
-            hit = cache[key] = (bt, n_ent, self._index_flat_ids(bt, n_ent, width, ratio, per_block))
-        elif hit[0] is not bt or hit[1] is not n_ent:
-            raise RuntimeError(f"V4.1 address list at ratio {ratio}: another block table or entry "
-                               "count in the same decode pass")
-        return hit[2]
+        return self._decode_flat_ids_and_valid(ctx, bt, n_ent, width, ratio, per_block)[0]
 
     def _gather_entries(self, arena: torch.Tensor, bt, n_ent: torch.Tensor, width: int,
                         ratio: int, ctx: dict | None = None) -> torch.Tensor:
@@ -545,6 +993,19 @@ class V41PagedRunner(nn.Module):
         The addressing depends on the batch and ``(ratio, width)`` only: a pass
         computes it once (``ctx``, C3a) and every layer gathers its own arena."""
         B = bt.shape[0]
+        # The Triton glue reads a bf16 arena by flat id; a packed FP4 store
+        # (`deepseek_v41_fp4_kv`) has no such view and takes `gather_rows` below.
+        if glue_fused(bt, self._glue_fused) and not hasattr(arena, "gather_rows"):
+            per = self.block_size // ratio
+            cache = ctx.setdefault("gather_flat", {}) if ctx is not None else {}
+            hit = cache.get((ratio, width))
+            if hit is None:
+                flat, valid = build_entry_flat_ids_triton(
+                    bt, n_ent, width, ratio, self.block_size, self.trash_block, per_block=per)
+                hit = cache[(ratio, width)] = (flat.clamp(min=0), valid.unsqueeze(-1))
+            idx, keep = hit
+            raw = arena.view(-1, arena.shape[-1])[idx]
+            return torch.where(keep, raw, raw.new_zeros(()))
         cache = ctx.setdefault("gather_addr", {}) if ctx is not None else {}
         addr = cache.get((ratio, width))
         if addr is None:
@@ -553,6 +1014,8 @@ class V41PagedRunner(nn.Module):
             blk, off = self._entry_addr(bt, e, ratio)
             addr = cache[(ratio, width)] = (blk, off, (e >= 0).unsqueeze(-1))
         blk, off, keep = addr
+        if hasattr(arena, "gather_rows"):
+            return arena.gather_rows(blk, off, keep)
         out = arena[blk, off]
         return out * keep.to(out.dtype)
 
@@ -561,23 +1024,40 @@ class V41PagedRunner(nn.Module):
     def forward(self, token_ids: torch.Tensor, positions: torch.Tensor, kv_cache=None,
                 slot_mapping=None, block_table=None, seq_lens=None, query_start_loc=None,
                 num_decodes: int = 0, num_prefills: int = 0, max_seq_len: int = 0,
-                window_plane_table=None, sample_indices=None):
-        """Flat ``token_ids`` ``[T]`` -> logits ``[T, vocab]`` fp32. Each sequence's
-        last row holds its logits; the other rows are zero.
+                window_plane_table=None, sample_indices=None,
+                spec_verify_mask=None, num_verify: int = 0, spec_slots=None,
+                qsl_host=None, lens_host=None):
+        """Flat ``token_ids`` ``[T]`` -> logits ``[T, vocab]`` fp32 (or
+        ``[sample_indices.shape[0], vocab]`` when ``sample_indices`` is passed).
+        Without verify rows, each sequence's last row holds its logits and the
+        other rows are zero. After `enable_spec_verify`, with verify rows,
+        every position of each verify row holds its target logits and every
+        non-verify row holds its last position's logit (matching
+        ``model_runner.LogitRows.gather`` when ``sample_indices`` is passed).
 
-        ``sample_indices`` (one flat row per request, the row the model runner
-        samples): the result is ``[num_reqs, vocab]``, request i at row i. Every
-        road already heads only each request's last row, so this only drops the
-        zero rows: a 16,384-row chunk of V4-Flash (vocab 129,280) allocated
-        8.47 GB of fp32 zeros for them."""
+        ``sample_indices`` (one flat row per request, or ``LogitRows.gather``
+        with verify rows): drops unrequested zero rows so a 16,384-row chunk of
+        V4-Flash (vocab 129,280) does not allocate 8.47 GB of fp32 zeros.
+
+        ``qsl_host`` / ``lens_host``: optional host sequences matching
+        ``query_start_loc`` and per-row lengths, avoiding ``query_start_loc.tolist()``
+        under ``TND_V41_ONE_FORWARD=1``."""
         if token_ids.dim() != 1 or slot_mapping is None or block_table is None:
             raise ValueError("V41PagedRunner needs a flat batch with slot_mapping and block_table")
+        if (spec_verify_mask is not None or num_verify) and not self.spec_verify:
+            raise NotImplementedError(
+                "speculative verify rows on DeepSeek-V4.1 (DSpark drafting) are "
+                "not built yet for serving; V41PagedRunner.enable_spec_verify() turns on "
+                "the library road. Serve V4.1 without --mtp-speculative and without "
+                "n-gram speculation")
         if self._prof is not None and not self._prof._active:
             from tnd.models.deepseek_v41_profile import batch_meta
             return self._prof.run_step(
                 lambda: self.forward(token_ids, positions, kv_cache, slot_mapping, block_table,
                                      seq_lens, query_start_loc, num_decodes, num_prefills,
-                                     max_seq_len, window_plane_table, sample_indices),
+                                     max_seq_len, window_plane_table, sample_indices,
+                                     spec_verify_mask, num_verify, spec_slots,
+                                     qsl_host=qsl_host, lens_host=lens_host),
                 batch_meta(token_ids, positions, query_start_loc, self._ep_plan,
                            slot_mapping))
         T = token_ids.shape[0]
@@ -585,21 +1065,79 @@ class V41PagedRunner(nn.Module):
             self._bt_like = (int(block_table.shape[1]), block_table.dtype)
         self._step_max_len = int(max_seq_len)       # the step's host bound on any row's length
         if (T and num_prefills == 0 and num_decodes == T and _decode_road() == "fast"
-                and self._decode_only_convoy()):
+                and self._decode_only_convoy()
+                and spec_verify_mask is None and not num_verify):
             if sample_indices is not None and int(sample_indices.shape[0]) != T:
                 raise ValueError(f"a decode step of {T} rows was asked for "
                                  f"{int(sample_indices.shape[0])} sampled rows")
             return self._forward_decode(token_ids, positions, slot_mapping, block_table,
                                         int(max_seq_len), window_plane_table)
-        qsl = [0, T] if query_start_loc is None else [int(v) for v in query_start_loc.tolist()]
+        if qsl_host is not None:
+            qsl = [int(v) for v in qsl_host]
+        elif query_start_loc is None:
+            qsl = [0, T]
+        else:
+            qsl = [int(v) for v in query_start_loc.tolist()]
         if qsl[-1] != T or block_table.shape[0] != len(qsl) - 1:
             raise ValueError(f"query_start_loc {qsl} does not describe {T} tokens in "
                              f"{block_table.shape[0]} rows")
-        # `compact`: request i's logits at row i ([n, vocab]), not at its last flat row
-        compact = sample_indices is not None
-        if compact and int(sample_indices.shape[0]) != len(qsl) - 1:
-            raise ValueError(f"V41PagedRunner returns one row per request, {len(qsl) - 1}; "
-                             f"the runner asked for {int(sample_indices.shape[0])}")
+        n = len(qsl) - 1
+        if lens_host is not None:
+            lens = [int(v) for v in lens_host]
+            if len(lens) != n:
+                raise ValueError(f"lens_host has {len(lens)} entries, expected {n}")
+        else:
+            lens = [qsl[i + 1] - qsl[i] for i in range(n)]
+        # Parse and validate speculative verify metadata (DSpark plan D2).
+        verify_mask_host: list[bool] = [False] * n
+        if spec_verify_mask is not None:
+            raw_mask = ([bool(v) for v in spec_verify_mask.tolist()]
+                        if torch.is_tensor(spec_verify_mask)
+                        else [bool(v) for v in spec_verify_mask])
+            if len(raw_mask) != n:
+                raise ValueError(
+                    f"spec_verify_mask has {len(raw_mask)} entries for {n} rows")
+            verify_mask_host = raw_mask
+            n_mask = sum(verify_mask_host)
+            if num_verify and int(num_verify) != n_mask:
+                raise ValueError(
+                    f"num_verify={num_verify} does not match spec_verify_mask sum {n_mask}")
+        elif num_verify:
+            raise ValueError(f"num_verify={num_verify} requires spec_verify_mask")
+        has_verify = any(verify_mask_host)
+        vslots: list[int] | None = None
+        if has_verify:
+            if spec_slots is not None:
+                raw_slots = ([int(v) for v in spec_slots.tolist()]
+                             if torch.is_tensor(spec_slots)
+                             else [int(v) for v in spec_slots])
+                if len(raw_slots) != n:
+                    raise ValueError(
+                        f"spec_slots has {len(raw_slots)} entries for {n} rows")
+                vslots = [raw_slots[i] if verify_mask_host[i] else -1 for i in range(n)]
+            else:
+                vslots = [i if verify_mask_host[i] else -1 for i in range(n)]
+            max_slot = max((s for s in vslots if s >= 0), default=-1)
+            max_k = max((lens[i] - 1 for i in range(n) if verify_mask_host[i]), default=0)
+            if max_slot >= 0:
+                self.alloc_pend_shadow(
+                    max(self._pend_shadow_slots, max_slot + 1, self._spec_slot_space),
+                    max(self._pend_shadow_gamma, max_k))
+        # `compact`: request i's logits at row i ([n, vocab]) when no verify rows exist;
+        # with verify rows and sample_indices, exact gather rows ([len(si_list), vocab]).
+        si_list: list[int] | None = None
+        si_targets: list[list[tuple[int, int]]] | None = None
+        if has_verify and sample_indices is not None:
+            si_list = [int(v) for v in sample_indices.tolist()]
+            _validate_verify_sample_indices(qsl, verify_mask_host, si_list)
+            compact = False
+            out_rows = len(si_list)
+        else:
+            compact = sample_indices is not None
+            if compact and int(sample_indices.shape[0]) != n:
+                raise ValueError(f"V41PagedRunner returns one row per request, {n}; "
+                                 f"the runner asked for {int(sample_indices.shape[0])}")
+            out_rows = n if compact else T
         if bool(self.window_planes) != (window_plane_table is not None):
             raise ValueError("window planes: the runner has %d planes but the batch %s a "
                              "plane table" % (self.window_planes,
@@ -608,41 +1146,56 @@ class V41PagedRunner(nn.Module):
         self._planes = window_plane_table
         sm = slot_mapping.long()
         self.tokens[torch.where(sm >= 0, sm, torch.full_like(sm, self.trash_block * self.block_size))] = token_ids
-        n = len(qsl) - 1
-        out = torch.zeros(n if compact else T, self.cfg.vocab_size, device=token_ids.device)
-        lens = [qsl[i + 1] - qsl[i] for i in range(n)]
+        out = torch.zeros(out_rows, self.cfg.vocab_size, dtype=torch.float32,
+                          device=token_ids.device)
         moes = self._ep_moes() if self._ep_plan is not None else []
         if _one_forward():
             self._forward_one(qsl, lens, token_ids, positions, block_table, sm, out, moes,
-                              compact_out=compact)
+                              compact_out=compact, verify_mask_host=verify_mask_host,
+                              vslots=vslots, si_list=si_list, has_verify=has_verify)
             return out
+        skip = frozenset()
+        if moes:
+            plan = self._ep_plan
+            if T != plan.tokens:
+                raise RuntimeError(f"EP lockstep: the batch carries {T} tokens but the convoy "
+                                   f"padded this step to {plan.tokens}")
+            if plan.has_prefill:
+                skip = plan.pad_rows
+        if si_list is not None:
+            si_targets = _build_si_targets(qsl, si_list, n, skip=skip)
         if not moes:
             singles = [i for i in range(n) if lens[i] == 1]
             for i in (i for i in range(n) if lens[i] > 1):
-                self._run_row(i, qsl, token_ids, positions, block_table, sm, out, compact)
+                self._run_row(i, qsl, token_ids, positions, block_table, sm, out, compact,
+                              verify_slot=-1 if vslots is None else vslots[i],
+                              is_verify=verify_mask_host[i],
+                              si_targets=None if si_targets is None else si_targets[i])
             if singles:
                 self._run_singles(singles, qsl, token_ids, positions, block_table, sm, out,
-                                  compact)
+                                  compact, vslots=vslots, has_verify=has_verify,
+                                  si_targets=si_targets)
             return out
         # Under the EP convoy: the group-agreed forwards, the same on every rank
         # (tnd._ep_runner.schedule; V4ForCausalLM._forward_paged_lockstep).
         from tnd._ep_runner import schedule
         plan = self._ep_plan
-        if T != plan.tokens:
-            raise RuntimeError(f"EP lockstep: the batch carries {T} tokens but the convoy "
-                               f"padded this step to {plan.tokens}")
         first = [int(positions[qsl[i]]) for i in range(n)]
         sch = schedule(lens, first, plan, merge_context=False)
         for mo in moes:
             mo._ep_pad_rows = plan.tokens
         try:
             for i, _p in sch.multi:
-                self._run_row(i, qsl, token_ids, positions, block_table, sm, out, compact)
+                self._run_row(i, qsl, token_ids, positions, block_table, sm, out, compact,
+                              verify_slot=-1 if vslots is None else vslots[i],
+                              is_verify=verify_mask_host[i],
+                              si_targets=None if si_targets is None else si_targets[i])
             for _ in range(sch.dummy_multi + (sch.single_forward == "dummy")):
                 self._dummy_pass()
             if sch.single_forward == "real":
                 self._run_singles(sch.singles, qsl, token_ids, positions, block_table, sm, out,
-                                  compact)
+                                  compact, vslots=vslots, has_verify=has_verify,
+                                  si_targets=si_targets)
         finally:
             for mo in moes:
                 mo._ep_pad_rows = None
@@ -663,6 +1216,49 @@ class V41PagedRunner(nn.Module):
         self._planes = window_plane_table
         g = self.graphs
         if g is not None and g.can_replay(token_ids):
+            # The GraphPlanner's step plan: only a bank registered at load has families
+            # (`V41ServeModel.register_graph_families`), so no env is read per step.
+            plan = self._step_plan
+            fams = getattr(g, "families", None)
+            fam = (fams.get(plan.decode_fam)
+                   if (fams and plan is not None
+                       and self._ep_plan is None and plan.decode_n == T)
+                   else None)
+            if fam is not None:
+                if (max_seq_len > 0 and max_seq_len <= fam.ctx
+                        and fam.cols == int(block_table.shape[1])
+                        and fam.bt_dtype == block_table.dtype):
+                    pieces = plan.decode_pieces()
+                    if not pieces:
+                        why = "explore" if (plan.flags & 2) else "priced_eager"
+                        plan.begin_decode()
+                        try:
+                            out = self._decode_at(token_ids, positions, slot_mapping.long(),
+                                                  block_table, max_seq_len)
+                        except BaseException:
+                            plan.end_decode(route=None)
+                            raise
+                        plan.end_decode(clean=True)
+                        self._graph_eager[why] = self._graph_eager.get(why, 0) + 1
+                        GRAPH_HITS.record("decode", False, T, why)
+                        return out
+                    if len(pieces) == 1 and pieces[0] in fam.slots:
+                        Bb = int(fam.slots[pieces[0]])
+                        key = g.key(Bb, fam.ctx, block_table)
+                        if key in g._graphs and Bb >= T:
+                            plan.begin_decode()
+                            try:
+                                out = g.run(key, T, token_ids, positions, slot_mapping.long(),
+                                            block_table)
+                            except BaseException:
+                                plan.end_decode(route=None)
+                                raise
+                            plan.end_decode(clean=True)
+                            self.graph_replays += 1
+                            GRAPH_HITS.record("decode", True, T)
+                            return out
+                # Release the ring slot when a plan cannot execute as handed, and fall back.
+                plan.end_decode(route=None)
             key, why = g.select(T, max_seq_len, block_table, self._ep_plan is not None)
             if key is not None:
                 self.graph_replays += 1
@@ -673,8 +1269,8 @@ class V41PagedRunner(nn.Module):
         # The model runner's own capture passes max_seq_len=0: the step then takes
         # the smallest context bucket, which is that graph's `graph_ctx_limit`.
         if max_seq_len <= 0:
-            from tnd.models.deepseek_v41_graphs import ctx_buckets
-            max_seq_len = ctx_buckets()[0]
+            from tnd.models.deepseek_v41_graphs import ctx_floor
+            max_seq_len = g.ctx[0] if g is not None and g.ctx else ctx_floor()
         return self._decode_at(token_ids, positions, slot_mapping.long(), block_table,
                                max_seq_len)
 
@@ -700,7 +1296,8 @@ class V41PagedRunner(nn.Module):
             self._decode_max_len = 0
 
     def _forward_one(self, qsl, lens, token_ids, positions, block_table, sm, out, moes,
-                     compact_out: bool = False):
+                     compact_out: bool = False, verify_mask_host=None, vslots=None,
+                     si_list=None, has_verify: bool = False):
         """Every row of the step in one layer loop (``TND_V41_ONE_FORWARD=1``).
 
         Under the EP convoy the batch carries ``T == plan.tokens`` rows, and every
@@ -733,7 +1330,7 @@ class V41PagedRunner(nn.Module):
         # with its peers' eager steps. A decode-only convoy keeps T_group.
         prefilling = bool(moes) and self._ep_plan.has_prefill
         bound = self._ep_bound if (prefilling and self._ep_bound) else T
-        if prefilling and len(multi) == 1 and self.chunk_graphs is not None \
+        if prefilling and len(multi) == 1 and not has_verify and self.chunk_graphs is not None \
                 and self.chunk_graphs.can_replay(token_ids):
             from tnd.graph_fit import GRAPH_HITS
             i, S = multi[0], lens[multi[0]]
@@ -760,48 +1357,110 @@ class V41PagedRunner(nn.Module):
                 return
             self._chunk_eager[why] = self._chunk_eager.get(why, 0) + 1
             GRAPH_HITS.record("later_chunk", False, S, why)
+        logit_flat_pos = None
+        if has_verify:
+            if si_list is not None:
+                _build_si_targets(qsl, si_list, n, skip=skip)
+                logit_flat_pos = si_list
+            else:
+                logit_flat_pos = []
+                for i in range(n):
+                    if i in skip:
+                        continue
+                    if verify_mask_host[i]:
+                        logit_flat_pos.extend(range(qsl[i], qsl[i + 1]))
+                    else:
+                        logit_flat_pos.append(qsl[i + 1] - 1)
+            if not logit_flat_pos:
+                return
         for mo in moes:
             mo._ep_pad_rows = bound
         try:
-            logits = self._pass_packed(groups, qsl, token_ids, positions, block_table, sm,
-                                       compact=bool(skip))
+            logits = self._pass_packed(
+                groups, qsl, token_ids, positions, block_table, sm,
+                compact=bool(skip), vslots=vslots if has_verify else None,
+                logit_flat_pos=logit_flat_pos)
         finally:
             for mo in moes:
                 mo._ep_pad_rows = None
+        if has_verify:
+            if si_list is not None:
+                out.copy_(logits)
+            else:
+                out[torch.tensor(logit_flat_pos, dtype=torch.long,
+                                 device=token_ids.device)] = logits
+            return
         for (rows, S), lg in zip(groups, logits):
             out[torch.tensor([i if compact_out else qsl[i] + S - 1 for i in rows],
                              device=token_ids.device)] = lg
 
     def _run_row(self, i, qsl, token_ids, positions, block_table, sm, out,
-                 compact: bool = False):
+                 compact: bool = False, verify_slot: int = -1,
+                 is_verify: bool = False, si_targets=None):
         lo, hi = qsl[i], qsl[i + 1]
         planes = None if self._planes is None else self._planes[i:i + 1]
+        need_all = is_verify or (
+            si_targets is not None and any(off != hi - lo - 1 for off, _ in si_targets))
         lg = self._pass(token_ids[lo:hi].unsqueeze(0), positions[lo:lo + 1],
-                        block_table[i:i + 1], sm[lo:hi].unsqueeze(0), planes)
-        out[i if compact else hi - 1] = lg[0]
+                        block_table[i:i + 1], sm[lo:hi].unsqueeze(0), planes,
+                        return_all=need_all,
+                        verify_slots=([verify_slot] if verify_slot >= 0 else None))
+        if not need_all:
+            if si_targets is None:
+                out[i if compact else hi - 1] = lg[0]
+            else:
+                for _, out_idx in si_targets:
+                    out[out_idx] = lg[0]
+            return
+        if si_targets is None:
+            if is_verify:
+                out[lo:hi] = lg[0]
+            else:
+                out[i if compact else hi - 1] = lg[0, -1]
+        else:
+            for off, out_idx in si_targets:
+                out[out_idx] = lg[0, off]
 
     def _run_singles(self, singles, qsl, token_ids, positions, block_table, sm, out,
-                     compact: bool = False):
+                     compact: bool = False, vslots=None, has_verify: bool = False,
+                     si_targets=None):
         dev = token_ids.device
         rows = torch.tensor(singles, device=dev)
         starts = torch.tensor([qsl[i] for i in singles], device=dev)
         planes = None if self._planes is None else self._planes[rows]
-        out[rows if compact else starts] = self._pass(
-            token_ids[starts].unsqueeze(1), positions[starts], block_table[rows],
-            sm[starts].unsqueeze(1), planes)
+        gv = ([vslots[i] for i in singles]
+              if has_verify and vslots is not None and any(vslots[i] >= 0 for i in singles)
+              else None)
+        lg = self._pass(token_ids[starts].unsqueeze(1), positions[starts], block_table[rows],
+                        sm[starts].unsqueeze(1), planes, verify_slots=gv)
+        if si_targets is None:
+            out[rows if compact else starts] = lg
+            return
+        for k, i in enumerate(singles):
+            for _, out_idx in si_targets[i]:
+                out[out_idx] = lg[k]
 
     # ---- one pass: B rows with S new tokens each ---------------------------------
     def _pass(self, toks: torch.Tensor, starts: torch.Tensor, bt: torch.Tensor,
-              slots: torch.Tensor, planes=None) -> torch.Tensor:
+              slots: torch.Tensor, planes=None, *, return_all: bool = False,
+              verify_slots=None) -> torch.Tensor:
         m, cfg = self.model, self.cfg
         B, S = toks.shape
         starts = starts.long()
         bt = self._steer_pads(bt, slots)
         pos = starts.view(B, 1) + torch.arange(S, device=toks.device)
         ctx = self._new_ctx(starts, S)
+        if verify_slots is not None:
+            ctx["verify_slots"] = verify_slots
         attend = self._road(ctx)
         hashes = (self._hashes(toks, starts, bt, safe=ctx["decode"] or ctx["chunk"])
                   if m.hasher is not None else None)
+        lookups = m.engram_lookup or {}
+        sched = self._engram_overlap_schedule()
+        prefetched = {}
+        for eid in sched.get(-1, ()):
+            prefetched[eid] = lookups[eid].launch_async(
+                hashes[:, :, m._engram_index[eid], :])
         h = m.embed(toks).unsqueeze(2).repeat(1, 1, cfg.hc_mult, 1)
         pre = h.new_zeros(B, S, cfg.hc_mult, dtype=torch.float32)
         pre[..., 0] = 1.0
@@ -810,17 +1469,25 @@ class V41PagedRunner(nn.Module):
         for blk in m.layers:
             if blk.engram is not None:
                 h = mhc.expand(pend)
-                h = blk.engram(h, hashes[:, :, m._engram_index[blk.role.layer], :],
-                               reduce=m.engram_reduce,
-                               lookup=(m.engram_lookup or {}).get(blk.role.layer))
+                lid = blk.role.layer
+                if lid in prefetched:
+                    vals = lookups[lid].wait_and_get(prefetched.pop(lid))
+                    h = blk.engram(h, hashes[:, :, m._engram_index[lid], :], prefetched=vals)
+                else:
+                    h = blk.engram(h, hashes[:, :, m._engram_index[lid], :],
+                                   reduce=m.engram_reduce, lookup=lookups.get(lid))
                 pend = (None, h, None, None)
             h, x, post, comb, pre = mhc.collapse(pend, blk, "attn", pre)
             x = attend(blk, x, starts, pos, bt, slots, ctx, planes)
             h, xn, post, comb, pre = mhc.collapse((x, h, post, comb), blk, "ffn", pre)
             x = blk.ffn(xn)
             pend = (x, h, post, comb)
+            for eid in sched.get(blk.role.layer, ()):
+                prefetched[eid] = lookups[eid].launch_async(
+                    hashes[:, :, m._engram_index[eid], :])
         h = V41Block.hc_pre(mhc.expand(pend), pre)
-        return F.linear(m.norm(h)[:, -1].float(), m.head.weight)
+        hn = m.norm(h)
+        return F.linear((hn if return_all else hn[:, -1]).float(), m.head.weight)
 
     def _mhc_step(self) -> _MhcStep:
         """The layer loops' mHC chain in the mode `_mhc_fused_mode` picks for this
@@ -828,7 +1495,8 @@ class V41PagedRunner(nn.Module):
         mode = getattr(self, "_mhc_mode", None)
         if mode is None:
             mode = self._mhc_mode = _mhc_fused_mode(self.model.embed.weight.device)
-        return _MhcStep(mode)
+        onepass = True if (self._mhc_onepass and self.cfg.dim == 5120) else None
+        return _MhcStep(mode, onepass)
 
     def _hashes(self, toks: torch.Tensor, starts: torch.Tensor, bt: torch.Tensor,
                 safe: bool = False) -> torch.Tensor:
@@ -844,10 +1512,12 @@ class V41PagedRunner(nn.Module):
 
     # ---- one pass over the whole step (TND_V41_ONE_FORWARD) -----------------------
     def _pass_packed(self, groups, qsl, token_ids, positions, block_table, sm,
-                     compact: bool = False) -> list:
+                     compact: bool = False, vslots=None, logit_flat_pos=None):
         """One layer loop over the step's tokens, packed as ``[1, T]``.
         ``groups``: ``[(rows, S)]``, each a set of rows with S new tokens that attend
-        together. Returns each group's last-token logits ``[B_g, vocab]``.
+        together. Returns each group's last-token logits ``[B_g, vocab]``, or
+        ``[len(logit_flat_pos), vocab]`` when ``logit_flat_pos`` is passed
+        (speculative verify rows, DSpark plan D2).
 
         ``compact=False``: every token of the batch is in the pass; a token in no
         group takes part in every per-token op and gets zero attention.
@@ -862,21 +1532,46 @@ class V41PagedRunner(nn.Module):
             pmap = torch.full((T,), -1, dtype=torch.long, device=dev)
             pmap[keep_t] = torch.arange(len(keep), device=dev)
             token_ids_packed = token_ids[keep_t]
+            pmap_list = {p: idx_k for idx_k, p in enumerate(keep)}
         else:
             token_ids_packed = token_ids
-        Tp = token_ids_packed.shape[0]
+            pmap_list = None
         G = []
         for rows, S in groups:
             r = torch.tensor(rows, device=dev)
             lo = torch.tensor([qsl[i] for i in rows], device=dev)
             idx = lo.view(-1, 1) + torch.arange(S, device=dev)          # [B, S] packed positions
             starts = positions[lo].long()
+            ctx = self._new_ctx(starts, S)
+            if self._nosync:
+                # The no-sync road (`tnd.config.v41_one_forward_nosync_decision`): the
+                # group's width is resolved here, so the layer loop reads nothing back.
+                # Every group takes the step's longest row, wider than develop's
+                # per-group width for decode rows beside a long prompt. Off (the default),
+                # `_decode_width` takes each group's own longest row.
+                ctx["nosync"] = True
+                if self._step_max_len > 0:
+                    ctx["widths"]["len"] = self._step_max_len
+                elif self._decode_max_len > 0:
+                    ctx["widths"]["len"] = self._decode_max_len
+                else:
+                    ctx["widths"]["len"] = int(starts.max()) + S
+            if vslots is not None:
+                gv = [vslots[i] for i in rows]
+                if any(v >= 0 for v in gv):
+                    ctx["verify_slots"] = gv
             G.append({"idx": idx, "pidx": idx if pmap is None else pmap[idx], "starts": starts,
                       "pos": starts.view(-1, 1) + torch.arange(S, device=dev),
                       "bt": self._steer_pads(block_table[r], sm[idx]), "slots": sm[idx],
                       "planes": None if self._planes is None else self._planes[r],
-                      "ctx": self._new_ctx(starts, S)})
-        return self._layers_packed(G, token_ids_packed, token_ids, block_table)
+                      "ctx": ctx})
+        logit_pidx = None
+        if logit_flat_pos is not None:
+            mapped = (logit_flat_pos if pmap_list is None
+                      else [pmap_list[p] for p in logit_flat_pos])
+            logit_pidx = torch.tensor(mapped, dtype=torch.long, device=dev)
+        return self._layers_packed(G, token_ids_packed, token_ids, block_table,
+                                   logit_pidx=logit_pidx)
 
     def _chunk_at(self, ids, pos, sl, bt, D_b: int, S_b: int, n_real, ctx_len: int) -> tuple:
         """A prefill-bearing convoy step on the prompt-reading rank, at fixed shapes:
@@ -901,12 +1596,19 @@ class V41PagedRunner(nn.Module):
             G = []
             idx_d = torch.arange(D_b, device=dev).view(D_b, 1)
             starts_d = pos[:D_b].long()
+            ctx_d = self._new_ctx(starts_d, 1)
+            if self._nosync:
+                ctx_d["nosync"] = True
+                ctx_d["widths"]["len"] = int(ctx_len)
             G.append({"idx": idx_d, "pidx": idx_d, "starts": starts_d, "pos": starts_d.view(D_b, 1),
                       "bt": bt[:D_b], "slots": sl[:D_b].view(D_b, 1), "planes": None,
-                      "ctx": self._new_ctx(starts_d, 1)})
+                      "ctx": ctx_d})
             idx_c = (D_b + torch.arange(S_b, device=dev)).view(1, S_b)
             start_c = pos[D_b:D_b + 1].long()
             ctx_c = self._new_ctx(start_c, S_b)
+            if self._nosync:
+                ctx_c["nosync"] = True
+                ctx_c["widths"]["len"] = int(ctx_len)
             ctx_c["n_real"] = n_real
             G.append({"idx": idx_c, "pidx": idx_c, "starts": start_c,
                       "pos": start_c.view(1, 1) + torch.arange(S_b, device=dev).view(1, S_b),
@@ -919,10 +1621,12 @@ class V41PagedRunner(nn.Module):
                 mo._ep_pad_rows = None
         return lg_d, lg_c
 
-    def _layers_packed(self, G: list, token_ids_packed, token_ids, block_table) -> list:
+    def _layers_packed(self, G: list, token_ids_packed, token_ids, block_table,
+                       logit_pidx: torch.Tensor | None = None):
         """The packed layer loop over ``G``'s groups (`_pass_packed`, `_chunk_at`).
         ``token_ids_packed`` is the pass's token row; ``token_ids`` the batch's, which
-        the groups' ``idx`` index. Returns each group's last-token logits."""
+        the groups' ``idx`` index. Returns each group's last-token logits, or
+        ``[len(logit_pidx), vocab]`` when ``logit_pidx`` is provided."""
         m, cfg = self.model, self.cfg
         Tp, dev = token_ids_packed.shape[0], token_ids_packed.device
         toks = token_ids_packed.view(1, Tp)
@@ -941,8 +1645,15 @@ class V41PagedRunner(nn.Module):
                 hashes = self._hashes(toks, torch.zeros(1, dtype=torch.long, device=dev),
                                       block_table[:1], safe=True)   # filler ids: no bounds check
             for g in G:
-                hashes[0, g["pidx"]] = self._hashes(token_ids[g["idx"]], g["starts"], g["bt"],
-                                                    safe=g["ctx"]["decode"] or g["ctx"]["chunk"])
+                hashes[0, g["pidx"]] = self._hashes(
+                    token_ids[g["idx"]], g["starts"], g["bt"],
+                    safe=g["ctx"].get("nosync", False) or g["ctx"]["decode"] or g["ctx"]["chunk"])
+        lookups = m.engram_lookup or {}
+        sched = self._engram_overlap_schedule()
+        prefetched = {}
+        for eid in sched.get(-1, ()):
+            prefetched[eid] = lookups[eid].launch_async(
+                hashes[:, :, m._engram_index[eid], :])
         h = m.embed(toks).unsqueeze(2).repeat(1, 1, cfg.hc_mult, 1)
         pre = h.new_zeros(1, Tp, cfg.hc_mult, dtype=torch.float32)
         pre[..., 0] = 1.0
@@ -951,9 +1662,13 @@ class V41PagedRunner(nn.Module):
         for blk in m.layers:
             if blk.engram is not None:
                 h = mhc.expand(pend)
-                h = blk.engram(h, hashes[:, :, m._engram_index[blk.role.layer], :],
-                               reduce=m.engram_reduce,
-                               lookup=(m.engram_lookup or {}).get(blk.role.layer))
+                lid = blk.role.layer
+                if lid in prefetched:
+                    vals = lookups[lid].wait_and_get(prefetched.pop(lid))
+                    h = blk.engram(h, hashes[:, :, m._engram_index[lid], :], prefetched=vals)
+                else:
+                    h = blk.engram(h, hashes[:, :, m._engram_index[lid], :],
+                                   reduce=m.engram_reduce, lookup=lookups.get(lid))
                 pend = (None, h, None, None)
             h, x, post, comb, pre = mhc.collapse(pend, blk, "attn", pre)
             att = torch.zeros_like(x)
@@ -964,7 +1679,12 @@ class V41PagedRunner(nn.Module):
             h, xn, post, comb, pre = mhc.collapse((att, h, post, comb), blk, "ffn", pre)
             x = blk.ffn(xn)
             pend = (x, h, post, comb)
+            for eid in sched.get(blk.role.layer, ()):
+                prefetched[eid] = lookups[eid].launch_async(
+                    hashes[:, :, m._engram_index[eid], :])
         hn = m.norm(V41Block.hc_pre(mhc.expand(pend), pre))[0]           # [Tp, dim]
+        if logit_pidx is not None:
+            return F.linear(hn[logit_pidx].float(), m.head.weight)
         out = []
         for g in G:
             n = g["ctx"].get("n_real")
@@ -1011,38 +1731,96 @@ class V41PagedRunner(nn.Module):
         freqs = m._freqs(r)
         f_tok = freqs[pos]                                          # [B, S, rd/2]
         rp = dict(positions=pos, table=freqs)                       # the fused rotations (row 2)
-        q, qr = a.queries(x, f_tok, **rp)
-        # This pass's rows are stored for the passes after it, and used here
-        # straight from kv_new: the store returns exactly these values (it is
-        # lossless), and a block in the middle of a long chunk has no plane.
+        nosync = bool(ctx.get("nosync", False))
         w_slots = slots if planes is None else torch.where(
-            slots >= 0, self._window_slots(bt, planes, pos), torch.full_like(slots, -1))
-        kv_new = a.window_kv_write(x, f_tok, self.window, r.layer, w_slots.reshape(-1), **rp)  # [B, S, D]
+            slots >= 0, self._window_slots(bt, planes, pos, safe=nosync),
+            torch.full_like(slots, -1))
+        ix_q_raw = None
+        if self.model.fuse_dense:
+            q, qr, wkv_proj, ix_q_raw = a.queries_with_wkv(
+                x, f_tok, fuse_indexer=bool(r.ratio and r.index_source and a.indexer is not None), **rp)
+            kv_new = a.window_kv_write(x, f_tok, self.window, r.layer, w_slots.reshape(-1),
+                                       wkv_proj=wkv_proj, **rp)     # [B, S, D]
+        else:
+            q, qr = a.queries(x, f_tok, **rp)
+            # This pass's rows are stored for the passes after it, and used here
+            # straight from kv_new: the store returns exactly these values (it is
+            # lossless), and a block in the middle of a long chunk has no plane.
+            kv_new = a.window_kv_write(x, f_tok, self.window, r.layer, w_slots.reshape(-1), **rp)  # [B, S, D]
         prev_pos = starts.view(B, 1) - win + 1 + torch.arange(win - 1, device=x.device)
-        prev_slots = self._window_slots(bt, planes, prev_pos)
+        prev_slots = self._window_slots(bt, planes, prev_pos, safe=nosync)
         prev = self.window.read_planned(r.layer, prev_slots,
                                         (prev_pos >= 0) & (prev_slots >= 0))  # [B, win-1, D]
         tab = torch.cat([prev, kv_new.to(prev.dtype)], dim=1)       # [B, win-1+S, D]
-        from_zero = bool((starts == 0).all())
-        idxs = self._window_lists(starts, S, win, from_zero)
+        if nosync:
+            lz = self._window_lists(starts, S, win, True)
+            if lz.shape[-1] < win:
+                lz = F.pad(lz, (0, win - lz.shape[-1]), value=-1)
+            idxs = torch.where((starts == 0).view(B, 1, 1), lz,
+                               self._window_lists(starts, S, win, False))
+        else:
+            from_zero = bool((starts == 0).all())
+            idxs = self._window_lists(starts, S, win, from_zero)
         kv = tab
         if r.ratio:
             ratio = r.ratio
-            n_ent = (starts + S) // ratio                           # per row
-            width = int(n_ent.max())
-            new = self._compress(blk, x, starts, pos, bt) if r.kv_source else None
-            if r.index_source:
-                sel = self._select(blk, x, qr, new, starts, pos, bt, f_tok, n_ent, width,
-                                   tab.shape[1], ctx, rp)
-                ctx["picked"][r.layer] = sel
+            n_ent = self._pass_entries(ctx, starts, S, ratio)       # per row
+            width = self._decode_width(ctx, ratio) if nosync else int(n_ent.max())
+            if nosync and B == 1 and S > 1:
+                new = self._compress_chunk(
+                    blk, x, starts, bt,
+                    verify_slots=ctx.get("verify_slots")) if r.kv_source else None
+                if r.index_source:
+                    sel = self._select_chunk(blk, x, qr, new, pos, bt, f_tok, n_ent, width,
+                                             tab.shape[1], ctx, rp, ix_q_raw=ix_q_raw)
+                    ctx["picked"][r.layer] = sel
+                else:
+                    sel = ctx["picked"][r.topk_from]
+                if new is not None:
+                    self._write_entries_chunk(blk, new, bt)
+                comp = self._gather_entries(self.comp[r.kv_from], bt, n_ent, width, ratio, ctx)
+            elif nosync and S == 1:
+                new = self._compress_decode(blk, x, starts, bt, ctx) if r.kv_source else None
+                if r.index_source:
+                    if width == 0:
+                        sel = torch.empty(B, 1, 0, dtype=torch.int32, device=x.device)
+                    else:
+                        self._write_keys_decode(blk, new, bt, ctx)
+                        ix = blk.attn.indexer
+                        s = self._index_scores(ix, x, qr, f_tok, self.keys[r.index_keys_from], bt,
+                                               n_ent, width, ratio, rp, ctx, q_raw=ix_q_raw)
+                        lens = n_ent.view(B, 1, 1)
+                        s = s.masked_fill(torch.arange(width, device=x.device) >= lens, float("-inf"))
+                        if r.candidate_source:
+                            ctx["cand"] = select_candidate_blocks(s, lens, cfg.candidate_topk_blocks,
+                                                                  cfg.candidate_block_size)
+                        elif r.uses_candidates:
+                            s = s.masked_fill(~ctx["cand"], float("-inf"))
+                        k = min(cfg.index_topk, width)
+                        ent = self._topk_entries(s[:, 0], n_ent, k)
+                        sel = torch.where(ent < n_ent.view(B, 1), ent + tab.shape[1],
+                                          torch.full_like(ent, -1)).int().unsqueeze(1)
+                    ctx["picked"][r.layer] = sel
+                else:
+                    sel = ctx["picked"][r.topk_from]
+                if new is not None:
+                    self._write_entries_decode(blk, new, bt, ctx)
+                comp = self._gather_entries(self.comp[r.kv_from], bt, n_ent, width, ratio, ctx)
             else:
-                sel = ctx["picked"][r.topk_from]
-            if new is not None:
-                self._write_entries(blk, new, bt)
-            comp = self._gather_entries(self.comp[r.kv_from], bt, n_ent, width, ratio)
+                new = self._compress(blk, x, starts, pos, bt,
+                                     verify_slots=ctx.get("verify_slots")) if r.kv_source else None
+                if r.index_source:
+                    sel = self._select(blk, x, qr, new, starts, pos, bt, f_tok, n_ent, width,
+                                       tab.shape[1], ctx, rp, ix_q_raw=ix_q_raw)
+                    ctx["picked"][r.layer] = sel
+                else:
+                    sel = ctx["picked"][r.topk_from]
+                if new is not None:
+                    self._write_entries(blk, new, bt)
+                comp = self._gather_entries(self.comp[r.kv_from], bt, n_ent, width, ratio)
             kv = torch.cat([tab, comp], dim=1)
             idxs = torch.cat([idxs, sel], dim=-1)
-        return a.project(a.attend(q, kv, idxs), f_tok, **rp)
+        return a.project(a.attend(q, kv, idxs, check=not nosync), f_tok, **rp)
 
     # ---- the decode road: a pass of 1-token rows (module docstring) ---------------
     def _new_ctx(self, starts: torch.Tensor, S: int) -> dict:
@@ -1056,6 +1834,16 @@ class V41PagedRunner(nn.Module):
                 "decode": S == 1 and fast,
                 "chunk": fast and S >= self.cfg.window_size and starts.shape[0] == 1,
                 "starts": starts, "S": S}
+
+    @staticmethod
+    def _pass_entries(ctx: dict, starts: torch.Tensor, n_tok, ratio: int) -> torch.Tensor:
+        """Entries ``[B]`` each row holds at ``ratio`` after a pass of ``n_tok`` tokens a row.
+        One tensor per pass and ratio: `_decode_flat_ids` keeps one address list per pass and
+        refuses a second entry-count tensor (V4.1-Flash has four candidate layers at ratio 1)."""
+        n = ctx["n_ent"].get(ratio)
+        if n is None:
+            n = ctx["n_ent"][ratio] = (starts + n_tok) // ratio
+        return n
 
     def _decode_width(self, ctx: dict, ratio: int) -> int:
         """The padded entry count of a pass at ``ratio``: the longest row's entries
@@ -1082,7 +1870,6 @@ class V41PagedRunner(nn.Module):
         freqs = m._freqs(r)
         f_tok = freqs[pos]                                          # [B, 1, rd/2]
         rp = dict(positions=pos, table=freqs)                       # the fused rotations (row 2)
-        q, qr = a.queries(x, f_tok, **rp)
         # The pass's addressing, computed once for every layer (plan-2026-11-01
         # C1/D2a; V4's `plan_window`): the window slots of the previous win-1
         # positions and their validity depend on the batch, not the layer.
@@ -1095,7 +1882,15 @@ class V41PagedRunner(nn.Module):
             addr = ctx["win_addr"] = (prev_slots, (prev_pos >= 0) & (prev_slots >= 0),
                                       w_slots.reshape(-1))
         prev_slots, prev_valid, w_slots = addr
-        kv_new = a.window_kv_write(x, f_tok, self.window, r.layer, w_slots, **rp)  # [B, 1, D]
+        ix_q_raw = None
+        if self.model.fuse_dense:
+            q, qr, wkv_proj, ix_q_raw = a.queries_with_wkv(
+                x, f_tok, fuse_indexer=bool(r.ratio and r.index_source and a.indexer is not None), **rp)
+            kv_new = a.window_kv_write(x, f_tok, self.window, r.layer, w_slots,
+                                       wkv_proj=wkv_proj, **rp)     # [B, 1, D]
+        else:
+            q, qr = a.queries(x, f_tok, **rp)
+            kv_new = a.window_kv_write(x, f_tok, self.window, r.layer, w_slots, **rp)  # [B, 1, D]
         if window_read_fused(x):
             # D2b: the store read, the dequantisation, the validity and the cat in
             # one launch (`kernels/v41_window_triton.py`)
@@ -1106,13 +1901,12 @@ class V41PagedRunner(nn.Module):
             tab = torch.cat([prev, kv_new.to(prev.dtype)], dim=1)   # [B, win, D]
         flat = None
         if r.ratio:
-            n_ent = ctx["n_ent"].get(r.ratio)
-            if n_ent is None:                                       # [B], one per pass and ratio
-                n_ent = ctx["n_ent"][r.ratio] = (starts + 1) // r.ratio
+            n_ent = self._pass_entries(ctx, starts, 1, r.ratio)     # [B]
             width = self._decode_width(ctx, r.ratio)
             new = self._compress_decode(blk, x, starts, bt, ctx) if r.kv_source else None
             if r.index_source:
-                flat = self._select_decode(blk, x, qr, new, bt, f_tok, n_ent, width, ctx, rp)
+                flat = self._select_decode(blk, x, qr, new, bt, f_tok, n_ent, width, ctx, rp,
+                                           ix_q_raw=ix_q_raw)
                 ctx["flat"][r.layer] = flat
             else:
                 flat = ctx["flat"][r.topk_from]
@@ -1150,6 +1944,10 @@ class V41PagedRunner(nn.Module):
         g, closes, gblk, park, lead_w = addr
         lat = c.pool(torch.cat([pk[gblk], kv], dim=1),
                      torch.cat([ps[gblk], score], dim=1), x.dtype)[:, 0]
+        verify_slots = None if ctx is None else ctx.get("verify_slots")
+        if verify_slots is not None and layer in self.pend_shadow:
+            self._record_decode_pend_snapshots(layer, verify_slots, gblk, starts % ratio,
+                                               closes, kv[:, 0], score[:, 0], ratio)
         pk[park, lead_w] = kv[:, 0]
         ps[park, lead_w] = score[:, 0]
         return lat, g, closes
@@ -1172,29 +1970,45 @@ class V41PagedRunner(nn.Module):
         f = self.model.freqs_compressed[ent * r.ratio].unsqueeze(1)  # [B, 1, rd/2]
         eb, eo = self._decode_addr(bt, ent, keep, r.ratio, ctx)
         arena = self.comp[r.layer]
+        if hasattr(arena, "write_flat"):
+            rows = a.cache_entries(lat.unsqueeze(1), f, positions=ent * r.ratio,
+                                   table=self.model.freqs_compressed)
+            arena.write_flat(eb * arena.per_block + eo, rows[:, 0])
+            return
         rows = a.cache_entries(lat.unsqueeze(1), f, positions=ent * r.ratio,
                                table=self.model.freqs_compressed,
                                dst=eb * arena.shape[1] + eo, out=arena.view(-1, arena.shape[-1]))
         if rows is not None:                                        # the chain: write here
             arena[eb, eo] = rows[:, 0]
 
-    def _select_decode(self, blk, x, qr, new, bt, f_tok, n_ent, width: int, ctx, rp=None):
+    def _write_keys_decode(self, blk: V41Block, new, bt, ctx=None):
+        r, ix = blk.role, blk.attn.indexer
+        if r.index_keys_from != r.layer or new is None:
+            return
+        lat, ent, keep = new
+        f = self.model.freqs_compressed[ent * r.ratio].unsqueeze(1)
+        eb, eo = self._decode_addr(bt, ent, keep, r.ratio, ctx)
+        karena = self.keys[r.layer]
+        if hasattr(karena, "write_flat"):
+            rows = ix.keys(lat.unsqueeze(1), f, positions=ent * r.ratio,
+                           table=self.model.freqs_compressed)
+            karena.write_flat(eb * karena.per_block + eo, rows[:, 0])
+            return
+        rows = ix.keys(lat.unsqueeze(1), f, positions=ent * r.ratio,
+                       table=self.model.freqs_compressed,
+                       dst=eb * karena.shape[1] + eo, out=karena.view(-1, karena.shape[-1]))
+        if rows is not None:
+            karena[eb, eo] = rows[:, 0]
+
+    def _select_decode(self, blk, x, qr, new, bt, f_tok, n_ent, width: int, ctx, rp=None,
+                       ix_q_raw=None):
         """The entries each row attends, as arena flat ids ``[B, k]`` int32 (-1 = none),
         ``k = min(index_topk, width)``; in position order."""
         r, ix, cfg = blk.role, blk.attn.indexer, self.cfg
         B, dev = x.shape[0], x.device
         if width == 0:
             return torch.full((B, 0), -1, dtype=torch.int32, device=dev)
-        if r.index_keys_from == r.layer and new is not None:
-            lat, ent, keep = new
-            f = self.model.freqs_compressed[ent * r.ratio].unsqueeze(1)
-            eb, eo = self._decode_addr(bt, ent, keep, r.ratio, ctx)
-            karena = self.keys[r.layer]
-            rows = ix.keys(lat.unsqueeze(1), f, positions=ent * r.ratio,
-                           table=self.model.freqs_compressed,
-                           dst=eb * karena.shape[1] + eo, out=karena.view(-1, karena.shape[-1]))
-            if rows is not None:
-                karena[eb, eo] = rows[:, 0]
+        self._write_keys_decode(blk, new, bt, ctx)
         k = min(cfg.index_topk, width)
         # D2c: the kernel writes the selection KEY of each bf16 score (the mask inside)
         # and V4's top-k kernel turns the keys into flat ids in entry order: two launches
@@ -1204,13 +2018,15 @@ class V41PagedRunner(nn.Module):
         # FlashInfer's top-k (`topk_flat_wide`); without it, its fallback is torch top-k +
         # sort over int64 keys, slower than the chain's over bf16 scores (B200: 207 vs
         # 182 us at 1 x 32,768; 0.85x at every batch), so the chain stays.
+        # Packed FP4 key arenas are unpacked through `_gather_entries` (not raw bf16).
         wide_chain = width > TOPK_FLAT_MAX_KC and not wide_topk_available()
-        fused = (select_fused(x) and not r.candidate_source and self._select_fusable
-                 and not wide_chain)
+        fused = (select_fused(x) and not self.kv_fp4 and not r.candidate_source
+                 and self._select_fusable and not wide_chain)
         if fused and not select_audit():
-            return self._select_fused(ix, x, qr, f_tok, bt, n_ent, width, k, r, ctx, rp)
+            return self._select_fused(ix, x, qr, f_tok, bt, n_ent, width, k, r, ctx, rp,
+                                      q_raw=ix_q_raw)
         s = self._index_scores(ix, x, qr, f_tok, self.keys[r.index_keys_from], bt, n_ent,
-                               width, r.ratio, rp, ctx)             # [B, 1, width]
+                               width, r.ratio, rp, ctx, q_raw=ix_q_raw)  # [B, 1, width]
         lens = n_ent.view(B, 1, 1)
         inside = torch.arange(width, device=dev) < lens
         s = s.masked_fill(~inside, float("-inf"))
@@ -1225,19 +2041,20 @@ class V41PagedRunner(nn.Module):
         flat = eb * (self.block_size // r.ratio) + eo
         out = torch.where(keep, flat, torch.full_like(flat, -1)).int()
         if fused:                                                    # audit: both, the chain's ids go on
-            got = self._select_fused(ix, x, qr, f_tok, bt, n_ent, width, k, r, ctx, rp)
+            got = self._select_fused(ix, x, qr, f_tok, bt, n_ent, width, k, r, ctx, rp,
+                                     q_raw=ix_q_raw)
             self._audit_select(r, s[:, 0], ent, keep, got, bt, n_ent, width, k)
         return out
 
-    def _select_fused(self, ix, x, qr, f_tok, bt, n_ent, width: int, k: int, r, ctx, rp=None):
+    def _select_fused(self, ix, x, qr, f_tok, bt, n_ent, width: int, k: int, r, ctx, rp=None,
+                      q_raw=None):
         """`_select_decode`'s ids from `V41Indexer.select_gathered`: the score kernel's key
         form and one top-k launch in place of the masks, top-k, sort and addressing (or
         FlashInfer's top-k past `TOPK_FLAT_MAX_KC`). Equal scores at the k-th place go to
         the lower entry."""
-        q, w = ix.queries(x, qr, f_tok, **(rp or {}))
+        q, w = ix.queries(x, qr, f_tok, q_raw=q_raw, **(rp or {}))
         arena = self.keys[r.index_keys_from]
-        ids = self._decode_flat_ids(ctx, bt, n_ent, width, r.ratio, arena.shape[1])
-        valid = ids >= 0
+        ids, valid = self._decode_flat_ids_and_valid(ctx, bt, n_ent, width, r.ratio, arena.shape[1])
         if r.uses_candidates:
             valid = valid & ctx["cand"][:, 0]
         return ix.select_gathered(q, w, arena.view(-1, arena.shape[-1]), ids, valid, k, bt,
@@ -1293,11 +2110,25 @@ class V41PagedRunner(nn.Module):
         and, on a compressed layer, the entries at arena flat ids ``flat [B, k]``.
         Returns ``[B, 1, H, D]``."""
         B, win, D = tab.shape
-        comp = self.comp[r.kv_from].view(-1, D) if r.ratio else None
-        has_ent = comp is not None and flat is not None and flat.shape[-1] > 0
+        arena = self.comp[r.kv_from] if r.ratio else None
+        is_packed = arena is not None and hasattr(arena, "gather_flat")
+        has_ent = arena is not None and flat is not None and flat.shape[-1] > 0
+        sel = None
         if q.is_cuda:
-            o = self._decode_attend_cuda(a, q, tab, starts, comp if has_ent else None,
-                                         flat if has_ent else None, ctx)
+            if has_ent and is_packed:
+                k = flat.shape[-1]
+                sel = arena.gather_flat(flat)
+                comp_in = sel.reshape(B * k, D).to(q.dtype)
+                sel_ids = torch.where(
+                    flat >= 0,
+                    torch.arange(B * k, device=q.device, dtype=torch.int32).view(B, k),
+                    torch.full_like(flat, -1),
+                )
+                o = self._decode_attend_cuda(a, q, tab, starts, comp_in, sel_ids, ctx)
+            else:
+                comp_in = arena.view(-1, D) if has_ent else None
+                o = self._decode_attend_cuda(a, q, tab, starts, comp_in,
+                                             flat if has_ent else None, ctx)
             if o is not None:
                 return o
         widx = self._window_lists(starts, 1, win, False)            # [B, 1, win]
@@ -1306,7 +2137,12 @@ class V41PagedRunner(nn.Module):
         # The selected rows only, then the reference kernel over [window | selected]:
         # the same rows in the same order as the reference road's full table.
         k = flat.shape[-1]
-        sel = comp[flat.clamp(min=0).long()] * (flat >= 0).unsqueeze(-1).to(comp.dtype)
+        if is_packed:
+            if sel is None:
+                sel = arena.gather_flat(flat)
+        else:
+            comp = arena.view(-1, D)
+            sel = comp[flat.clamp(min=0).long()] * (flat >= 0).unsqueeze(-1).to(comp.dtype)
         kv = torch.cat([tab, sel.to(tab.dtype)], dim=1)
         cols = torch.arange(win, win + k, device=q.device).expand(B, k)
         eidx = torch.where(flat >= 0, cols, torch.full_like(cols, -1)).unsqueeze(1)
@@ -1329,10 +2165,13 @@ class V41PagedRunner(nn.Module):
         # list on every layer of the pass: computed once (``ctx``).
         widx = ctx.get("widx") if ctx is not None else None
         if widx is None:
-            n_win = (starts + 1).clamp(max=win).view(B, 1)
-            j = torch.arange(win, device=q.device).view(1, win)
-            base = (torch.arange(B, device=q.device) * win).view(B, 1)
-            widx = torch.where(j < n_win, base + (win - n_win) + j, torch.full_like(j, -1)).int()
+            if glue_fused(q, self._glue_fused):
+                widx = build_window_widx_triton(starts, win)
+            else:
+                n_win = (starts + 1).clamp(max=win).view(B, 1)
+                j = torch.arange(win, device=q.device).view(1, win)
+                base = (torch.arange(B, device=q.device) * win).view(B, 1)
+                widx = torch.where(j < n_win, base + (win - n_win) + j, torch.full_like(j, -1)).int()
             if ctx is not None:
                 ctx["widx"] = widx
         if _fi_decode_allowed() and self._fi_ready(q, win) and fi.use_fi(B, H):
@@ -1374,7 +2213,6 @@ class V41PagedRunner(nn.Module):
         freqs = m._freqs(r)
         f_tok = freqs[pos]                                          # [1, S, rd/2]
         rp = dict(positions=pos, table=freqs)                       # the fused rotations (row 2)
-        q, qr = a.queries(x, f_tok, **rp)
         # The pass's addressing once for every layer (C3a, as the decode road's D2a):
         # the previous win-1 positions' slots and validity, this chunk's write slots,
         # and the window index lists (both `win` wide at S >= win; the row's start
@@ -1386,12 +2224,22 @@ class V41PagedRunner(nn.Module):
             w_slots = slots if planes is None else torch.where(
                 slots >= 0, self._window_slots(bt, planes, pos, True), torch.full_like(slots, -1))
             from_zero = (starts == 0).view(B, 1, 1)
-            idxs = torch.where(from_zero, self._window_lists(starts, S, win, True),
-                               self._window_lists(starts, S, win, False))
+            lz = self._window_lists(starts, S, win, True)
+            if lz.shape[-1] < win:
+                lz = F.pad(lz, (0, win - lz.shape[-1]), value=-1)
+            idxs = torch.where(from_zero, lz, self._window_lists(starts, S, win, False))
             addr = ctx["win_addr"] = (prev_slots, (prev_pos >= 0) & (prev_slots >= 0),
                                       w_slots.reshape(-1), idxs)
         prev_slots, prev_valid, w_slots, idxs = addr
-        kv_new = a.window_kv_write(x, f_tok, self.window, r.layer, w_slots, **rp)
+        ix_q_raw = None
+        if self.model.fuse_dense:
+            q, qr, wkv_proj, ix_q_raw = a.queries_with_wkv(
+                x, f_tok, fuse_indexer=bool(r.ratio and r.index_source and a.indexer is not None), **rp)
+            kv_new = a.window_kv_write(x, f_tok, self.window, r.layer, w_slots,
+                                       wkv_proj=wkv_proj, **rp)
+        else:
+            q, qr = a.queries(x, f_tok, **rp)
+            kv_new = a.window_kv_write(x, f_tok, self.window, r.layer, w_slots, **rp)
         if window_read_fused(x):
             tab = window_read(self.window.vals[r.layer], self.window.scales[r.layer],
                               prev_slots, prev_valid, kv_new)       # [1, win-1+S, D] (C3b)
@@ -1402,12 +2250,13 @@ class V41PagedRunner(nn.Module):
         if r.ratio:
             ratio = r.ratio
             n_tok = ctx.get("n_real", S)                            # real tokens: a device scalar in a captured pass
-            n_ent = (starts + n_tok) // ratio                       # [1]
+            n_ent = self._pass_entries(ctx, starts, n_tok, ratio)   # [1]
             width = self._decode_width(ctx, ratio)
-            new = self._compress_chunk(blk, x, starts, bt, n_tok) if r.kv_source else None
+            new = self._compress_chunk(blk, x, starts, bt, n_tok,
+                                       verify_slots=ctx.get("verify_slots")) if r.kv_source else None
             if r.index_source:
                 sel = self._select_chunk(blk, x, qr, new, pos, bt, f_tok, n_ent, width,
-                                         tab.shape[1], ctx, rp)
+                                         tab.shape[1], ctx, rp, ix_q_raw=ix_q_raw)
                 ctx["picked"][r.layer] = sel
             else:
                 sel = ctx["picked"][r.topk_from]
@@ -1418,7 +2267,8 @@ class V41PagedRunner(nn.Module):
             idxs = torch.cat([idxs, sel], dim=-1)
         return a.project(a.attend(q, kv, idxs, check=False), f_tok, **rp)   # ids built here: no bounds check
 
-    def _compress_chunk(self, blk: V41Block, x, starts, bt, n_tok=None):
+    def _compress_chunk(self, blk: V41Block, x, starts, bt, n_tok=None,
+                        verify_slots=None):
         """The row's new entries: ``(latent [G, D], first entry [1], keep [G])`` with
         ``G = (S + ratio - 1) // ratio`` candidate groups, of which the first
         ``(lead + n) // ratio`` are whole (``lead`` = the parked rows of the group
@@ -1440,6 +2290,11 @@ class V41PagedRunner(nn.Module):
         rk = torch.cat([pk[blk0][0], kv[0]], dim=0)                 # [ratio-1+S, D]
         rs = torch.cat([ps[blk0][0], score[0]], dim=0)
         shift = (ratio - 1) - lead                                  # physical index of logical 0
+        if verify_slots is not None and layer in self.pend_shadow:
+            vslot = int(verify_slots[0])
+            if vslot >= 0:
+                self._record_pend_snapshots(layer, vslot, bt[:1], g0[0], lead[0],
+                                            S, rk, rs, ratio, shift=shift[0])
         G = (S + ratio - 1) // ratio
         n_whole = ((lead + n_tok) // ratio).view(1)                 # whole groups, device
         t = torch.arange(G * ratio, device=dev)                     # logical index per member
@@ -1474,6 +2329,12 @@ class V41PagedRunner(nn.Module):
         lat, first, keep = new
         eb, eo, _ = self._chunk_addr(bt, first, keep, r.ratio)
         arena = self.comp[r.layer]
+        if hasattr(arena, "write_flat"):
+            rows = a.cache_entries(lat.unsqueeze(0), self._chunk_freqs(first, lat.shape[0], r.ratio),
+                                   positions=self._chunk_positions(first, lat.shape[0], r.ratio),
+                                   table=self.model.freqs_compressed)
+            arena.write_flat(eb * arena.per_block + eo, rows[0])
+            return
         rows = a.cache_entries(lat.unsqueeze(0), self._chunk_freqs(first, lat.shape[0], r.ratio),
                                positions=self._chunk_positions(first, lat.shape[0], r.ratio),
                                table=self.model.freqs_compressed,
@@ -1486,8 +2347,102 @@ class V41PagedRunner(nn.Module):
         f = self.model.freqs_compressed
         return ((first.view(1) + torch.arange(G, device=f.device)) * ratio).clamp(max=f.shape[0] - 1)
 
+    def _cand_first_eligible(self, r, ctx: dict, width: int) -> bool:
+        """whether candidate-only prefill scoring applies here."""
+        cfg = self.cfg
+        k_cand = cfg.candidate_topk_blocks * cfg.candidate_block_size
+        return (self._cand_first
+                and self._select_fusable
+                and r.uses_candidates
+                and (ctx.get("cand") is not None or ctx.get("cand_ids") is not None)
+                and k_cand < width
+                and min(cfg.index_topk, width) <= k_cand)
+
+    def _cand_ids_from_ctx(self, ctx: dict, width: int) -> torch.Tensor:
+        """Return sorted ``cand_ids [B, S, K_cand]`` int32 (-1 invalid), zero host sync."""
+        ids = ctx.get("cand_ids")
+        if ids is not None:
+            return ids
+        cand = ctx["cand"]
+        k_cand = min(self.cfg.candidate_topk_blocks * self.cfg.candidate_block_size, width)
+        top = cand.int().topk(k_cand, dim=-1)
+        ok = top.values > 0
+        key = torch.where(ok, top.indices, torch.full_like(top.indices, width)).sort(dim=-1).values
+        ids = torch.where(key < width, key, torch.full_like(key, -1)).int()
+        ctx["cand_ids"] = ids
+        return ids
+
+    def _select_cand_first(self, ix, x, qr, f_tok, arena, bt, n_ent, width: int, ratio: int,
+                           lens: torch.Tensor, offset: int, ctx: dict, rp=None,
+                           q_raw=None) -> torch.Tensor:
+        """gather and score ONLY each query's candidate entries
+        (``K_cand = candidate_topk_blocks * candidate_block_size < width``),
+        then map top-k picks back to original entry indices. Bit-equal to
+        full-score-then-mask (with identical `-inf` / invalid slot ordering) and
+        zero host sync (graph-capturable)."""
+        B, S = x.shape[:2]
+        cand_ids = self._cand_ids_from_ctx(ctx, width)               # [B, S, K_cand] sorted int32
+        k_cand = cand_ids.shape[-1]
+        cand_valid = (cand_ids >= 0) & (cand_ids < lens)             # [B, S, K_cand]
+        q, w = ix.queries(x, qr, f_tok, q_raw=q_raw, **(rp or {}))   # [B, S, H, D], [B, S, H]
+        is_packed = hasattr(arena, "gather_rows")
+        D = arena.width if is_packed else arena.shape[-1]
+        # The fused score reads a bf16 arena by flat id; a packed FP4 store is gathered.
+        if index_fused(q) and not is_packed:
+            from tnd.kernels.v4_index_score import index_score_gathered
+            per_block = arena.shape[1]
+            flat_all = (self._decode_flat_ids(ctx, bt, n_ent, width, ratio, per_block)
+                        if ctx is not None else
+                        self._index_flat_ids(bt, n_ent, width, ratio, per_block))
+            arena_flat = arena.view(-1, D)
+            per_q = k_cand * (8 + 2)
+            budget = _index_score_budget_bytes()
+            step = S if budget <= 0 or per_q * B * S <= budget else max(1, budget // max(1, per_q * B))
+            chunks = []
+            for b in range(B):
+                row_flat = flat_all[b]
+                row_chunks = []
+                for s0 in range(0, S, step):
+                    s1 = min(S, s0 + step)
+                    ci = cand_ids[b, s0:s1].clamp(min=0).long()
+                    cv = cand_valid[b, s0:s1]
+                    cf = torch.where(cv, row_flat[ci], torch.full_like(ci, -1))
+                    sc = index_score_gathered(q[b, s0:s1], arena_flat, cf, w[b, s0:s1],
+                                              round_bf16=True)
+                    row_chunks.append(sc.masked_fill(~cv, float("-inf")))
+                chunks.append(torch.cat(row_chunks, dim=0))
+            s_cand = torch.stack(chunks, dim=0)                      # [B, S, K_cand]
+        else:
+            keys_full = self._gather_entries(arena, bt, n_ent, width, ratio, ctx)  # [B, width, D]
+            per_q = k_cand * (D + 3 * ix.n_heads) * q.element_size()
+            budget = _index_score_budget_bytes()
+            step = S if budget <= 0 or per_q * B * S <= budget else max(1, budget // max(1, per_q * B))
+            chunks = []
+            for b in range(B):
+                row_keys = keys_full[b]
+                row_chunks = []
+                for s0 in range(0, S, step):
+                    s1 = min(S, s0 + step)
+                    ci = cand_ids[b, s0:s1].clamp(min=0).long()      # [step, K_cand]
+                    ks = row_keys[ci]                                # [step, K_cand, D]
+                    qs = q[b, s0:s1]                                 # [step, H, D]
+                    ws = w[b, s0:s1]                                 # [step, H]
+                    sc = torch.einsum("shd,skd->shk", qs, ks)
+                    sc = (sc.relu() * ws.unsqueeze(-1)).sum(dim=1)   # [step, K_cand]
+                    row_chunks.append(sc.masked_fill(~cand_valid[b, s0:s1], float("-inf")))
+                chunks.append(torch.cat(row_chunks, dim=0))
+            s_cand = torch.stack(chunks, dim=0)                      # [B, S, K_cand]
+        k = min(self.cfg.index_topk, width)
+        top = s_cand.topk(k, dim=-1, sorted=False)
+        orig = cand_ids.long().gather(-1, top.indices)
+        ok = (orig >= 0) & (orig < lens)
+        # Push invalid entries to `width` before sort so `-1` lands at the tail
+        # matching `V41Indexer.select`.
+        key = torch.where(ok, orig, torch.full_like(orig, width)).sort(dim=-1).values
+        return torch.where(key < lens, key + offset, -1).int()
+
     def _select_chunk(self, blk, x, qr, new, pos, bt, f_tok, n_ent, width: int, offset, ctx,
-                      rp=None):
+                      rp=None, ix_q_raw=None):
         """`_select` for one row with no host read: keys written as a batch, then the
         padded top-k over ``width``, with the reference's masking (entries past the
         row's end and candidate-masked entries score -inf). At the exact width the
@@ -1503,26 +2458,96 @@ class V41PagedRunner(nn.Module):
             lat, first, keep = new
             eb, eo, _ = self._chunk_addr(bt, first, keep, r.ratio)
             karena = self.keys[r.layer]
-            rows = ix.keys(lat.unsqueeze(0), self._chunk_freqs(first, lat.shape[0], r.ratio),
-                           positions=self._chunk_positions(first, lat.shape[0], r.ratio),
-                           table=self.model.freqs_compressed,
-                           dst=eb * karena.shape[1] + eo, out=karena.view(-1, karena.shape[-1]))
-            if rows is not None:
-                karena[eb, eo] = rows[0]
-        s = self._index_scores(ix, x, qr, f_tok, self.keys[r.index_keys_from], bt, n_ent,
-                               width, r.ratio, rp)                  # [1, S, width]
+            if hasattr(karena, "write_flat"):
+                rows = ix.keys(lat.unsqueeze(0), self._chunk_freqs(first, lat.shape[0], r.ratio),
+                               positions=self._chunk_positions(first, lat.shape[0], r.ratio),
+                               table=self.model.freqs_compressed)
+                karena.write_flat(eb * karena.per_block + eo, rows[0])
+            else:
+                rows = ix.keys(lat.unsqueeze(0), self._chunk_freqs(first, lat.shape[0], r.ratio),
+                               positions=self._chunk_positions(first, lat.shape[0], r.ratio),
+                               table=self.model.freqs_compressed,
+                               dst=eb * karena.shape[1] + eo, out=karena.view(-1, karena.shape[-1]))
+                if rows is not None:
+                    karena[eb, eo] = rows[0]
         lens = ((pos + 1) // r.ratio).unsqueeze(-1)                  # [1, S, 1]
+        # Candidate-first scoring reads K_cand entries per query, not ``width``, so it is
+        # checked before the slicing budget, which bounds an ``[S, width]`` score table.
+        if self._cand_first_eligible(r, ctx, width):
+            return self._select_cand_first(ix, x, qr, f_tok, self.keys[r.index_keys_from], bt,
+                                           n_ent, width, r.ratio, lens, offset, ctx, rp,
+                                           q_raw=ix_q_raw)
+        budget = self._select_budget
+        if B == 1 and budget > 0 and S * width * SELECT_BYTES_PER_SCORE > budget:
+            return self._select_chunk_sliced(
+                blk, x, qr, bt, f_tok, n_ent, width, offset, ctx, rp, lens,
+                max(1, budget // (width * SELECT_BYTES_PER_SCORE)), q_raw=ix_q_raw)
+        s = self._index_scores(ix, x, qr, f_tok, self.keys[r.index_keys_from], bt, n_ent,
+                               width, r.ratio, rp, q_raw=ix_q_raw)  # [1, S, width]
         inside = torch.arange(width, device=x.device) < lens
         s = s.masked_fill(~inside, float("-inf"))
         if r.candidate_source:
-            ctx["cand"] = select_candidate_blocks(s, lens, cfg.candidate_topk_blocks,
-                                                  cfg.candidate_block_size)
+            if self._cand_first:
+                ctx["cand"], ctx["cand_ids"] = select_candidate_blocks_with_ids(
+                    s, lens, cfg.candidate_topk_blocks, cfg.candidate_block_size)
+            else:
+                ctx["cand"] = select_candidate_blocks(s, lens, cfg.candidate_topk_blocks,
+                                                      cfg.candidate_block_size)
         elif r.uses_candidates:
-            s = s.masked_fill(~ctx["cand"], float("-inf"))
+            cand = ctx["cand"]
+            if cand is None:                       # the source layer ran in query slices
+                cand = expand_candidate_blocks(ctx["cand_blocks"], cfg.candidate_block_size, width)
+            s = s.masked_fill(~cand, float("-inf"))
         return V41Indexer.select(s, lens, cfg.index_topk, width, offset)
 
+    def _select_chunk_sliced(self, blk, x, qr, bt, f_tok, n_ent, width: int, offset, ctx, rp,
+                             lens, step: int, q_raw=None):
+        """`_select_chunk`'s scores, masks and top-k over ``step`` queries at a time.
+
+        The whole table is ``[S, width]``: 4,096 queries over 917,504 entries is 7.5 GB in
+        bf16, and the masks, the masked copy and the top-k hold it several times over
+        (2026-12-28: the start-up memory probe ran out of GPU memory here with
+        ``--max-prefill-tokens 4096``). A query reads only its own scores, so the picks
+        are the unsliced call's. The queries and the row's entries are computed once.
+        The candidate mask a later layer reads is kept as blocks (``ctx["cand_blocks"]``,
+        ``candidate_block_size`` times smaller) and expanded per slice. With candidate-first
+        scoring on, the candidate source also keeps each query's candidate entry ids
+        (``ctx["cand_ids"]``), which `_select_cand_first` reads. ``q_raw``: the joined dense
+        GEMM's indexer queries (`V41Attention.queries_with_wkv`)."""
+        r, ix, cfg = blk.role, blk.attn.indexer, self.cfg
+        S = x.shape[1]
+        q, w = ix.queries(x, qr, f_tok, q_raw=q_raw, **(rp or {}))
+        keys = self._gather_entries(self.keys[r.index_keys_from], bt, n_ent, width, r.ratio)
+        fused = index_fused(q)
+        col = torch.arange(width, device=x.device)
+        blocks, picks = ctx.get("cand_blocks"), []
+        kept, kept_ids = [], []
+        for i in range(0, S, step):
+            j = min(S, i + step)
+            s = (ix.score_fused(q[:, i:j], w[:, i:j], keys[0]) if fused
+                 else ix.score(q[:, i:j], w[:, i:j], keys))          # [1, j - i, width]
+            ln = lens[:, i:j]
+            s = s.masked_fill_(col >= ln, float("-inf"))
+            if r.candidate_source:
+                kept.append(select_candidate_blocks(s, ln, cfg.candidate_topk_blocks,
+                                                    cfg.candidate_block_size, blocks_only=True))
+                if self._cand_first:
+                    kept_ids.append(select_candidate_blocks_with_ids(
+                        s, ln, cfg.candidate_topk_blocks, cfg.candidate_block_size)[1])
+            elif r.uses_candidates:
+                cand = (ctx["cand"][:, i:j] if blocks is None else
+                        expand_candidate_blocks(blocks[:, i:j], cfg.candidate_block_size, width))
+                s = s.masked_fill_(~cand, float("-inf"))
+                del cand
+            picks.append(V41Indexer.select(s, ln, cfg.index_topk, width, offset))
+            del s
+        if r.candidate_source:
+            ctx["cand_blocks"], ctx["cand"] = torch.cat(kept, dim=1), None
+            ctx["cand_ids"] = torch.cat(kept_ids, dim=1) if kept_ids else None
+        return torch.cat(picks, dim=1)
+
     # ---- compressor: complete groups, unfinished rows kept per block -------------
-    def _compress(self, blk: V41Block, x, starts, pos, bt):
+    def _compress(self, blk: V41Block, x, starts, pos, bt, verify_slots=None):
         """This step's new entries per row: ``[(row, first entry, latent [n, D])]``,
         before RoPE. A ratio-r source pools a group once its r-th token arrives;
         rows of an unfinished group wait in ``pend`` at the group's block."""
@@ -1542,6 +2567,11 @@ class V41PagedRunner(nn.Module):
                                         ratio)[0])
             rk = torch.cat([pk[blk0, :lead], kv[b]], dim=0)
             rs = torch.cat([ps[blk0, :lead], score[b]], dim=0)
+            if verify_slots is not None and layer in self.pend_shadow:
+                vslot = int(verify_slots[b])
+                if vslot >= 0:
+                    self._record_pend_snapshots(layer, vslot, bt[b:b + 1], g0, lead,
+                                                S, rk, rs, ratio, shift=0)
             whole = (rk.shape[0] // ratio) * ratio
             tail = rk.shape[0] - whole
             if tail:
@@ -1564,19 +2594,25 @@ class V41PagedRunner(nn.Module):
     def _write_entries(self, blk: V41Block, new, bt):
         a, r = blk.attn, blk.role
         arena = self.comp[r.layer]
+        is_packed = hasattr(arena, "write_flat")
         for b, first, lat in new:
             ent = torch.arange(first, first + lat.shape[0], device=lat.device).view(1, -1)
             eb, eo = self._entry_addr(bt[b:b + 1], ent, r.ratio)
-            rows = a.cache_entries(lat.unsqueeze(0), self._entry_freqs(r.ratio, first, lat.shape[0]),
-                                   positions=ent[0] * r.ratio, table=self.model.freqs_compressed,
-                                   dst=eb[0] * arena.shape[1] + eo[0],
-                                   out=arena.view(-1, arena.shape[-1]))
-            if rows is not None:
-                arena[eb[0], eo[0]] = rows[0]
+            if is_packed:
+                rows = a.cache_entries(lat.unsqueeze(0), self._entry_freqs(r.ratio, first, lat.shape[0]),
+                                       positions=ent[0] * r.ratio, table=self.model.freqs_compressed)
+                arena.write_flat(eb[0] * arena.per_block + eo[0], rows[0])
+            else:
+                rows = a.cache_entries(lat.unsqueeze(0), self._entry_freqs(r.ratio, first, lat.shape[0]),
+                                       positions=ent[0] * r.ratio, table=self.model.freqs_compressed,
+                                       dst=eb[0] * arena.shape[1] + eo[0],
+                                       out=arena.view(-1, arena.shape[-1]))
+                if rows is not None:
+                    arena[eb[0], eo[0]] = rows[0]
 
     # ---- indexer ------------------------------------------------------------------
     def _index_scores(self, ix, x, qr, f_tok, arena, bt, n_ent, width: int, ratio: int, rp=None,
-                      ctx=None, valid=None, as_key=True):
+                      ctx=None, valid=None, as_key=True, q_raw=None):
         """Index scores ``[B, S, width]``, gathered and scored in slices of rows when the
         gathered keys (and their masked copy) plus the score temporaries would pass
         ``TND_V41_INDEX_SCORE_MB``. A decode batch has one query per row, so the query slices
@@ -1584,13 +2620,14 @@ class V41PagedRunner(nn.Module):
         keys alone are 2 GB, twice over. A row reads only its own queries and keys, so the
         result is unchanged."""
         B, S = x.shape[:2]
-        q, w = ix.queries(x, qr, f_tok, **(rp or {}))   # once over every row (see V41Indexer.queries)
+        is_packed = hasattr(arena, "gather_flat")
+        q, w = ix.queries(x, qr, f_tok, q_raw=q_raw, **(rp or {}))  # once over every row (see V41Indexer.queries)
         if index_fused(q):
             # V4's kernels (row 3): no [B, S, H, width] temporary, so no slicing. One
             # query per row (decode): the entries read by flat id inside the kernel,
-            # no [B, width, D] copy; else (a chunk, the reference road) one row's
-            # entries gathered once and scored against all its queries.
-            if S == 1:
+            # no [B, width, D] copy; else (a chunk, packed FP4, or reference road) one
+            # row's entries gathered once and scored against all its queries.
+            if S == 1 and not is_packed:
                 flat = (self._index_flat_ids(bt, n_ent, width, ratio, arena.shape[1]) if ctx is None
                         else self._decode_flat_ids(ctx, bt, n_ent, width, ratio, arena.shape[1]))
                 return ix.score_gathered(q, w, arena.view(-1, arena.shape[-1]), flat, valid=valid,
@@ -1599,7 +2636,9 @@ class V41PagedRunner(nn.Module):
                 ix.score_fused(q[b:b + 1], w[b:b + 1],
                                self._gather_entries(arena, bt[b:b + 1], n_ent[b:b + 1], width, ratio)[0])
                 for b in range(B)], dim=0)
-        per_row = width * (2 * arena.shape[-1] * arena.element_size() + 3 * S * ix.n_heads * q.element_size())
+        kv_bytes = ((arena.bytes_per_entry + arena.width * q.element_size()) if is_packed
+                    else 2 * arena.shape[-1] * arena.element_size())
+        per_row = width * (kv_bytes + 3 * S * ix.n_heads * q.element_size())
         budget = _index_score_budget_bytes()
         rows = B if budget <= 0 or per_row * B <= budget else max(1, budget // per_row)
         if rows >= B:
@@ -1609,28 +2648,43 @@ class V41PagedRunner(nn.Module):
                      self._gather_entries(arena, bt[i:i + rows], n_ent[i:i + rows], width, ratio))
             for i in range(0, B, rows)], dim=0)
 
-    def _select(self, blk, x, qr, new, starts, pos, bt, f_tok, n_ent, width, offset, ctx, rp=None):
+    def _select(self, blk, x, qr, new, starts, pos, bt, f_tok, n_ent, width, offset, ctx, rp=None,
+                ix_q_raw=None):
         r, ix, cfg = blk.role, blk.attn.indexer, self.cfg
         B, S = x.shape[:2]
         if width == 0:
             return torch.empty(B, S, 0, dtype=torch.int32, device=x.device)
         if r.index_keys_from == r.layer and new:
             karena = self.keys[r.layer]
+            is_packed = hasattr(karena, "write_flat")
             for b, first, lat in new:
                 ent = torch.arange(first, first + lat.shape[0], device=x.device).view(1, -1)
                 eb, eo = self._entry_addr(bt[b:b + 1], ent, r.ratio)
-                k = ix.keys(lat.unsqueeze(0), self._entry_freqs(r.ratio, first, lat.shape[0]),
-                            positions=ent[0] * r.ratio, table=self.model.freqs_compressed,
-                            dst=eb[0] * karena.shape[1] + eo[0], out=karena.view(-1, karena.shape[-1]))
-                if k is not None:
-                    karena[eb[0], eo[0]] = k[0]
-        s = self._index_scores(ix, x, qr, f_tok, self.keys[r.index_keys_from], bt, n_ent,
-                               width, r.ratio, rp)                  # [B, S, width]
+                if is_packed:
+                    k = ix.keys(lat.unsqueeze(0), self._entry_freqs(r.ratio, first, lat.shape[0]),
+                                positions=ent[0] * r.ratio, table=self.model.freqs_compressed)
+                    karena.write_flat(eb[0] * karena.per_block + eo[0], k[0])
+                else:
+                    k = ix.keys(lat.unsqueeze(0), self._entry_freqs(r.ratio, first, lat.shape[0]),
+                                positions=ent[0] * r.ratio, table=self.model.freqs_compressed,
+                                dst=eb[0] * karena.shape[1] + eo[0], out=karena.view(-1, karena.shape[-1]))
+                    if k is not None:
+                        karena[eb[0], eo[0]] = k[0]
         lens = ((pos + 1) // r.ratio).unsqueeze(-1)                  # [B, S, 1]
+        if self._cand_first_eligible(r, ctx, width) and bool((n_ent == width).all()):
+            return self._select_cand_first(ix, x, qr, f_tok, self.keys[r.index_keys_from], bt,
+                                           n_ent, width, r.ratio, lens, offset, ctx, rp,
+                                           q_raw=ix_q_raw)
+        s = self._index_scores(ix, x, qr, f_tok, self.keys[r.index_keys_from], bt, n_ent,
+                               width, r.ratio, rp, q_raw=ix_q_raw)  # [B, S, width]
         s = s.masked_fill(torch.arange(width, device=x.device) >= lens, float("-inf"))
         if r.candidate_source:
-            ctx["cand"] = select_candidate_blocks(s, lens, cfg.candidate_topk_blocks,
-                                                  cfg.candidate_block_size)
+            if self._cand_first:
+                ctx["cand"], ctx["cand_ids"] = select_candidate_blocks_with_ids(
+                    s, lens, cfg.candidate_topk_blocks, cfg.candidate_block_size)
+            else:
+                ctx["cand"] = select_candidate_blocks(s, lens, cfg.candidate_topk_blocks,
+                                                      cfg.candidate_block_size)
         elif r.uses_candidates:
             s = s.masked_fill(~ctx["cand"], float("-inf"))
         if bool((n_ent == width).all()):

@@ -48,7 +48,11 @@ def v41(monkeypatch):
     for name in ("TND_MAX_PREFILL_TOKENS", "TND_EP_WORLD_SIZE", "TND_OVERLAP_MODE",
                  "TND_V41_WINDOW_PLANES", "TND_V41_WINDOW_PLANES_CACHED",
                  "TND_V41_ENGRAM_OFFLOAD", "TND_EP_LOAD_STATS", "TND_V41_ONE_FORWARD"):
-        monkeypatch.delenv(name, raising=False)
+        # `_apply_auto_config` writes some of these into os.environ. delenv alone records nothing
+        # for a name that is absent, so the write would outlive the test; setenv first records
+        # the absence and the teardown removes it.
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
     # The budget holds back the V4.1 graph pools where the tree has V4.1's graph module
     # (perf/v41-next; `serve._v41_runtime_reserve`). With them off, these numbers hold on a tree
     # with or without it (4x B300 node, 2026-10-26: 35 rows instead of 41 with the decode
@@ -64,6 +68,29 @@ def test_v41_on_4xb300_gets_the_ceiling_and_the_v4_chunk_budget(v41):
     assert args.max_prefill_tokens == 2048
     assert os.environ["TND_MAX_PREFILL_TOKENS"] == "2048"
     os.environ.pop("TND_MAX_PREFILL_TOKENS")
+
+
+def test_v41_on_8xb300_ep8_auto_config_and_kv_headroom(v41):
+    from tnd.config import default_gpu_memory_utilization
+    from tnd.models.deepseek_v41 import V41Config
+    from tnd.models.deepseek_v41_budget import rank_budget, runtime_reserve_bytes
+
+    args = _args(expert_parallel_size=8)
+    serve._apply_auto_config(args, explicit_max_num_seqs=False)
+    assert args.max_num_seqs == 128
+    assert args.max_prefill_tokens == 2048
+    assert os.environ.get("TND_EP_LOAD_STATS") == "1"
+
+    with open(_FIX) as fh:
+        cfg = V41Config.from_dict(json.load(fh))
+    total = int(B300_PROFILE["vram_gb"] * 1e9)
+    usable = int(total * default_gpu_memory_utilization(total))
+    reserve = runtime_reserve_bytes(prefill_rows=2048)["total"]
+    b4 = rank_budget(cfg, world=4, usable_bytes=usable, max_tokens=2048, reserve_bytes=reserve)
+    b8 = rank_budget(cfg, world=8, usable_bytes=usable, max_tokens=2048, reserve_bytes=reserve)
+    assert b8.weights < b4.weights
+    assert b8.kv > b4.kv
+    assert b8.kv_tokens > b4.kv_tokens
 
 
 def test_v41_on_4xb200_is_bound_by_its_kv_pool(v41, monkeypatch):

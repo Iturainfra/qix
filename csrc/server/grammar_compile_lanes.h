@@ -99,9 +99,10 @@
 // per-tenant budget needs beside it is the CompileGate below: `admit` is asked
 // before a compile takes a place and may refuse it or send it to the long
 // lane, and `done` is told what the compile used. The gate is called by
-// GrammarCompilerService::compile, not by this class. Both are C++ only: no C
-// ABI and no plugin-host binding exists for them yet, and no caller sets one
-// outside the tests.
+// GrammarCompilerService::compile, not by this class. The plugin host binds a
+// QUOTA-stage provider's work-budget table (tnd/plugin/work_budget.h) to this
+// gate in csrc/server/work_budget_binding.cpp; with no such table nothing sets
+// a gate outside the tests.
 //
 // No XGrammar and no HTTP here: the unit tests drive this class alone.
 
@@ -114,6 +115,8 @@
 #include <mutex>
 #include <string>
 #include <vector>
+
+struct tnd_request_ctx; // tnd/plugin/request.h: only a pointer passes through here
 
 namespace tnd {
 namespace server {
@@ -179,6 +182,14 @@ struct CompileRequest {
   CompileLane lane = CompileLane::kShort; // the lane the estimate chose
   uint64_t owner = 0;                     // the tenant's id; 0: none
   double cost_units = 0;                  // the estimate (grammar_cost.h)
+  // Set by GrammarCompilerService::compile when a gate is installed, so a
+  // gate can pair `admit` with `done` and name the request (work_budget.h).
+  uint64_t job_id = 0;                    // unique in the process, never 0 with a gate
+  uint64_t req_id = 0;                    // the request's id (tnd_request_ctx.req_id); 0: none
+  const tnd_request_ctx *rctx = nullptr;  // the request's context, valid only during `admit`
+  int source = 0;                         // GrammarSpec::Kind as an int; 0: not known
+  uint64_t text_bytes = 0;                // bytes of the constraint text
+  uint64_t deadline_at_ns = 0;            // the request's stated deadline (now_ns clock); 0: none
 };
 
 struct CompileVerdict {
@@ -209,6 +220,8 @@ struct CompileUsage {
   CompileLane lane = CompileLane::kShort; // as admitted (after a demotion)
   uint64_t owner = 0;
   double cost_units = 0;
+  uint64_t job_id = 0; // as in CompileRequest
+  uint64_t req_id = 0; // as in CompileRequest
   std::chrono::nanoseconds waited{0}; // in the queue
   std::chrono::nanoseconds ran{0};    // holding a slot, wall clock
   bool started = false;               // it got a slot
@@ -222,6 +235,11 @@ struct CompileUsage {
 struct CompileGate {
   std::function<CompileVerdict(const CompileRequest &)> admit;
   std::function<void(const CompileUsage &)> done;
+  // What an `admit` that throws means. false: the compile is admitted (a
+  // policy gate must not stop structured output). true: it is refused with 500
+  // and gets no `done`; a budget gate (work_budget_binding.cpp) sets it, so an
+  // exception never lets a compile run unbudgeted.
+  bool fail_closed = false;
 };
 
 // Rules 1 to 3 above, first come first served inside a lane.

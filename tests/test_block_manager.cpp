@@ -232,7 +232,8 @@ TEST_F(BlockManagerTest, EvictionPolicyNewestReusesMru) {
 TEST(EvictionPolicyParseTest, MapsStringsAndFailsOpen) {
     EXPECT_EQ(BlockManager::parse_eviction_policy("lru"), EvictionPolicy::LRU);
     EXPECT_EQ(BlockManager::parse_eviction_policy("newest"), EvictionPolicy::NEWEST);
-    // Advertised-but-unimplemented and unknown values fall back to LRU.
+    EXPECT_EQ(BlockManager::parse_eviction_policy("lrfu"), EvictionPolicy::LRFU);
+    // Legacy preemption-policy names and unknown strings fail open to LRU.
     EXPECT_EQ(BlockManager::parse_eviction_policy("priority"), EvictionPolicy::LRU);
     EXPECT_EQ(BlockManager::parse_eviction_policy("largest"), EvictionPolicy::LRU);
     EXPECT_EQ(BlockManager::parse_eviction_policy("nonsense"), EvictionPolicy::LRU);

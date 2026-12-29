@@ -105,7 +105,7 @@ KernelTemplate<FWD_MODE, D_QK>::sparse_attn_fwd_kernel_devfunc(const SparseAttnF
             plan.bar_prologue_utccp_rope.init(1);
         }
         plan.bar_clc_full.init(1);
-        plan.bar_clc_empty.init(NUM_WORKER_THREADS);
+        plan.bar_clc_empty.init(NUM_WORKER_THREADS + ((!HAVE_ROPE && params.out_fp8 != nullptr) ? 64 : 0));
         fence_barrier_init();
     } else if (warp_idx == 1 && elect_one_sync()) {
         // Initialize other barriers
@@ -124,8 +124,13 @@ KernelTemplate<FWD_MODE, D_QK>::sparse_attn_fwd_kernel_devfunc(const SparseAttnF
             plan.bar_qk_rope_done.init(1);
             plan.bar_kv_rope_ready.init(64);
         }
-        plan.bar_o_write_back_done.init(128);
+        plan.bar_o_write_back_done.init((!HAVE_ROPE && params.out_fp8 != nullptr) ? 64 : 128);
         plan.bar_o_write_back_done_waited.init(4);
+        if constexpr (!HAVE_ROPE) {
+            if (params.out_fp8 != nullptr) {
+                plan.bar_o_fp8_staged.init(128);
+            }
+        }
         fence_barrier_init();
     } else if (warp_idx == 2) {
         // Initialize TMEM
@@ -258,16 +263,11 @@ KernelTemplate<FWD_MODE, D_QK>::sparse_attn_fwd_kernel_devfunc(const SparseAttnF
             float li = 0.0f;
             float real_mi = -CUDART_INF_F;
 
-            cute::tma_store_wait<0>();
-            plan.bar_o_write_back_done.arrive();
-            // TND fp8 epilogue: the row's (cos, sin), 32 pairs. Warps 2-3 de-rotate dims
-            // 448..511; they pull the 256 B into L1 now, while the row's first QK^T runs.
-            const float2* rope_cs = nullptr;
-            if (params.out_fp8 != nullptr && warp_idx >= 2) {
-                rope_cs = reinterpret_cast<const float2*>(params.rope_freqs)
-                          + __ldg(params.rope_pos + args.s_q_idx) * 32;
-                if (lane_idx < 2)
-                    asm volatile("prefetch.global.L1 [%0];" :: "l"(rope_cs + lane_idx*16));
+            // TND fp8 epilogue (v3): when !HAVE_ROPE && out_fp8 != nullptr, warps 10-11 own
+            // the TMA store wait, bar_o_write_back_done.arrive(), and rope_cs prefetch.
+            if (HAVE_ROPE || params.out_fp8 == nullptr) {
+                cute::tma_store_wait<0>();
+                plan.bar_o_write_back_done.arrive();
             }
     
             CUTE_NO_UNROLL
@@ -421,100 +421,45 @@ KernelTemplate<FWD_MODE, D_QK>::sparse_attn_fwd_kernel_devfunc(const SparseAttnF
     
             static constexpr int NUM_EPI_SB = D_V/B_EPI_SB;
             static constexpr int NUM_TMA_PARTS = 2;
-            if (params.out_fp8 != nullptr) {
-                // TND fp8 epilogue: write wo_a's FP8 input (DeepGEMM fp8_einsum, recipe
-                // (1, 1, 128)) instead of the bf16 O, so no separate de-rotation + quant pass.
-                // Thread t holds head t % B_H and, per c, the 128 dims
-                // cb*128 + [0, 128), cb = 2c + t / B_H: one whole scale block, so its amax needs
-                // no exchange. Per value, the ops of the bf16 store + TND's `heads_rope_fp8_dg`:
-                // the bf16 O; dims 448..511 de-rotated in `_rope_pairs_ref`'s fma form, rounded
-                // to bf16; e = ceil(log2(max(amax, 1e-4) / 448)); e4m3(v * 2^-e); byte e + 127.
-                // O is read from TMEM once: the block is held as 64 bf16x2 registers, its amax
-                // taken on them (exact: the max of the rounded values). The e4m3 bytes go
-                // through the O slot in TMA's 128B-swizzled layout (conflict-free 16-byte smem
-                // stores) and leave as four [64 heads x 128 B] TMA stores, as the bf16 O does.
-                static_assert(D_V == 512 && B_EPI_SB == 256 && B_EPI == 64, "fp8 epilogue dim map");
-                const int head = idx_in_warpgroup % B_H, dhalf = idx_in_warpgroup / B_H;
-                // the O slot: 4 blocks of [64 heads x 128 B] e4m3, then 64 scale words
-                uint8_t* stage = reinterpret_cast<uint8_t*>(plan.u.qko_slots[o_slot_idx].data());
-                CUTE_UNROLL
-                for (int c = 0; c < NUM_EPI_SB; ++c) {
-                    uint32_t p[B_EPI];          // the block's 128 values as bf16x2
-                    uint32_t amax2 = 0;         // |max| per bf16 lane (the sign bits are junk)
+            if constexpr (!HAVE_ROPE) {
+                if (params.out_fp8 != nullptr) {
+                    // TND fp8 epilogue (v3): stage bf16 O into qko_slots[o_slot_idx] once
+                    // (64 KiB, bank-conflict-free via 16B-chunk XOR swizzle) and hand off to
+                    // warps 10-11, which de-rotate dims 448..511, quantise to e4m3 + E8M0,
+                    // pack scale words in registers, and issue the four TMA stores while WG0
+                    // moves on to the next row.
+                    // Warps 10-11 cannot read O from TMEM directly: on SM100, tcgen05.ld maps
+                    // local warps 2-3 (warps 10-11 in WG2) to TMEM rows 64..127 (dhalf=1) only,
+                    // and the next row's O0 MMA overwrites tmem_cols::O.
+                    static_assert(D_V == 512 && B_EPI_SB == 256 && B_EPI == 64 && B_H == 64, "fp8 epilogue dim map");
+                    const int head = idx_in_warpgroup % B_H, dhalf = idx_in_warpgroup / B_H;
+                    uint8_t* stage = reinterpret_cast<uint8_t*>(plan.u.qko_slots[o_slot_idx].data());
                     CUTE_UNROLL
-                    for (int k = 0; k < 2; ++k) {
-                        if (have_valid_indices) {   // else o is 0 and the scale 1
-                            ku::tmem_ld_32dp32bNx<B_EPI>(tmem_cols::O + c*(B_EPI_SB/NUM_TMA_PARTS) + k*B_EPI, o);
-                            cutlass::arch::fence_view_async_tmem_load();
-                        }
-                        const bool rope = c == 1 && dhalf == 1 && k == 1;     // dims 448..511
+                    for (int c = 0; c < NUM_EPI_SB; ++c) {
+                        const int cb = 2*c + dhalf;
+                        uint8_t* blk = stage + cb*(B_H*256) + head*256;
                         CUTE_UNROLL
-                        for (int i = 0; i < B_EPI/2; ++i) {
-                            nv_bfloat162 v = __float22bfloat162_rn(ku::float2_mul(o[i], output_scale_float2));
-                            if (rope) {
-                                const float2 x = __bfloat1622float2(v);
-                                const float2 f = __ldg(rope_cs + i);
-                                const float sn = -f.y;                  // inverse: conjugate
-                                v = __float22bfloat162_rn(make_float2(
-                                    __fmaf_rn(x.x, f.x, -__fmul_rn(x.y, sn)),
-                                    __fmaf_rn(x.y, f.x, __fmul_rn(x.x, sn))));
+                        for (int k = 0; k < 2; ++k) {
+                            if (have_valid_indices) {   // else o is 0 and output_scale 1
+                                ku::tmem_ld_32dp32bNx<B_EPI>(tmem_cols::O + c*(B_EPI_SB/NUM_TMA_PARTS) + k*B_EPI, o);
+                                cutlass::arch::fence_view_async_tmem_load();
                             }
-                            p[k*32 + i] = *reinterpret_cast<uint32_t*>(&v);
-                            asm("max.xorsign.abs.bf16x2 %0, %0, %1;" : "+r"(amax2) : "r"(p[k*32 + i]));
+                            CUTE_UNROLL
+                            for (int q = 0; q < B_EPI/8; ++q) {
+                                alignas(16) nv_bfloat162 o_bf16[4];
+                                CUTE_UNROLL
+                                for (int j = 0; j < 4; ++j) {
+                                    o_bf16[j] = __float22bfloat162_rn(ku::float2_mul(o[q*4 + j], output_scale_float2));
+                                }
+                                const int qc = k*8 + q;     // 16B chunk 0..15 within the 128-dim block
+                                ku::st_shared(blk + ((qc ^ (head & 7)) << 4), *reinterpret_cast<__int128_t*>(o_bf16));
+                            }
                         }
                     }
-                    // a bf16's fp32 value is its bits << 16
-                    const float amax = fmaxf(__uint_as_float((amax2 & 0x7fffu) << 16),
-                                             __uint_as_float(amax2 & 0x7fff0000u));
-                    const uint32_t bits = __float_as_uint(fmaxf(amax, 1e-4f) * (1.0f / 448.0f));
-                    const int e = int((bits >> 23) & 0xFF) - 127 + ((bits & 0x7FFFFF) != 0);
-                    const float inv = __uint_as_float(uint32_t(127 - e) << 23);    // 2^-e, exact
-                    const float2 inv2 = make_float2(inv, inv);
-                    uint8_t* blk = stage + (2*c + dhalf)*(B_H*128) + head*128;
-                    CUTE_UNROLL
-                    for (int q = 0; q < 8; ++q) {       // 16-byte piece q = dims 16q .. 16q + 15
-                        uint32_t w[4];
-                        CUTE_UNROLL
-                        for (int j = 0; j < 4; ++j) {
-                            const uint32_t a = p[q*8 + 2*j], b = p[q*8 + 2*j + 1];
-                            // SATFINITE does the reference's clamp to +-448
-                            const uint32_t lo = __nv_cvt_float2_to_fp8x2(ku::float2_mul(
-                                make_float2(__uint_as_float(a << 16), __uint_as_float(a & 0xffff0000u)), inv2),
-                                __NV_SATFINITE, __NV_E4M3);
-                            const uint32_t hi = __nv_cvt_float2_to_fp8x2(ku::float2_mul(
-                                make_float2(__uint_as_float(b << 16), __uint_as_float(b & 0xffff0000u)), inv2),
-                                __NV_SATFINITE, __NV_E4M3);
-                            w[j] = lo | (hi << 16);
-                        }
-                        // SWIZZLE_128B: 16-byte chunk q of box row `head` sits at chunk q ^ (head % 8)
-                        ku::st_shared(blk + ((q ^ (head & 7)) << 4), *reinterpret_cast<__int128_t*>(w));
-                    }
-                    stage[4*B_H*128 + head*4 + 2*c + dhalf] = uint8_t(e + 127);
+                    // Release bf16 O in qko_slots[o_slot_idx] to warps 10-11; WG0 starts next row.
+                    plan.bar_o_fp8_staged.arrive();
+                    return;
                 }
-                fence_view_async_shared();
-                NamedBarrier::arrive_and_wait(128, NamedBarriers::wg0_sync);
-                if (warp_idx == 0 && elect_one_sync()) {
-                    const uint64_t desc = reinterpret_cast<uint64_t>(&tma_params.tensor_map_o_fp8);
-                    CUTE_UNROLL
-                    for (int cb = 0; cb < 4; ++cb) {
-                        asm volatile(
-                            "cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [%0, {%2, %3}], [%1];"
-                            :: "l"(desc), "r"(cute::cast_smem_ptr_to_uint(stage + cb*(B_H*128))),
-                               "r"(cb*128), "r"(args.s_q_idx*B_H) : "memory");
-                    }
-                }
-                // scale word (head, row) of DeepGEMM's M-major packed store: byte 2c + dhalf
-                if (dhalf == 0) {
-                    reinterpret_cast<uint32_t*>(params.out_sf)[(int64_t)head*params.sf_ld + args.s_q_idx] =
-                        *reinterpret_cast<const uint32_t*>(stage + 4*B_H*128 + head*4);
-                    // the store's pad rows s_q .. sf_ld - 1 get zero words, as heads_rope_fp8_dg writes them
-                    if (args.s_q_idx == params.s_q - 1)
-                        for (int r = params.s_q; r < params.sf_ld; ++r)
-                            reinterpret_cast<int32_t*>(params.out_sf)[(int64_t)head*params.sf_ld + r] = 0;
-                }
-                // commit; the next row's tma_store_wait<0> frees the slot (bar_o_write_back_done)
-                cute::tma_store_arrive();
-                return;
             }
             CUTE_UNROLL
             for (int c = 0; c < NUM_EPI_SB; ++c) {
@@ -756,7 +701,7 @@ KernelTemplate<FWD_MODE, D_QK>::sparse_attn_fwd_kernel_devfunc(const SparseAttnF
                 });
             }
         } else if (warp_idx == 10 || warp_idx == 11) {
-            // RoPE loading warp
+            // RoPE loading warp (HAVE_ROPE) or TND fp8 epilogue consumer warps (!HAVE_ROPE)
             if constexpr (HAVE_ROPE) {
                 int thread_idx = threadIdx.x - 10*32;
                 constexpr int GROUP_SIZE = 8, NUM_GROUPS = B_H/GROUP_SIZE, ROWS_PER_THREAD = B_TOPK/NUM_GROUPS;
@@ -788,6 +733,124 @@ KernelTemplate<FWD_MODE, D_QK>::sparse_attn_fwd_kernel_devfunc(const SparseAttnF
                         }
                         cutlass::arch::cpasync_barrier_arrive_noinc((uint64_t*)&(plan.bar_kv_rope_ready));
                         rs.update();
+                    }
+                });
+            } else if (params.out_fp8 != nullptr) {
+                // TND fp8 epilogue (v3): write wo_a's FP8 input (DeepGEMM fp8_einsum, recipe
+                // (1, 1, 128)) from the bf16 O staged by WG0 in qko_slots[o_slot_idx] (64 KiB).
+                // Thread `head` (0..63) owns head `head` across all four 128-dim scale blocks
+                // cb = 0..3, accumulating its 4 E8M0 scale bytes into `sf_word` in registers.
+                // Each block reads 16 KiB bf16 at [cb*16 KiB, (cb+1)*16 KiB) and writes 8 KiB
+                // SWIZZLE_128B e4m3 in-place at [cb*8 KiB, (cb+1)*8 KiB); NamedBarrier(64)
+                // separates the read from the in-place overwrite and orders async-proxy fences
+                // before warp 10 issues each block's TMA store.
+                static_assert(D_V == 512 && B_EPI_SB == 256 && B_EPI == 64 && B_H == 64, "fp8 epilogue dim map");
+                const int head = threadIdx.x - 10*32;
+                const uint64_t o_fp8_desc = reinterpret_cast<uint64_t>(&tma_params.tensor_map_o_fp8);
+                auto issue_o_fp8_tma = [&](int cb_idx, uint8_t* stage_ptr, int s_q_idx) {
+                    if (warp_idx == 10 && elect_one_sync()) {
+                        asm volatile(
+                            "cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [%0, {%2, %3}], [%1];"
+                            :: "l"(o_fp8_desc), "r"(cute::cast_smem_ptr_to_uint(stage_ptr + cb_idx*(B_H*128))),
+                               "r"(cb_idx*128), "r"(s_q_idx*B_H) : "memory");
+                    }
+                };
+                run_outer_loop([&](const OuterloopArgs &args) {
+                    // Wait for the previous row's TMA stores to finish reading qko_slots[o_slot_idx]
+                    // before releasing WG1's k=2 KV load into that slot (same protocol as bf16).
+                    if (warp_idx == 10) {
+                        cute::tma_store_wait<0>();
+                    }
+                    NamedBarrier::arrive_and_wait(64, NamedBarriers::w10_11_sync);
+                    plan.bar_o_write_back_done.arrive();
+
+                    // Pull the row's 256 B (cos, sin) table into L1 while the attention loop runs.
+                    const float2* rope_cs = reinterpret_cast<const float2*>(params.rope_freqs)
+                                            + __ldg(params.rope_pos + args.s_q_idx) * 32;
+                    if (warp_idx == 10 && lane_idx < 2) {
+                        asm volatile("prefetch.global.L1 [%0];" :: "l"(rope_cs + lane_idx*16));
+                    }
+
+                    rs = rs.offset_by(args.num_k_blocks);
+                    auto [o_slot_idx, __] = rs.offset_by(+2).get<NUM_BUFS>();
+                    uint8_t* stage = reinterpret_cast<uint8_t*>(plan.u.qko_slots[o_slot_idx].data());
+
+                    plan.bar_o_fp8_staged.wait(args.outer_loop_phase);
+
+                    uint32_t sf_word = 0;
+                    CUTE_UNROLL
+                    for (int cb = 0; cb < 4; ++cb) {
+                        alignas(16) uint32_t p[B_EPI];      // the block's 128 values as bf16x2
+                        uint32_t amax2 = 0;                 // |max| per bf16 lane (sign bits are junk)
+                        const uint8_t* src_blk = stage + cb*(B_H*256) + head*256;
+                        CUTE_UNROLL
+                        for (int qc = 0; qc < 16; ++qc) {
+                            alignas(16) uint32_t u[4];
+                            *reinterpret_cast<__int128_t*>(u) = ku::ld_shared(src_blk + ((qc ^ (head & 7)) << 4));
+                            CUTE_UNROLL
+                            for (int j = 0; j < 4; ++j) {
+                                uint32_t val = u[j];
+                                if (cb == 3 && qc >= 8) {   // dims 448..511: inverse RoPE
+                                    const int ri = (qc - 8)*4 + j;
+                                    nv_bfloat162 bv = *reinterpret_cast<nv_bfloat162*>(&val);
+                                    const float2 x = __bfloat1622float2(bv);
+                                    const float2 f = __ldg(rope_cs + ri);
+                                    const float sn = -f.y;  // inverse: conjugate
+                                    bv = __float22bfloat162_rn(make_float2(
+                                        __fmaf_rn(x.x, f.x, -__fmul_rn(x.y, sn)),
+                                        __fmaf_rn(x.y, f.x, __fmul_rn(x.x, sn))));
+                                    val = *reinterpret_cast<uint32_t*>(&bv);
+                                }
+                                p[qc*4 + j] = val;
+                                asm("max.xorsign.abs.bf16x2 %0, %0, %1;" : "+r"(amax2) : "r"(val));
+                            }
+                        }
+                        // Both warps finished reading bf16 block cb and fenced block cb-1's e4m3 writes.
+                        NamedBarrier::arrive_and_wait(64, NamedBarriers::w10_11_sync);
+                        if (cb > 0) {
+                            issue_o_fp8_tma(cb - 1, stage, args.s_q_idx);
+                        }
+                        // a bf16's fp32 value is its bits << 16
+                        const float amax = fmaxf(__uint_as_float((amax2 & 0x7fffu) << 16),
+                                                 __uint_as_float(amax2 & 0x7fff0000u));
+                        const uint32_t bits = __float_as_uint(fmaxf(amax, 1e-4f) * (1.0f / 448.0f));
+                        const int e = int((bits >> 23) & 0xFF) - 127 + ((bits & 0x7FFFFF) != 0);
+                        const float inv = __uint_as_float(uint32_t(127 - e) << 23);    // 2^-e, exact
+                        const float2 inv2 = make_float2(inv, inv);
+                        uint8_t* dst_blk = stage + cb*(B_H*128) + head*128;
+                        CUTE_UNROLL
+                        for (int q = 0; q < 8; ++q) {       // 16-byte piece q = dims 16q .. 16q + 15
+                            alignas(16) uint32_t w[4];
+                            CUTE_UNROLL
+                            for (int j = 0; j < 4; ++j) {
+                                const uint32_t a = p[q*8 + 2*j], b = p[q*8 + 2*j + 1];
+                                // SATFINITE does the reference's clamp to +-448
+                                const uint32_t lo = __nv_cvt_float2_to_fp8x2(ku::float2_mul(
+                                    make_float2(__uint_as_float(a << 16), __uint_as_float(a & 0xffff0000u)), inv2),
+                                    __NV_SATFINITE, __NV_E4M3);
+                                const uint32_t hi = __nv_cvt_float2_to_fp8x2(ku::float2_mul(
+                                    make_float2(__uint_as_float(b << 16), __uint_as_float(b & 0xffff0000u)), inv2),
+                                    __NV_SATFINITE, __NV_E4M3);
+                                w[j] = lo | (hi << 16);
+                            }
+                            // SWIZZLE_128B: 16-byte chunk q of box row `head` sits at chunk q ^ (head % 8)
+                            ku::st_shared(dst_blk + ((q ^ (head & 7)) << 4), *reinterpret_cast<__int128_t*>(w));
+                        }
+                        sf_word |= uint32_t(uint8_t(e + 127)) << (cb * 8);
+                        fence_view_async_shared();
+                    }
+                    NamedBarrier::arrive_and_wait(64, NamedBarriers::w10_11_sync);
+                    issue_o_fp8_tma(3, stage, args.s_q_idx);
+                    if (warp_idx == 10) {
+                        cute::tma_store_arrive();
+                    }
+                    // scale word (head, row) of DeepGEMM's M-major packed store: byte cb
+                    reinterpret_cast<uint32_t*>(params.out_sf)[(int64_t)head*params.sf_ld + args.s_q_idx] = sf_word;
+                    // the store's pad rows s_q .. sf_ld - 1 get zero words, as heads_rope_fp8_dg writes them
+                    if (args.s_q_idx == params.s_q - 1) {
+                        for (int r = params.s_q; r < params.sf_ld; ++r) {
+                            reinterpret_cast<int32_t*>(params.out_sf)[(int64_t)head*params.sf_ld + r] = 0;
+                        }
                     }
                 });
             }

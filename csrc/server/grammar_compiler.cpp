@@ -279,6 +279,7 @@ struct GrammarCompilerService::Impl {
   std::atomic<uint64_t> cache_hits{0}, cache_misses{0}, joined{0};
   std::atomic<uint64_t> refused_run_cost{0}, refused_compile_cost{0}, refused_text_size{0};
   std::atomic<uint64_t> refused_unreadable{0}, refused_by_gate{0}, gate_errors{0};
+  std::atomic<uint64_t> next_job_id{0}; // CompileRequest::job_id, with a gate only
   std::atomic<int> waiting_for_place{0}; // Stats::waiting_for_place
 };
 
@@ -749,7 +750,8 @@ std::shared_ptr<const CompileGate> GrammarCompilerService::gate() const {
 
 std::shared_ptr<tnd::GrammarState> GrammarCompilerService::compile(const GrammarSpec &spec,
                                                                    uint64_t deadline_at_ns, uint64_t owner,
-                                                                   int http_held) {
+                                                                   int http_held, uint64_t req_id,
+                                                                   const tnd_request_ctx *rctx) {
   const std::string key = Impl::key_of(spec);
   while (true) {
     xgrammar::CompiledGrammar compiled{xgrammar::NullObj{}};
@@ -762,7 +764,8 @@ std::shared_ptr<tnd::GrammarState> GrammarCompilerService::compile(const Grammar
       impl_->cache_hits.fetch_add(1, std::memory_order_relaxed);
       return std::make_shared<tnd::GrammarState>(compiled);
     case Impl::Attached::kLeads:
-      return compile_as_leader(spec, deadline_at_ns, owner, http_held, Lead(impl_, std::move(flight)));
+      return compile_as_leader(spec, deadline_at_ns, owner, http_held, Lead(impl_, std::move(flight)),
+                               req_id, rctx);
     case Impl::Attached::kJoined:
       if (auto state = join(*flight, deadline_at_ns, http_held)) return state;
       // The leader gave up for a reason of its own (a full queue, the gate's
@@ -856,7 +859,8 @@ std::shared_ptr<tnd::GrammarState> GrammarCompilerService::join(InFlight &flight
 std::shared_ptr<tnd::GrammarState> GrammarCompilerService::compile_as_leader(const GrammarSpec &spec,
                                                                              uint64_t deadline_at_ns,
                                                                              uint64_t owner, int http_held,
-                                                                             Lead lead) {
+                                                                             Lead lead, uint64_t req_id,
+                                                                             const tnd_request_ctx *rctx) {
   Admission admission;
   try {
     admission = classify(spec); // throws the refusals
@@ -881,6 +885,12 @@ std::shared_ptr<tnd::GrammarState> GrammarCompilerService::compile_as_leader(con
   usage.lane = admission.lane;
   usage.owner = owner;
   usage.cost_units = admission.units;
+  if (gate) {
+    // A job id pairs `admit` with `done` (work_budget.h). Only with a gate: the
+    // path with none pays nothing.
+    usage.job_id = impl_->next_job_id.fetch_add(1, std::memory_order_relaxed) + 1;
+    usage.req_id = req_id;
+  }
   if (gate && gate->admit) {
     CompileVerdict verdict;
     try {
@@ -888,10 +898,25 @@ std::shared_ptr<tnd::GrammarState> GrammarCompilerService::compile_as_leader(con
       request.lane = admission.lane;
       request.owner = owner;
       request.cost_units = admission.units;
+      request.job_id = usage.job_id;
+      request.req_id = req_id;
+      request.rctx = rctx;
+      request.source = static_cast<int>(spec.kind);
+      request.text_bytes = spec.text.size();
+      request.deadline_at_ns = deadline_at_ns;
       verdict = gate->admit(request);
     } catch (...) {
-      // A gate that throws must not stop structured output: the compile is admitted.
       impl_->gate_errors.fetch_add(1, std::memory_order_relaxed);
+      if (gate->fail_closed) {
+        // A budget gate: refused, never compiled unbudgeted. No `done` is owed.
+        impl_->refused_by_gate.fetch_add(1, std::memory_order_relaxed);
+        CompileVerdict refused;
+        refused.action = CompileVerdict::Action::kRefuse;
+        refused.status = 500;
+        refused.reason = "the structured-output constraint was not compiled: the compile budget check failed";
+        throw GrammarCompileRefused(refused);
+      }
+      // A policy gate that throws must not stop structured output: the compile is admitted.
       verdict = CompileVerdict();
     }
     if (verdict.action == CompileVerdict::Action::kRefuse) {
@@ -937,10 +962,17 @@ std::shared_ptr<tnd::GrammarState> GrammarCompilerService::compile_as_leader(con
     std::shared_ptr<tnd::GrammarState> state;
     std::string error; // XGrammar rejected the grammar
   };
-  auto job = std::make_shared<Job>();
-  // The thread owns the place through a shared_ptr: if std::thread throws, the
-  // lambda and the place die here and the queue is as it was.
-  auto held = std::make_shared<CompileLanes::Place>(std::move(place));
+  std::shared_ptr<Job> job;
+  std::shared_ptr<CompileLanes::Place> held;
+  try {
+    job = std::make_shared<Job>();
+    // The thread owns the place through a shared_ptr: if std::thread throws, the
+    // lambda and the place die here and the queue is as it was.
+    held = std::make_shared<CompileLanes::Place>(std::move(place));
+  } catch (...) {
+    report(usage); // admitted: `done` is owed even when no memory is left to run it
+    throw;
+  }
   try {
     // `lead` goes with the thread: when std::thread throws, it dies with the
     // lambda and the joiners start over.

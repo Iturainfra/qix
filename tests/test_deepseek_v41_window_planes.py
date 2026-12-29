@@ -239,6 +239,10 @@ class ServeModel(unittest.TestCase):
             self.model.set_window_planes(8)
 
     def test_the_loader_reads_the_plane_count(self):
+        try:
+            import transformers  # noqa: F401
+        except ImportError:
+            self.skipTest("transformers not installed")
         from test_deepseek_v41_serve_wiring import _tiny, _write_checkpoint
         from test_deepseek_v41_weights import SyntheticCheckpoint
         from tnd.model_loader import load_model

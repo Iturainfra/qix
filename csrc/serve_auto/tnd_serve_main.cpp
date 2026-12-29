@@ -39,9 +39,10 @@
 // Env: TND_SERVE_INVOKED_AS (the command name `--help` prints; the qix-serve alias sets it),
 // TND_SERVE_RANK_CMD (rank command, default `tnd-serve-launch --`),
 // TND_NODE_ROUTER, TND_SERVE_LOG_DIR (default /var/log/tnd, else /tmp),
-// TND_SERVE_RANK_PORT (default --port + 10000), TND_SERVE_MASTER_PORT (default
-// $MASTER_PORT, else 29500), TND_ROUTE_KEY (ep and replicas router: session, the
-// default, load or pending).
+// TND_SERVE_RANK_PORT (default --port + 10000, or --port - 10000 when that is past
+// 65535), TND_SERVE_MASTER_PORT (default $MASTER_PORT, else 29500; launch.h,
+// plan_ports), TND_ROUTE_KEY (ep and replicas router: session, the default, load or
+// pending).
 //
 // Exit codes: the rank's own when one process is exec'd; 0 clean stop; 2 bad
 // arguments, a refused plan or too few GPUs; 3 nothing started; 9 a process
@@ -61,6 +62,8 @@
 #include <sstream>
 #include <vector>
 
+#include <nlohmann/json.hpp>
+
 #include "csrc/distributed/fd_limit.h"
 #include "csrc/distributed/node_router_fds.h"
 #include "csrc/plugin_host/plugin_host.h"
@@ -69,6 +72,7 @@
 #include "csrc/serve_auto/node_probe.h"
 #include "csrc/serve_auto/proc.h"
 #include "csrc/serve_auto/qix_settings.h"
+#include "csrc/server/static_key_rules.h"
 #include "csrc/serve_auto/serving_profile.h"
 
 #ifdef __APPLE__
@@ -180,15 +184,15 @@ std::string log_dir() {
   return "/tmp";
 }
 
+// A count flag (--group-size, --groups): a whole number from 1 to 65535.
 int parse_int(const std::string &s, const char *what) {
-  char *end = nullptr;
-  errno = 0;
-  const long v = std::strtol(s.c_str(), &end, 10);
-  if (s.empty() || *end != '\0' || errno != 0 || v < 1 || v > 65535) {
-    say(std::string("FATAL: ") + what + " must be a positive integer (got '" + s + "')");
+  // The digits-only rule and the bounds are parse_port's; only the wording differs.
+  const std::optional<int> v = parse_port(s);
+  if (!v) {
+    say(std::string("FATAL: ") + what + " must be a whole number from 1 to 65535 (got '" + s + "')");
     std::exit(kExitBadArgs);
   }
-  return static_cast<int>(v);
+  return *v;
 }
 
 std::string join(const std::vector<std::string> &v) {
@@ -311,6 +315,17 @@ int main(int argc, char **argv) {
     }
     for (const auto &line : qix_settings_lines(qs, getenv_fn)) say(line);
     fwd = qs.argv;
+    // --api-key (static_key.h): off every child's command line, into the environment every
+    // process started here inherits (the rank, each rank of a group, the router). The flag on
+    // this process's own command line is still visible in `ps`; QIX_API_KEY is the safer way.
+    if (!qs.api_key.empty()) {
+      const std::string why = tnd::server::static_key_problem(qs.api_key);
+      if (!why.empty()) {
+        say("FATAL: --api-key / QIX_API_KEY " + why);
+        return kExitBadArgs;
+      }
+      ::setenv(tnd::server::kApiKeyEnv, qs.api_key.c_str(), 1);
+    }
     // The offline switch (model_config.h), after QIX_ARGS is merged so `--offline` there counts,
     // and before the first config read below. Off, this prints nothing and sets nothing.
     if (apply_offline_flag(fwd))
@@ -349,6 +364,29 @@ int main(int argc, char **argv) {
   std::map<std::string, std::string> plugin_env = settings_env;
   {
     char why[1024];
+    // The launcher's facts for the start-up report (posture.h), before the
+    // load, so a plugin's ready gate judges them at the end of it. Read from the
+    // forwarded flags only; each rank deposits its own from its parsed arguments.
+    // With no config this builds one small string and calls no plugin.
+    if (tnd_ph_config_path(plugin_config.empty() ? nullptr : plugin_config.c_str()) != nullptr) {
+      nlohmann::json flags = {
+          {"offline_flag", has_flag(fwd, "--offline")},
+          {"trust_remote_code", has_flag(fwd, "--trust-remote-code")},
+          {"sleep_remote", has_flag(fwd, "--sleep-remote")},
+      };
+      const char *pickle = std::getenv("TND_ALLOW_PICKLE_WEIGHTS");
+      // The same rule as tnd.load_policy.pickle_allowed, which the rank applies:
+      // surrounding whitespace stripped, then one of 1/true/yes/on, any case. A change
+      // to one copy must change the other, or the launcher and the rank report
+      // different facts.
+      std::string p = pickle ? std::string(pickle) : std::string();
+      const char *kSpace = " \t\n\r\f\v";
+      const size_t first = p.find_first_not_of(kSpace);
+      p = first == std::string::npos ? std::string() : p.substr(first, p.find_last_not_of(kSpace) - first + 1);
+      std::transform(p.begin(), p.end(), p.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+      flags["pickle_weights"] = (p == "1" || p == "true" || p == "yes" || p == "on") ? "allowed" : "refused";
+      tnd_ph_posture_fact("flags", flags.dump().c_str());
+    }
     const int rc = tnd_ph_load(TND_PH_ROLE_LAUNCHER, plugin_config.empty() ? nullptr : plugin_config.c_str(),
                                why, sizeof why);
     const size_t need = tnd_ph_table(nullptr, 0);
@@ -550,18 +588,48 @@ int main(int argc, char **argv) {
   spec.group_size = plan.group_size;
   spec.groups = plan.groups;
   spec.host = flag_value(fwd, "--host").value_or("127.0.0.1");
-  spec.port = parse_int(flag_value(fwd, "--port").value_or("8000"), "--port");
-  spec.serve_args = with_plan_args(strip_bind_flags(fwd), plan.args, &overrides);
+  {
+    const std::string port = flag_value(fwd, "--port").value_or("8000");
+    const std::optional<int> v = parse_port(port);
+    if (!v) {
+      say("FATAL: --port must be a port number from 1 to 65535 (got '" + port + "')");
+      return kExitBadArgs;
+    }
+    spec.port = *v;
+  }
+  spec.ssl_certfile = flag_value(fwd, "--ssl-certfile").value_or("");
+  spec.ssl_keyfile = flag_value(fwd, "--ssl-keyfile").value_or("");
+  if (spec.ssl_certfile.empty() != spec.ssl_keyfile.empty()) {
+    say("FATAL: --ssl-certfile and --ssl-keyfile go together; only one was given");
+    return kExitBadArgs;
+  }
+  spec.serve_args = with_plan_args(strip_tls_flags(strip_bind_flags(fwd)), plan.args, &overrides);
   for (const auto &o : overrides) say("auto-config: override " + o);
   spec.rank_cmd = rank_cmd;
   spec.router = find_router(self);
   spec.log_dir = log_dir();
-  spec.rank_port = parse_int(env_or("TND_SERVE_RANK_PORT", std::to_string(spec.port + 10000)),
-                             "TND_SERVE_RANK_PORT");
-  spec.master_port = parse_int(env_or("TND_SERVE_MASTER_PORT", env_or("MASTER_PORT", "29500")),
-                               "TND_SERVE_MASTER_PORT");
   spec.gpu_ids = visible_gpu_ids(assume_node.empty() ? std::getenv("CUDA_VISIBLE_DEVICES") : nullptr,
                                  machine ? static_cast<int>(machine->size()) : 0);
+  // Too few GPUs is the first thing to say: no port variable fixes it.
+  if (const std::string e = gpu_count_error(spec); !e.empty()) {
+    say("FATAL: " + e);
+    return kExitBadArgs;
+  }
+  {
+    // The rank and rendezvous ports (launch.h, "The ports of a group launch"). A variable the
+    // operator set is checked and kept; a port nobody set is chosen inside 1 to 65535.
+    const std::string master_name = env_or("TND_SERVE_MASTER_PORT").empty() && !env_or("MASTER_PORT").empty()
+                                        ? "MASTER_PORT"
+                                        : "TND_SERVE_MASTER_PORT";
+    const PortPlan ports = plan_ports(spec, env_or("TND_SERVE_RANK_PORT"), env_or(master_name.c_str()), master_name);
+    if (!ports.error.empty()) {
+      say("FATAL: " + ports.error);
+      return kExitBadArgs;
+    }
+    for (const auto &n : ports.notes) say("auto-config: " + n);
+    spec.rank_port = ports.rank_port;
+    spec.master_port = ports.master_port;
+  }
   spec.env = plan.env;
   spec.env.insert(plugin_env.begin(), plugin_env.end());
   spec.env["TND_AUTOCONFIG_ARGS"] = added_plan_arg_names(strip_bind_flags(fwd), plan.args);

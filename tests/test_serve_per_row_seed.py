@@ -450,7 +450,9 @@ def test_a_fully_seeded_batch_pays_for_no_second_draw():
     """
     import inspect
 
-    src = _strip_comments(inspect.getsource(Sampler.sample))
+    # The draw moved from `Sampler.sample` to `Sampler._draw`; `sample` calls it
+    # on every row at once or per row chunk.
+    src = _strip_comments(inspect.getsource(Sampler._draw))
     body = src.split("if seeds is not None and positions is not None:")[1]
     guarded = body.split("if seed_mask is not None:")
     assert len(guarded) == 2, "the second draw is not behind a mixed-batch guard"

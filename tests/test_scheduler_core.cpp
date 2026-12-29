@@ -90,6 +90,45 @@ TEST_F(SchedulerCoreTest, SeqLimitEnforced) {
   EXPECT_LE(result.num_scheduled, max_seqs_);
 }
 
+TEST_F(SchedulerCoreTest, TheOomRowCapBoundsAStepAndEveryRunningRequestStillAdvances) {
+  //. Six requests decode. After an out-of-memory the serve loop caps
+  // a step at 4 rows: no step may carry more, no request is admitted past the
+  // cap, and the rows a step did not reach go first on the next one.
+  for (int i = 0; i < 6; ++i)
+    addSimpleRequest(i + 1, 8, /*max_output=*/100);
+  auto fold = [&](const ScheduleResult &r) {
+    std::vector<uint64_t> ids(r.req_ids.begin(), r.req_ids.begin() + r.num_scheduled);
+    std::vector<int32_t> tok(ids.size(), 7);
+    auto fin = std::make_unique<bool[]>(ids.size() + 1);
+    std::fill(fin.get(), fin.get() + ids.size(), false);
+    ModelOutput out{static_cast<int32_t>(ids.size()), ids.data(), nullptr, tok.data(), fin.get()};
+    scheduler_->update_from_output(out);
+    return ids;
+  };
+  EXPECT_EQ(scheduler_->oom_row_cap(), 0);
+  EXPECT_EQ(fold(scheduler_->schedule()).size(), 6u);   // no cap: all six prompts
+  EXPECT_EQ(fold(scheduler_->schedule()).size(), 6u);   // and all six decode rows
+
+  scheduler_->set_oom_row_cap(4);
+  addSimpleRequest(7, 8, 100);                          // arrives while the cap is binding
+  std::map<uint64_t, int> steps_run;
+  for (int step = 0; step < 6; ++step) {
+    const auto ids = fold(scheduler_->schedule());
+    EXPECT_EQ(ids.size(), 4u) << "step " << step;
+    for (uint64_t id : ids)
+      ++steps_run[id];
+  }
+  // 24 rows over six requests: four steps each. None waited behind the others.
+  for (uint64_t id = 1; id <= 6; ++id)
+    EXPECT_EQ(steps_run[id], 4) << "request " << id;
+  EXPECT_EQ(steps_run.count(7), 0u) << "six rows run and the cap is four: nothing is admitted";
+  EXPECT_EQ(scheduler_->num_waiting(), 1);
+
+  // The cap lifts: the next step carries every running row and admits the waiting one.
+  scheduler_->set_oom_row_cap(0);
+  EXPECT_EQ(fold(scheduler_->schedule()).size(), 7u);
+}
+
 TEST_F(SchedulerCoreTest, UpdateFromOutput) {
   addSimpleRequest(1, 16, 10);
 
@@ -195,6 +234,62 @@ TEST_F(SchedulerCoreTest, Preemption) {
   // Two requests of 64 tokens = 8 blocks needed
   // Should schedule at least the first
   EXPECT_GE(result.num_scheduled, 1);
+}
+
+// the tenant given to add_request names the KV namespace of the
+// request's slot, and a preempted request keeps it when it is placed again.
+// Two requests of tenants 3 and 5 share 8 blocks, so one is preempted and its
+// blocks change owner. With KV tracking on, every listed hand-over is for
+// tenant 3 or 5, never the unnamed namespace 0, and blocks do cross from one
+// tenant to the other. With tracking off the schedule is the same, step by step.
+TEST(SchedulerTenant, NamesTheKvNamespaceAndSurvivesPreemption) {
+  struct Run {
+    std::vector<std::vector<uint64_t>> steps; // the request ids of each step
+    std::set<uint64_t> new_ns;                // namespaces blocks were handed to
+    int crossings = 0;                        // entries whose old and new differ
+    bool preempted = false;
+  };
+  auto run = [](bool track) {
+    Run r;
+    BlockManager mgr(8, 16, 256, /*enable_caching=*/false);
+    if (track) mgr.enable_kv_sec();
+    SchedulerCore sched(mgr, /*max_batched=*/256, /*max_seqs=*/8,
+                        /*block_size=*/16, /*enable_caching=*/false);
+    std::vector<int32_t> prompt(48, 1);
+    const uint64_t tenant[] = {3, 5};
+    for (uint64_t id = 1; id <= 2; ++id)
+      sched.add_request(id, prompt.data(), 48, /*max_output=*/32, TaskType::GENERATE,
+                        nullptr, 0, 0, 0, 0, 0, 0, false, tenant[id - 1]);
+    EXPECT_EQ(sched.request_tenant(1), 3u);
+    EXPECT_EQ(sched.request_tenant(2), 5u);
+    EXPECT_EQ(sched.request_tenant(99), 0u);
+    for (int step = 0; step < 512; ++step) {
+      const auto &s = sched.schedule();
+      if (s.num_scheduled == 0) break;
+      r.preempted = r.preempted || s.num_preempted > 0;
+      r.steps.emplace_back(s.req_ids.begin(), s.req_ids.begin() + s.num_scheduled);
+      const auto &k = sched.kv_reassign();
+      for (size_t i = 0; i < k.ids.size(); ++i) {
+        r.new_ns.insert(k.new_ns[i]);
+        if (k.old_ns[i] != k.new_ns[i]) ++r.crossings;
+      }
+      std::vector<uint64_t> ids(s.req_ids.begin(), s.req_ids.begin() + s.num_scheduled);
+      std::vector<int32_t> toks(ids.size(), 7);
+      auto fin = std::make_unique<bool[]>(ids.size());
+      for (size_t i = 0; i < ids.size(); ++i) fin[i] = false;
+      sched.update_from_output(ModelOutput{static_cast<int32_t>(ids.size()), ids.data(),
+                                           nullptr, toks.data(), fin.get()});
+    }
+    return r;
+  };
+  const Run on = run(true);
+  const Run off = run(false);
+  ASSERT_TRUE(on.preempted) << "8 blocks must force a preemption";
+  EXPECT_EQ(on.new_ns, (std::set<uint64_t>{3, 5}))
+      << "a block was handed to a request whose slot had no tenant";
+  EXPECT_GT(on.crossings, 0) << "no block changed tenant";
+  EXPECT_TRUE(off.new_ns.empty());
+  EXPECT_EQ(on.steps, off.steps) << "KV tracking changed the schedule";
 }
 
 TEST_F(SchedulerCoreTest, ChunkedPrefill) {

@@ -57,6 +57,27 @@ class FusedIndexScore(unittest.TestCase):
     def test_chunk_at_60k(self):
         self._case(2048, 15000)
 
+    def test_rows_times_entries_past_2_to_the_31(self):
+        """A 4,096-row slice over 524,800 entries: 2.15e9 scores, so the last rows' offsets
+        do not fit 32 bits. Each end of the output must equal the same rows scored alone.
+        Before the 64-bit row offset this was a CUDA illegal memory access (2026-12-27)."""
+        from tnd.kernels.v4_index_score import index_score_fused
+        B, Kc, H, D = 4096, 524_800, 32, 128
+        self.assertGreater(B * Kc, 2 ** 31)
+        need = B * Kc * 2 + (3 << 30)                       # the bf16 output and room to work
+        if torch.cuda.mem_get_info()[0] < need:
+            self.skipTest(f"needs {need / 2 ** 30:.0f} GiB of free GPU memory")
+        torch.manual_seed(3)
+        q = (torch.randn(B, H, D, device="cuda") * 0.5).to(torch.bfloat16)
+        keys = (torch.randn(Kc, D, device="cuda") * 0.5).to(torch.bfloat16)
+        hw = torch.rand(B, H, device="cuda") - 0.3
+        got = index_score_fused(q, keys, hw, round_bf16=True)
+        torch.cuda.synchronize()
+        self.assertEqual(tuple(got.shape), (B, Kc))
+        for rows in (slice(0, 64), slice(B // 2, B // 2 + 64), slice(B - 64, B)):
+            alone = index_score_fused(q[rows], keys, hw[rows], round_bf16=True)
+            self.assertTrue(torch.equal(got[rows], alone), f"rows {rows} differ from the same rows alone")
+
     def test_matches_select_blocks_shared_keys(self):
         from tnd.kernels.v4_index_score import index_score_fused
         torch.manual_seed(3)

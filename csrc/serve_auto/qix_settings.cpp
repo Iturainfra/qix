@@ -1,4 +1,5 @@
 #include "csrc/serve_auto/qix_settings.h"
+#include "csrc/server/static_key_rules.h"
 
 #include <pwd.h>
 #include <unistd.h>
@@ -122,6 +123,20 @@ std::string default_qix_cache_dir(const std::function<const char *(const char *)
   return home + "/.cache/qix";
 }
 
+std::string join_hiding_api_key(const std::vector<std::string> &argv) {
+  std::string out;
+  for (size_t i = 0; i < argv.size(); ++i) {
+    std::string t = argv[i];
+    if (t.rfind("--api-key=", 0) == 0) t = "--api-key=<set>";
+    out += (out.empty() ? "" : " ") + t;
+    if (argv[i] == "--api-key" && i + 1 < argv.size()) {
+      out += " <set>";
+      ++i;
+    }
+  }
+  return out;
+}
+
 QixSettings resolve_qix_settings(const std::vector<std::string> &argv,
                                  const std::function<const char *(const char *)> &getenv_fn) {
   QixSettings r;
@@ -134,6 +149,15 @@ QixSettings resolve_qix_settings(const std::vector<std::string> &argv,
       return r;
     }
     extra = *split;
+  }
+  // A shortened secret-bearing flag (`--api SECRET`) would reach tnd.serve's argparse as the full
+  // flag while every stripper below misses it: refused (static_key_rules.h).
+  const std::vector<std::string> &extra_c = extra;
+  for (const std::vector<std::string> *v : {&extra_c, &argv}) {
+    if (const std::string ab = tnd::server::abbreviated_guarded_flag(*v); !ab.empty()) {
+      r.error = tnd::server::abbreviated_guarded_flag_problem(ab);
+      return r;
+    }
   }
   // QIX_ARGS first, then the command line: argparse keeps the last occurrence, so the command line wins.
   std::vector<std::string> combined = extra;
@@ -176,11 +200,37 @@ QixSettings resolve_qix_settings(const std::vector<std::string> &argv,
   // Every process started gets the resolved directory, so a rank that resolves again agrees.
   r.env["QIX_CACHE_DIR"] = r.cache_dir;
 
+  // The API key: a flag wins, then QIX_ARGS, then QIX_API_KEY. Its row says only whether it is
+  // set; the value goes to r.api_key and never into argv, the table or a log line.
+  {
+    QixSetting key{"api-key", "", "default"};
+    if (const auto v = last_value(argv, "--api-key")) {
+      r.api_key = *v;
+      key.source = "flag";
+    } else if (const auto w = last_value(extra, "--api-key")) {
+      r.api_key = *w;
+      key.source = "env QIX_ARGS";
+    } else if (const char *e = getenv_fn(tnd::server::kApiKeyEnv); e != nullptr) {
+      if (*e == '\0') {
+        r.error = tnd::server::kApiKeyEnvEmpty;
+        return r;
+      }
+      r.api_key = e;
+      key.source = "env QIX_API_KEY";
+    }
+    if (key.source != "default" && r.api_key.empty()) {
+      r.error = "--api-key is empty: give a key, or leave the flag out to serve with no key";
+      return r;
+    }
+    if (!r.api_key.empty()) key.value = "set (value not printed)";
+    r.table.push_back(key);
+  }
+
   r.table.push_back(extra.empty() ? QixSetting{"extra args", "", "default"}
-                                  : QixSetting{"extra args", join(extra), "env QIX_ARGS"});
+                                  : QixSetting{"extra args", join_hiding_api_key(extra), "env QIX_ARGS"});
 
   r.argv = from_vars;
-  const auto rest = without(combined, "--cache-dir");
+  const auto rest = without(without(combined, "--cache-dir"), "--api-key");
   r.argv.insert(r.argv.end(), rest.begin(), rest.end());
   return r;
 }

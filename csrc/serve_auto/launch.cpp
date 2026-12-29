@@ -1,12 +1,15 @@
 #include "csrc/serve_auto/launch.h"
 
+#include <arpa/inet.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -203,6 +206,20 @@ std::vector<std::string> strip_bind_flags(const std::vector<std::string> &argv) 
   return out;
 }
 
+std::vector<std::string> strip_tls_flags(const std::vector<std::string> &argv) {
+  std::vector<std::string> out;
+  for (size_t i = 0; i < argv.size(); ++i) {
+    const auto &t = argv[i];
+    if (t == "--ssl-certfile" || t == "--ssl-keyfile") {
+      ++i;
+      continue;
+    }
+    if (t.rfind("--ssl-certfile=", 0) == 0 || t.rfind("--ssl-keyfile=", 0) == 0) continue;
+    out.push_back(t);
+  }
+  return out;
+}
+
 std::vector<std::string> with_plan_args(const std::vector<std::string> &argv,
                                         const std::map<std::string, std::string> &plan_args,
                                         std::vector<std::string> *overrides) {
@@ -236,6 +253,298 @@ std::string added_plan_arg_names(const std::vector<std::string> &argv,
 }
 
 bool needs_router(const GroupSpec &s) { return s.layout != "tp" || s.groups > 1; }
+
+std::optional<int> parse_port(const std::string &s) {
+  size_t i = 0;
+  while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+  if (i < s.size() && s[i] == '+') ++i;
+  if (i == s.size()) return std::nullopt;
+  int v = 0;
+  for (; i < s.size(); ++i) {
+    const unsigned char c = static_cast<unsigned char>(s[i]);
+    if (c < '0' || c > '9') return std::nullopt;
+    v = v * 10 + (c - '0');
+    if (v > kMaxPort) return std::nullopt;
+  }
+  if (v < 1) return std::nullopt;
+  return v;
+}
+
+RendezvousOffsets bound_rendezvous_offsets(const std::string &layout) {
+  if (layout == "ep") return {1, 3};  // NCCL bootstrap, convoy, all-to-all
+  if (layout == "tp") return {3, 4};  // NCCL bootstrap, batch channel
+  return {1, 0};                      // replicas: a copy has no EP or TP world
+}
+
+long long rank_process_count(const GroupSpec &s) {
+  return static_cast<long long>(s.group_size) * (s.layout == "replicas" ? 1 : s.groups);
+}
+
+long long rendezvous_family_count(const GroupSpec &s) {
+  return s.layout == "replicas" ? rank_process_count(s) : s.groups;
+}
+
+std::string gpu_count_error(const GroupSpec &s) {
+  const long long total = rank_process_count(s);
+  if (static_cast<long long>(s.gpu_ids.size()) >= total) return "";
+  return "the plan needs " + std::to_string(total) + " GPU(s); " + std::to_string(s.gpu_ids.size()) + " visible";
+}
+
+bool public_port_is_on_loopback(const std::string &host) {
+  in_addr v4{};
+  if (::inet_pton(AF_INET, host.c_str(), &v4) == 1) {
+    const uint32_t a = ntohl(v4.s_addr);
+    return a == 0 || (a >> 24) == 127;  // 0.0.0.0 or 127.x.x.x
+  }
+  in6_addr v6{};
+  if (::inet_pton(AF_INET6, host.c_str(), &v6) == 1)
+    return IN6_IS_ADDR_UNSPECIFIED(&v6) || IN6_IS_ADDR_LOOPBACK(&v6) || IN6_IS_ADDR_V4MAPPED(&v6);
+  return true;  // a name: it may resolve to loopback
+}
+
+namespace {
+
+using Ranges = std::vector<PortRange>;
+
+// Every rank port, bound or not: what a chosen rank_port must keep inside 1024 to 65535.
+PortRange rank_range_at(const GroupSpec &s, long long first) {
+  return {first, first + std::max(1LL, rank_process_count(s)) - 1};
+}
+
+// first to the last rank port a process binds: what an operator's rank_port must keep in range.
+PortRange bound_rank_range_at(const GroupSpec &s, long long first) {
+  if (s.layout != "tp") return rank_range_at(s, first);
+  return {first, first + static_cast<long long>(std::max(1, s.groups) - 1) * s.group_size};
+}
+
+long long last_family_at(const GroupSpec &s, long long first) {
+  return first + kRendezvousStride * (std::max(1LL, rendezvous_family_count(s)) - 1);
+}
+
+// +0 to +4 of every family: what a chosen master_port must keep inside 1024 to 65535.
+PortRange rendezvous_range_at(const GroupSpec &s, long long first) {
+  return {first, last_family_at(s, first) + kRendezvousLastOffset};
+}
+
+// The first MASTER_PORT to the last bound port: what an operator's master_port must keep in range.
+PortRange bound_rendezvous_range_at(const GroupSpec &s, long long first) {
+  const RendezvousOffsets o = bound_rendezvous_offsets(s.layout);
+  return {first, last_family_at(s, first) + (o.any() ? o.last : 0)};
+}
+
+Ranges bound_rank_ports_at(const GroupSpec &s, long long first) {
+  if (s.layout != "tp") return {rank_range_at(s, first)};
+  Ranges out;  // rank 0 of each group; one group: rank 0 binds --port instead
+  if (s.groups > 1)
+    for (long long g = 0; g < s.groups; ++g) out.push_back({first + g * s.group_size, first + g * s.group_size});
+  return out;
+}
+
+// Offsets `o` of every family from `first`.
+Ranges family_ports_at(const GroupSpec &s, long long first, const RendezvousOffsets &o) {
+  Ranges out;
+  if (!o.any()) return out;
+  for (long long k = 0; k < std::max(1LL, rendezvous_family_count(s)); ++k)
+    out.push_back({first + kRendezvousStride * k + o.first, first + kRendezvousStride * k + o.last});
+  return out;
+}
+
+// What the layout binds, and the wider +1 to +4 a chosen port keeps clear of.
+Ranges rendezvous_families_at(const GroupSpec &s, long long first) {
+  return family_ports_at(s, first, bound_rendezvous_offsets(s.layout));
+}
+Ranges rendezvous_clearance_at(const GroupSpec &s, long long first) {
+  return family_ports_at(s, first, {1, kRendezvousLastOffset});
+}
+
+// The lowest port both sets hold, or nullopt.
+std::optional<long long> shared_port(const Ranges &a, const Ranges &b) {
+  std::optional<long long> out;
+  for (const auto &x : a)
+    for (const auto &y : b)
+      if (x.overlaps(y)) {
+        const long long p = std::max(x.first, y.first);
+        if (!out || p < *out) out = p;
+      }
+  return out;
+}
+
+std::string span(const PortRange &r) {
+  return r.first == r.last ? std::to_string(r.first)
+                           : std::to_string(r.first) + " to " + std::to_string(r.last);
+}
+
+std::string count_of(long long n, const char *one, const char *many) {
+  return std::to_string(n) + " " + (n == 1 ? one : many);
+}
+
+}  // namespace
+
+PortRange rank_port_range(const GroupSpec &s) { return bound_rank_range_at(s, s.rank_port); }
+PortRange rendezvous_port_range(const GroupSpec &s) { return bound_rendezvous_range_at(s, s.master_port); }
+std::vector<PortRange> bound_rank_ports(const GroupSpec &s) { return bound_rank_ports_at(s, s.rank_port); }
+std::vector<PortRange> rendezvous_families(const GroupSpec &s) { return rendezvous_families_at(s, s.master_port); }
+
+std::string port_range_error(const GroupSpec &s) {
+  if (s.port < 1 || s.port > kMaxPort)
+    return "--port must be a port number from 1 to 65535 (got " + std::to_string(s.port) + ")";
+  const PortRange ranks = rank_port_range(s), families = rendezvous_port_range(s);
+  const auto at_most = [](const PortRange &r) {
+    const long long top = kMaxPort - (r.last - r.first);
+    return top >= 1 ? "at most " + std::to_string(top) : std::string("a value that fits (there is none for this many)");
+  };
+  if (ranks.first < 1 || ranks.last > kMaxPort)
+    return "the rank ports " + span(ranks) + " (from " + std::to_string(s.rank_port) +
+           ") are not all port numbers from 1 to 65535; set "
+           "TND_SERVE_RANK_PORT to " + at_most(ranks);
+  if (families.first < 1 || families.last > kMaxPort)
+    return "the rendezvous ports " + span(families) + " (" +
+           count_of(rendezvous_family_count(s), "family", "families") + " from " + std::to_string(s.master_port) +
+           ") are not all port numbers from 1 to 65535; set TND_SERVE_MASTER_PORT to " + at_most(families);
+  return "";
+}
+
+PortPlan plan_ports(const GroupSpec &s, const std::string &rank_env, const std::string &master_env,
+                    const std::string &master_env_name) {
+  PortPlan out;
+  const std::string kRankVar = "TND_SERVE_RANK_PORT";
+  const long long ranks = std::max(1LL, rank_process_count(s));
+  const long long families = std::max(1LL, rendezvous_family_count(s));
+  const RendezvousOffsets bound = bound_rendezvous_offsets(s.layout);
+  const std::string rank_need = count_of(ranks, "rank port", "rank ports");
+  const std::string family_need =
+      count_of(families, "rendezvous family", "rendezvous families") + " (" + std::to_string(kRendezvousStride) +
+      " apart" + (bound.any() ? ", each listening on +" + std::to_string(bound.first) + " to +" +
+                                    std::to_string(bound.last)
+                              : std::string()) + ")";
+  if (s.port < 1 || s.port > kMaxPort) {
+    out.error = "--port must be a port number from 1 to 65535 (got " + std::to_string(s.port) + ")";
+    return out;
+  }
+  // More processes than there are ports: no value of either variable can help.
+  if (bound_rank_range_at(s, 1).last > kMaxPort || bound_rendezvous_range_at(s, 1).last > kMaxPort) {
+    out.error = rank_need + " and " + family_need + " do not fit in the port numbers 1 to 65535; lower "
+                "--group-size or --groups";
+    return out;
+  }
+  // --port takes a port from the ranks only when it is bound on loopback too.
+  const Ranges pub = public_port_is_on_loopback(s.host) ? Ranges{{s.port, s.port}} : Ranges{};
+  const std::string port_text = "--port " + std::to_string(s.port);
+
+  // What the operator set: checked, never changed.
+  std::optional<long long> rank_first, master_first;
+  if (!rank_env.empty()) {
+    const auto v = parse_port(rank_env);
+    if (!v) {
+      out.error = kRankVar + " must be a port number from 1 to 65535 (got '" + rank_env + "')";
+      return out;
+    }
+    const PortRange r = bound_rank_range_at(s, *v);
+    if (r.last > kMaxPort) {
+      out.error = kRankVar + "=" + rank_env + " leaves no room for " + rank_need + " (" + span(r) +
+                  "); the valid range is 1 to " + std::to_string(kMaxPort - (r.last - r.first));
+      return out;
+    }
+    if (shared_port(bound_rank_ports_at(s, *v), pub)) {
+      out.error = kRankVar + "=" + rank_env + " puts a rank on " + port_text + " (the rank ports are " + span(r) +
+                  "); set " + kRankVar + " so that it does not, or change --port";
+      return out;
+    }
+    rank_first = *v;
+  }
+  if (!master_env.empty()) {
+    const auto v = parse_port(master_env);
+    if (!v) {
+      out.error = master_env_name + " must be a port number from 1 to 65535 (got '" + master_env + "')";
+      return out;
+    }
+    const PortRange r = bound_rendezvous_range_at(s, *v);
+    const Ranges fam = rendezvous_families_at(s, *v);
+    if (r.last > kMaxPort) {
+      out.error = master_env_name + "=" + master_env + " leaves no room for " + family_need + " (" + span(r) +
+                  "); the valid range is 1 to " + std::to_string(kMaxPort - (r.last - r.first));
+      return out;
+    }
+    if (shared_port(fam, pub)) {
+      out.error = master_env_name + "=" + master_env + " puts a rendezvous port on " + port_text + " (" +
+                  family_need + " from " + master_env + "); set " + master_env_name +
+                  " so that it does not, or change --port";
+      return out;
+    }
+    if (rank_first)
+      if (const auto p = shared_port(fam, bound_rank_ports_at(s, *rank_first))) {
+        out.error = master_env_name + "=" + master_env + " and " + kRankVar + "=" + rank_env + " both use port " +
+                    std::to_string(*p) + " (" + family_need + "; " + rank_need + "); move one of them";
+        return out;
+      }
+    master_first = *v;
+  }
+
+  // A value nobody set: the first candidate whose whole range is unprivileged port numbers and
+  // whose bound ports are clear of `taken`. `clash` gets the first candidate's shared port.
+  const auto choose = [&](const std::vector<long long> &candidates, const Ranges &taken,
+                          const std::function<PortRange(long long)> &range_at,
+                          const std::function<Ranges(long long)> &bound_at,
+                          std::optional<long long> *clash) -> std::optional<long long> {
+    for (size_t i = 0; i < candidates.size(); ++i) {
+      const PortRange r = range_at(candidates[i]);
+      const auto shared = shared_port(bound_at(candidates[i]), taken);
+      if (i == 0) *clash = shared;
+      if (r.first < 1024 || r.last > kMaxPort || shared) continue;
+      return candidates[i];
+    }
+    return std::nullopt;
+  };
+
+  if (!rank_first) {
+    Ranges taken = pub;
+    if (master_first)
+      for (const auto &f : rendezvous_clearance_at(s, *master_first)) taken.push_back(f);
+    const long long standard = static_cast<long long>(s.port) + 10000;
+    std::optional<long long> clash;
+    rank_first = choose({standard, static_cast<long long>(s.port) - 10000, 18000, 28000, 38000, 48000, 58000}, taken,
+                        [&](long long c) { return rank_range_at(s, c); },
+                        [&](long long c) { return bound_rank_ports_at(s, c); }, &clash);
+    if (!rank_first) {
+      out.error = "no room for " + rank_need + " beside " + port_text + "; set " + kRankVar + " to the first of " +
+                  rank_need + " in 1 to 65535, or change --port";
+      return out;
+    }
+    if (*rank_first != standard) {
+      const PortRange want = rank_range_at(s, standard);
+      const std::string why = want.last > kMaxPort
+                                  ? "is past 65535"
+                                  : "would use port " + std::to_string(clash.value_or(standard)) +
+                                        ", a rendezvous port (" + master_env_name + "=" + master_env + ")";
+      out.notes.push_back("rank ports " + span(rank_range_at(s, *rank_first)) + ": " + port_text + " + 10000 (" +
+                          span(want) + ") " + why + "; set " + kRankVar + " to choose them");
+    }
+  }
+  if (!master_first) {
+    Ranges taken = pub;
+    for (const auto &r : bound_rank_ports_at(s, *rank_first)) taken.push_back(r);
+    std::optional<long long> clash;
+    master_first = choose({29500, 39500, 49500, 19500, 9500}, taken,
+                          [&](long long c) { return rendezvous_range_at(s, c); },
+                          [&](long long c) { return rendezvous_clearance_at(s, c); }, &clash);
+    if (!master_first) {
+      out.error = "no room for " + family_need + " beside " + port_text + " and the rank ports " +
+                  span(rank_range_at(s, *rank_first)) + "; set TND_SERVE_MASTER_PORT, or change --port";
+      return out;
+    }
+    if (*master_first != 29500) {
+      const std::string why =
+          clash ? "would use port " + std::to_string(*clash) +
+                      (*clash == s.port ? std::string(", which is --port") : std::string(", a rank port"))
+                : "does not fit below 65535";
+      out.notes.push_back("rendezvous ports from " + std::to_string(*master_first) + ": the default 29500 " + why +
+                          "; set TND_SERVE_MASTER_PORT to choose them");
+    }
+  }
+  out.rank_port = static_cast<int>(*rank_first);
+  out.master_port = static_cast<int>(*master_first);
+  return out;
+}
 
 std::optional<int> operator_tp_group(const std::vector<std::string> &argv,
                                      const std::function<const char *(const char *)> &getenv_fn,
@@ -283,9 +592,9 @@ std::vector<ProcCmd> rank_commands(const GroupSpec &s) {
   if (s.rank_cmd.empty()) throw std::invalid_argument("no rank command");
   const int groups = s.layout == "replicas" ? 1 : s.groups;
   const int total = s.group_size * groups;
-  if (static_cast<int>(s.gpu_ids.size()) < total)
-    throw std::invalid_argument("the plan needs " + std::to_string(total) + " GPU(s); " +
-                                std::to_string(s.gpu_ids.size()) + " visible");
+  if (const std::string e = gpu_count_error(s); !e.empty()) throw std::invalid_argument(e);
+  // A port past 65535 would reach a rank as `--port 66043`.
+  if (const std::string e = port_range_error(s); !e.empty()) throw std::invalid_argument(e);
   // How many TND server processes share this node. An inherited
   // TND_NODE_SERVER_PROCS (the plan env, else tnd-serve's own environment) that
   // is larger wins: an operator who runs two launches on one node exports the
@@ -316,17 +625,21 @@ std::vector<ProcCmd> rank_commands(const GroupSpec &s) {
     for (int r = 0; r < s.group_size; ++r) {
       const int i = g * s.group_size + r;
       ProcCmd c;
-      c.port = s.rank_port + i;
+      // A TP rank past rank 0 serves no HTTP, so its port is only a number on its command line:
+      // capped, so that it is a port number whatever the operator's TND_SERVE_RANK_PORT is.
+      c.port = tp && r != 0 ? std::min(s.rank_port + i, kMaxPort) : s.rank_port + i;
       // One TP group runs without a router: its rank 0 binds the operator's address. Ranks 1..
       // build no HTTP server (python/tnd/_tp_runner.py), so their port is never bound.
       const bool public_rank0 = tp && groups == 1 && r == 0;
       if (public_rank0) c.port = s.port;
-      // Rendezvous family per group (ep, tp) or per copy (replicas). TND binds
-      // MASTER_PORT..+4 even at world size 1, so families are 10 apart.
-      const int family = s.master_port + 10 * (s.layout == "replicas" ? i : g);
+      // Rendezvous family per group (ep, tp) or per copy (replicas), kRendezvousStride apart.
+      // launch.h lists what listens at which offset (bound_rendezvous_offsets).
+      const int family = s.master_port + kRendezvousStride * (s.layout == "replicas" ? i : g);
       c.argv = s.rank_cmd;
       c.argv.insert(c.argv.end(), s.serve_args.begin(), s.serve_args.end());
       c.argv.insert(c.argv.end(), {"--host", public_rank0 ? s.host : "127.0.0.1", "--port", std::to_string(c.port)});
+      if (public_rank0 && !s.ssl_certfile.empty())
+        c.argv.insert(c.argv.end(), {"--ssl-certfile", s.ssl_certfile, "--ssl-keyfile", s.ssl_keyfile});
       c.env = s.env;
       c.env["CUDA_VISIBLE_DEVICES"] = tp ? group_gpus : s.gpu_ids[i];
       c.env["TND_AUTOCONFIG_CHILD"] = "1";
@@ -413,6 +726,8 @@ ProcCmd router_command(const GroupSpec &s, const std::vector<ProcCmd> &ranks) {
   // sees groups of 1; there group_size counts the copies, not ranks that serve
   // in lockstep.
   // TP groups reach the router as one upstream each (their rank 0), so the router sees groups of 1.
+  if (!s.ssl_certfile.empty())
+    c.argv.insert(c.argv.end(), {"--ssl-certfile", s.ssl_certfile, "--ssl-keyfile", s.ssl_keyfile});
   const int lockstep = s.layout == "ep" ? s.group_size : 1;
   if (by_load || s.layout == "ep")
     c.argv.insert(c.argv.end(), {"--group-size", std::to_string(lockstep)});

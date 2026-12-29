@@ -77,6 +77,28 @@ TEST(Schema, FinalChunkHasFinishReasonAndEmptyDelta) {
     EXPECT_TRUE(j["choices"][0]["delta"].empty());
 }
 
+// a streamed /v1/completions chunk is the OpenAI text-completion
+// shape (vLLM CompletionStreamResponse), not the chat delta shape.
+TEST(Schema, TextCompletionChunkIsCompletionsShape) {
+    auto j = text_completion_chunk_json("cmpl-1", "m", " world");
+    EXPECT_EQ(j["object"], "text_completion");
+    EXPECT_EQ(j["id"], "cmpl-1");
+    EXPECT_EQ(j["model"], "m");
+    ASSERT_EQ(j["choices"].size(), 1u);
+    const auto& c = j["choices"][0];
+    EXPECT_EQ(c["index"], 0);
+    EXPECT_EQ(c["text"], " world");
+    EXPECT_TRUE(c["logprobs"].is_null());
+    EXPECT_TRUE(c["finish_reason"].is_null());
+    EXPECT_FALSE(c.contains("delta"));
+
+    auto fin = text_completion_chunk_json("cmpl-1", "m", "", "length");
+    EXPECT_EQ(fin["object"], "text_completion");
+    EXPECT_EQ(fin["choices"][0]["text"], "");
+    EXPECT_EQ(fin["choices"][0]["finish_reason"], "length");
+    EXPECT_FALSE(fin["choices"][0].contains("delta"));
+}
+
 TEST(Schema, ErrorShapeMatchesOpenAI) {
     auto j = error_json("bad", "invalid_request_error");
     EXPECT_EQ(j["error"]["message"], "bad");

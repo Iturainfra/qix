@@ -98,6 +98,18 @@ flash-linear-attention (fla)
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE.
 
+MLX
+  https://github.com/ml-explore/mlx
+  release v0.33.0, commit e3bfb83227c593f289824ee011d1e13e1f44ceb7
+  Files: csrc/metal/shaders/mlx/ (Metal kernel headers).
+  csrc/metal/quantized_matmul.cpp and
+  csrc/metal/shaders/quantized_matmul.metal port MLX's kernel choice
+  and its kernel instantiations. The attention loops in
+  csrc/metal/shaders/attention.metal follow MLX's sdpa_vector_2pass and
+  steel attention kernels.
+  License: MIT. Copyright (c) 2023 Apple Inc.
+  License text: csrc/metal/shaders/mlx/LICENSE
+
 ===============================================================================
 2. Third-party code fetched by CMake and compiled into qix's binaries
 ===============================================================================

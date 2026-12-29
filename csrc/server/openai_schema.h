@@ -197,6 +197,10 @@ struct ChatCompletionRequest {
     // string is refused (HTTP 400), as in vLLM. Carried in
     // tnd_request_ctx.cache_key (csrc/server/request_ctx.h).
     std::string cache_salt;
+    // vLLM's `session_id`: a string that stays the same across the requests of
+    // one conversation. Absent or null is none; any other type is refused
+    // (HTTP 400). It names the session in KV events and changes nothing else.
+    std::string session_id;
 
     // Tool definitions: the `tools` array as sent, key order kept.
     // Null when the body has no `tools` or an empty array.
@@ -239,6 +243,7 @@ struct CompletionRequest {
     GrammarSpec grammar;               // response_format / structured_outputs
     int priority = 0;  // as ChatCompletionRequest::priority
     std::string cache_salt;  // as ChatCompletionRequest::cache_salt
+    std::string session_id;  // as ChatCompletionRequest::session_id
 
     static CompletionRequest from_json(const std::string& body);
     static CompletionRequest from_json(const std::string& body,
@@ -286,6 +291,17 @@ nlohmann::json usage_chunk_json(const std::string& id, const std::string& model,
                                 const std::string& object,
                                 int prompt_tokens, int completion_tokens,
                                 int cached_tokens = -1);
+// One SSE chunk of a streamed /v1/completions reply. The OpenAI
+// text-completion shape, as vLLM's CompletionStreamResponse
+// (vllm/entrypoints/openai/serving_completion.py, completion_stream_generator):
+// {"object":"text_completion","choices":[{"index","text","logprobs":null,
+// "finish_reason"}]}. An empty `finish_reason` writes null (a mid-stream
+// chunk); the final chunk passes it. logprobs is null, as in the non-streamed
+// reply (full_completion_response). Chat streams use ChatCompletionChunk.
+nlohmann::json text_completion_chunk_json(const std::string& id, const std::string& model,
+                                          const std::string& text,
+                                          const std::string& finish_reason = "",
+                                          int index = 0);
 nlohmann::json error_json(const std::string& message, const std::string& type);
 nlohmann::json models_json(const std::string& model_id);
 nlohmann::json full_chat_response(const std::string& id, const std::string& model,

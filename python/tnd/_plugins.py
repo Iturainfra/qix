@@ -21,6 +21,14 @@ the first read of the model:
 ``tnd-serve`` has already opened the model in its own image; this image opens it
 again for itself and trusts no root handed to it (A15).
 
+The start-up report and the ready gate (``include/tnd/plugin/posture.h``,
+): with a config,:func:`start` deposits the rank's flag facts
+(:func:`flag_facts`) before the load, so a plugin's ready gate judges them at the
+end of the load. :func:`ready_gate` runs once more just before the rank reports
+ready, with the loading facts, and stops the process with exit 2 when a gate
+refuses. With no config both are one attribute test: no import, no library call,
+no report built.
+
 This module calls no provider. Every provider call it causes (today: MODEL_SOURCE
 ``open``) is made inside ``tnd_ph_model_open``, which counts it with
 ``tnd_ph_count_call`` before the call (P14). Code that later calls a provider
@@ -42,6 +50,8 @@ _WHY = 1024
 _ROOT = 4096
 
 _lib = None
+# True once start() loaded a plugin config in this process; ready_gate reads only this.
+_started = False
 
 # Local root -> (uri, revision) for every model this process's MODEL_SOURCE opened.
 # ``model_root`` hands a root it finds here straight back: a second in-process caller
@@ -101,6 +111,12 @@ def bind(lib):
     lib.tnd_ph_counter.restype = ctypes.c_uint64
     lib.tnd_ph_reset_for_test.argtypes = []
     lib.tnd_ph_reset_for_test.restype = None
+    lib.tnd_ph_posture_fact.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+    lib.tnd_ph_posture_fact.restype = ctypes.c_int
+    lib.tnd_ph_posture_report.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+    lib.tnd_ph_posture_report.restype = ctypes.c_size_t
+    lib.tnd_ph_ready_gate.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+    lib.tnd_ph_ready_gate.restype = ctypes.c_int
     return lib
 
 
@@ -109,6 +125,52 @@ def table(lib) -> str:
     buf = ctypes.create_string_buffer(need + 1)
     lib.tnd_ph_table(buf, need + 1)
     return buf.value.decode("utf-8", "replace")
+
+
+def report(lib) -> str:
+    """The start-up report (schema ``tnd.posture.v0``) as JSON text."""
+    need = lib.tnd_ph_posture_report(None, 0)
+    buf = ctypes.create_string_buffer(need + 1)
+    lib.tnd_ph_posture_report(buf, need + 1)
+    return buf.value.decode("utf-8", "replace")
+
+
+def deposit(lib, facts: dict) -> None:
+    """Hand each ``key: value`` of ``facts`` to the start-up report. Facts only:
+    never a prompt, a key or a credential."""
+    import json
+    for key, value in facts.items():
+        if not lib.tnd_ph_posture_fact(key.encode(), json.dumps(value, sort_keys=True).encode()):
+            logger.warning("plugins: start-up report fact %s was not taken", key)
+
+
+def _int(v, default: int = 1) -> int:
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def flag_facts(args) -> dict:
+    """What the rank's own flags and environment say, for the start-up report.
+
+    ``offline`` is the switch in any spelling; ``offline_flag`` is ``--offline``
+    itself, the only spelling that also sets FlashInfer's no-download switch
+    (``tnd.offline.apply``), which ``flashinfer_no_download`` reports."""
+    from tnd import load_policy, offline
+    ep_env = _int(os.environ.get("TND_EP_WORLD_SIZE"), 1)
+    return {
+        "offline": offline.is_offline(),
+        "offline_flag": bool(getattr(args, "offline", False)),
+        "flashinfer_no_download": os.environ.get(offline.FLASHINFER_NO_DOWNLOAD_ENV, "") == "1",
+        "pickle_weights": "allowed" if load_policy.pickle_allowed() else "refused",
+        "trust_remote_code": bool(getattr(args, "trust_remote_code", False)),
+        "sleep_remote": bool(getattr(args, "sleep_remote", False)),
+        "host": str(getattr(args, "host", "") or ""),
+        "port": _int(getattr(args, "port", 0), 0),
+        "tp_size": _int(getattr(args, "tensor_parallel_size", 1)),
+        "ep_size": max(_int(getattr(args, "expert_parallel_size", 1)), ep_env),
+    }
 
 
 def _stop(msg: str, *a) -> None:
@@ -138,11 +200,15 @@ def start(args, *, preload_guard=None) -> None:
         _stop("%s is configured and the engine core cannot be loaded (%s); start-up stops, "
               "because a configured model source has no fallback", path, e)
     why = ctypes.create_string_buffer(_WHY)
+    # Before the load: a ready gate judges these at the end of it (posture.h).
+    deposit(lib, {"flags": flag_facts(args)})
     rc = lib.tnd_ph_load(ROLE_RANK, path.encode(), why, _WHY)
     for line in table(lib).splitlines():
         logger.info("%s", line)
     if rc != OK:
         _stop("%s", why.value.decode("utf-8", "replace"))
+    global _started
+    _started = True
     model = getattr(args, "model", None)
     if not model:
         return
@@ -158,6 +224,28 @@ def start(args, *, preload_guard=None) -> None:
         args.model_uri, args.model_revision_uri = model, getattr(args, "model_revision", None)
         args.model, args.model_revision = local, None
         _opened_roots[local] = (model, args.model_revision_uri)
+
+
+def ready_gate(args, loading=None) -> None:
+    """The FINAL stage of the ready gates, just before the rank reports ready.
+
+    With no plugin config loaded in this process it returns at once: one attribute
+    test, nothing built. Otherwise it deposits the flag facts again (they may have
+    changed since the load) and ``loading``, the start-up report's loading part
+    (``tnd.serve._loading_report``; a callable is called only here), then runs every
+    gate once. A refusal ends the process with exit 2."""
+    if not _started:
+        return
+    lib = library()
+    facts = {"flags": flag_facts(args)}
+    if callable(loading):
+        loading = loading()
+    if loading is not None:
+        facts["loading"] = loading
+    deposit(lib, facts)
+    why = ctypes.create_string_buffer(_WHY)
+    if lib.tnd_ph_ready_gate(why, _WHY) != OK:
+        _stop("%s", why.value.decode("utf-8", "replace"))
 
 
 def model_root(model: str, revision: str | None = None) -> tuple[str, str | None]:

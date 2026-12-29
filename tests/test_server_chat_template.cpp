@@ -263,3 +263,16 @@ TEST(ChatTemplate, AToolWithoutAParameterListRenders) {
     // Only a missing value is empty: a list of parameters is still refused.
     EXPECT_THROW(prompt(R"({"type":"object","properties":["x"]})"), ChatRequestError);
 }
+
+// Qwen3.8's template asks `enable_thinking is undefined`, a test minja did not know, so no request rendered.
+TEST(ChatTemplate, IsUndefinedReadsAVariableTheRequestDidNotSet) {
+    const ChatTemplate ct(
+        "{% if enable_thinking is undefined or enable_thinking is true %}think{% else %}answer{% endif %}"
+        "{{ messages is not undefined }}");
+    const auto prompt = [&ct](const std::string& extra) {
+        return ct.render(ChatCompletionRequest::from_json(
+            R"({"model":"m","messages":[{"role":"user","content":"hi"}])" + extra + "}")).prompt;
+    };
+    EXPECT_EQ(prompt(""), "thinkTrue");
+    EXPECT_EQ(prompt(R"(,"chat_template_kwargs":{"enable_thinking":false})"), "answerTrue");
+}

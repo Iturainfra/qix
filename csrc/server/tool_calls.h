@@ -1,10 +1,13 @@
 // Tool calls for the C++ OpenAI server.
 //
-// A tool format is the text convention a model writes a tool call in. Two are
+// A tool format is the text convention a model writes a tool call in. Four are
 // known here:
 //   Hermes   <tool_call>{"name": "f", "arguments": {...}}</tool_call>
 //            (Qwen3, Hermes-2-Pro). Rule verified against vLLM's
 //            vllm/tool_parsers/hermes_tool_parser.py (main, 2026-11-25).
+//   Qwen XML <tool_call>\n<function=f>\n<parameter=k>\nv\n</parameter>\n
+//            </function>\n</tool_call> (Qwen3-Coder, Qwen3.5 and later). The
+//            values are raw text; the tool's parameter schema types them.
 //   Harmony  a message on the `commentary` channel whose recipient is
 //            `functions.NAME`; its content is the arguments (gpt-oss).
 //   DeepSeek-V4  a DSML block:
@@ -30,16 +33,22 @@
 namespace tnd {
 namespace server {
 
-enum class ToolFormat { kNone, kHermes, kHarmony, kDeepseekV4 };
+enum class ToolFormat { kNone, kHermes, kHarmony, kDeepseekV4, kQwenXml };
 
 const char* tool_format_name(ToolFormat f);
 
 // The tool format of the loaded model, from what the checkpoint declares and
 // never from its name. kHarmony when the tokenizer is a Harmony tokenizer
-// (Tokenizer::is_harmony()). kHermes when the chat template's source contains
-// both Hermes tags and the JSON keys "name" and "arguments", and neither
-// `<function=` (Qwen3-Coder's XML body) nor `<arg_key>` (GLM's body): the
-// template itself tells the model to write Hermes JSON. kNone otherwise.
+// (Tokenizer::is_harmony()). kDeepseekV4 when the template's source shows a
+// DSML tool block in the form the parser reads: `<｜DSML｜tool_calls>`, one
+// newline, `<｜DSML｜invoke name="`, written directly or built from a variable
+// set to "｜DSML｜" (`{{ dsml_token }}`, `'<' + dsml_token + 'invoke'`). Any
+// other DSML form is not it. The other two need both `<tool_call>` tags and no
+// `<arg_key>` (GLM's body). kQwenXml when the source shows `<tool_call>`,
+// white space, `<function=`, and no `<tool_call>` followed by a JSON body: a
+// template that shows both bodies is kNone. kHermes when the source contains
+// the JSON keys "name" and "arguments" and no `<function=`: the template
+// itself tells the model to write Hermes JSON. kNone otherwise.
 ToolFormat detect_tool_format(bool harmony_tokenizer, const std::string& template_source);
 
 // The same, for a server whose chat renderer is known: `deepseek_v4_chat` is
@@ -50,10 +59,15 @@ ToolFormat detect_tool_format(bool harmony_tokenizer, const std::string& templat
 ToolFormat detect_tool_format(bool harmony_tokenizer, const std::string& template_source,
                               bool deepseek_v4_chat);
 
-// The opening Hermes tag. The HTTP server asks the tokenizer whether this text
-// is a special token.
+// The tags around one call, in the Hermes and the Qwen XML format. The HTTP
+// server asks the tokenizer whether this text is a special token.
 extern const char kHermesToolCallOpen[];
 extern const char kHermesToolCallClose[];
+
+// True for the formats that write a call between those two tags.
+inline bool has_tool_call_tags(ToolFormat f) {
+  return f == ToolFormat::kHermes || f == ToolFormat::kQwenXml;
+}
 
 // Throws std::invalid_argument (HTTP 400 through the chat handler's phase-1
 // catch) for a tool request this server cannot serve:
@@ -64,7 +78,7 @@ extern const char kHermesToolCallClose[];
 //   - tool_choice is "required" or a named function and `format` is
 //     kDeepseekV4: no test or run has served that pair.
 // A request with no active tools never throws. A streamed request with tools
-// is served. A forced choice on a Hermes model is served through a
+// is served. A forced choice on a Hermes or Qwen XML model is served through a
 // grammar; the grammar path's own refusals answer 400 later.
 void check_tool_request(const ChatCompletionRequest& r, ToolFormat format);
 
@@ -124,7 +138,18 @@ struct ToolParseResult {
 // reply as content and no calls. kDeepseekV4 is the streaming parser fed the
 // whole reply once with `final` (its rule is at make_dsv4_tool_call_parser),
 // so its two routes agree by construction. kNone returns the text as content.
-ToolParseResult parse_tool_calls(ToolFormat format, const std::string& text);
+//
+// kQwenXml is all-or-nothing too. `tools` is the request's `tools` array; only
+// this format reads it. A value takes the type the called function's schema
+// declares for that parameter (string, integer, number, boolean, object,
+// array, null); a value that does not match, and a parameter with no declared
+// type, stay a string. One newline at each end of a value is the format's, not
+// the value's. A call whose `</function>` arrived but whose `</tool_call>` did
+// not is a call. A block cut anywhere earlier, or not in the format's shape
+// (a missing `</parameter>` or `</function>` included), is not a call: it
+// comes back as content.
+ToolParseResult parse_tool_calls(ToolFormat format, const std::string& text,
+                                 const nlohmann::ordered_json& tools = nullptr);
 
 // What a parser reports while the reply grows. ToolStream (below) turns these
 // into `delta.content` and `delta.tool_calls`.
@@ -160,13 +185,15 @@ class ToolCallParser {
   //            every call is valid and when none is; a reply that mixes valid
   //            and malformed calls keeps its valid calls here and is all
   //            content there.
+  //   Qwen XML The Hermes rules, with the body rule of parse_tool_calls.
   //   Harmony  A call starts when its `<|message|>` marker arrived; its content
   //            is reported as it grows. Always equal to parse_tool_calls.
   virtual std::vector<ToolParseEvent> feed(const std::string& text_so_far, bool final) = 0;
 };
 
-// nullptr for kNone.
-std::unique_ptr<ToolCallParser> make_tool_call_parser(ToolFormat format);
+// nullptr for kNone. `tools` as for parse_tool_calls; the parser keeps a copy.
+std::unique_ptr<ToolCallParser> make_tool_call_parser(
+    ToolFormat format, const nlohmann::ordered_json& tools = nullptr);
 
 // vLLM's id for one tool call: "chatcmpl-tool-" and 16 lower-case hex digits
 // of 64 random bits (vllm/renderers/chat_utils/tool_call.py make_tool_call_id,
@@ -180,7 +207,7 @@ std::string make_tool_call_id();
 // (vLLM maybe_filter_parallel_tool_calls).
 nlohmann::ordered_json tool_calls_json(const std::vector<ParsedToolCall>& calls, bool parallel);
 
-// Content hold-back of the Hermes stream, in bytes: a suffix of the reply that
+// Content hold-back of the Hermes and Qwen XML streams, in bytes: a suffix of the reply that
 // is a proper prefix of `<tool_call>` is not sent until it is decided. Derived
 // from the tag: strlen("<tool_call>") - 1. Not a tuning value.
 size_t hermes_content_holdback_bytes();
@@ -221,9 +248,11 @@ class ToolStream {
  public:
   // `parallel` false sends the entries of call 0 only (vLLM
   // maybe_filter_parallel_tool_calls). `strip` is the special-token texts to
-  // remove from content; null when the request decodes without them.
+  // remove from content; null when the request decodes without them. `tools`
+  // as for parse_tool_calls.
   ToolStream(ToolFormat format, bool parallel,
-             std::shared_ptr<const std::vector<std::string>> strip);
+             std::shared_ptr<const std::vector<std::string>> strip,
+             const nlohmann::ordered_json& tools = nullptr);
   // Appends `new_text` to the reply and returns what became sendable.
   // `final`: the engine finished; held text is released, an open call ends.
   ToolStreamDelta push(const std::string& new_text, bool final);

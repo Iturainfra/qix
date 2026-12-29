@@ -22,6 +22,7 @@ These pages describe the tree as it is. A feature that is still in review is not
 | [doctor.md](doctor.md) | `qix-doctor`: check a machine (OS, driver, GPUs, torch, FlashInfer, disk, a model's size) and get the fix for each problem |
 | [container.md](container.md) | Run the server from the container image with one `docker run`: settings, the cache volume, the port and who can reach it. The image is `ghcr.io/iturainfra/qix:<version>-cu12`, linux/amd64 |
 | [quickstart.md](quickstart.md) | Start a server on one GPU, send a request, read the start-up log |
+| [mac.md](mac.md) | Run models on a Mac with Apple silicon: build it, choose a model, the `qix-cli` commands, and how to add a model family |
 | [openai-server.md](openai-server.md) | Every HTTP route, the request fields read and ignored, tool calls, structured output, streaming |
 | [configuration.md](configuration.md) | The `QIX_` settings every launch reads, what auto-configuration derives, serving profiles, and the flags `qix-serve` takes |
 | [supported-models.md](supported-models.md) | The model architectures qix loads, the profiles that cover them, and the GPU families those profiles have rules for |

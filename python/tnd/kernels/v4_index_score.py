@@ -91,17 +91,22 @@ if _HAS_TRITON:
         offs_d = tl.arange(0, D)
         bmask = offs_b < B
         kmask = offs_k < Kc
+        # Row offsets in 64 bits: `row * stride_ob` is `row * Kc`, and B * Kc passes
+        # 2^31 on a prompt slice above 2,048 rows over a long context (4,096 rows x
+        # 524,288 entries). In 32 bits the product wraps and the store lands outside
+        # `out` (2026-12-27: CUDA illegal memory access at start-up with 4,096-token slices).
+        row = offs_b.to(tl.int64)
         k = tl.load(k_ptr + offs_k[:, None] * stride_kn + offs_d[None, :],
                     mask=kmask[:, None], other=0.0)                      # [BK, D] bf16
         kt = tl.trans(k)                                                  # [D, BK]
         acc = tl.zeros((BLOCK_B, BLOCK_K), dtype=tl.float32)
         for h in range(H):
-            qh = tl.load(q_ptr + offs_b[:, None] * stride_qb + h * stride_qh + offs_d[None, :],
+            qh = tl.load(q_ptr + row[:, None] * stride_qb + h * stride_qh + offs_d[None, :],
                          mask=bmask[:, None], other=0.0)                 # [BB, D] bf16
             s = tl.dot(qh, kt)                                            # fp32 [BB, BK]
             if ROUND:
                 s = s.to(tl.bfloat16).to(tl.float32)
-            w = tl.load(hw_ptr + offs_b * stride_hb + h, mask=bmask, other=0.0)
+            w = tl.load(hw_ptr + row * stride_hb + h, mask=bmask, other=0.0)
             p = tl.maximum(s, 0.0) * w[:, None]
             if ROUND:
                 p = p.to(tl.bfloat16).to(tl.float32)
@@ -114,17 +119,17 @@ if _HAS_TRITON:
             # integer order is the float order; then * 2^32 + (2^32 - 1 - entry),
             # so equal scores go to the lower entry.
             smask = bmask[:, None] & kmask[None, :]
-            vis = tl.load(valid_ptr + offs_b[:, None] * stride_vb + offs_k[None, :] * stride_vk,
+            vis = tl.load(valid_ptr + row[:, None] * stride_vb + offs_k[None, :] * stride_vk,
                           mask=smask, other=0)
             bits = acc.to(tl.int32, bitcast=True).to(tl.int64)          # sign-extended
             bits = tl.where(bits == -2147483648, 0, bits)                 # -0.0 -> +0.0
             bits = tl.where(vis != 0, bits, -8388608)                     # -inf
             bits = tl.where(bits < 0, bits ^ 0x7FFFFFFF, bits)
             low = 4294967296 - (offs_k.to(tl.int64) + 1)                  # 2^32 - 1 - entry
-            tl.store(out_ptr + offs_b[:, None] * stride_ob + offs_k[None, :],
+            tl.store(out_ptr + row[:, None] * stride_ob + offs_k[None, :],
                      bits * 4294967296 + low[None, :], mask=smask)
         else:
-            tl.store(out_ptr + offs_b[:, None] * stride_ob + offs_k[None, :], acc,
+            tl.store(out_ptr + row[:, None] * stride_ob + offs_k[None, :], acc,
                      mask=bmask[:, None] & kmask[None, :])
 
 

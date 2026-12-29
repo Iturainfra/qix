@@ -426,6 +426,36 @@ def decode_graph_ladder_within_slots(below: tuple[int, ...], above: tuple[int, .
 ROW_SAMPLING_COHORT = (None, None, None, None)
 
 
+def as_f32(x) -> float:
+    """``x`` rounded to the nearest float32, returned as a Python float.
+
+    A sampling setting reaches the runner at two precisions: the served
+    default is a Python float (float64), and the same value read back at
+    float32 (the C++ ``ServerSamplingParams`` or a float32 array) is not
+    equal to it: 0.6 against 0.6000000238418579. The sampling graphs and
+    ``fused_sample`` read these settings from float32 buffers, so the float32
+    value is the one actually used."""
+    return float(np.float32(x))
+
+
+def canonical_sampling_cohort(cohort):
+    """The cohort key ``run`` compares and captures with: ``(T, top_p, top_k,
+    min_p)`` with each float rounded to float32 (``as_f32``).
+
+    The captured graph reads these values from float32 buffers
+    (``_cohort_temperature`` and friends), so the float32 value is the one the
+    graph samples with. Comparing the raw floats made the served default
+    ``(0.6, 0.95, 20, 0.0)`` and the same settings read back at float32,
+    ``(0.6000000238418579, 0.949999988079071, 20, 0.0)``, two cohorts: every
+    switch between them dropped and recaptured the sampling graphs
+    1x A100-40, 3-4 recaptures per server run). None and
+    ``ROW_SAMPLING_COHORT`` pass through unchanged."""
+    if cohort is None or cohort == ROW_SAMPLING_COHORT:
+        return cohort
+    t, tp, tk, mp = cohort
+    return (as_f32(t), as_f32(tp), int(tk), as_f32(mp))
+
+
 def _note_bucket_miss(runner, bucket: int, why: str) -> None:
     """Keep why ``bucket`` holds no graph on ``runner``, for
     `CUDAGraphRunner.missing_bucket_reasons`."""
@@ -1074,7 +1104,11 @@ class CUDAGraphRunner:
         min_p: float,
         bucket: int,
     ) -> None:
-        """Fill static uniform-cohort parameter buffers for ``fused_sample``."""
+        """Fill static uniform-cohort parameter buffers for ``fused_sample``.
+
+        Every caller passes a cohort `decode_graph_cohort` already rounded to
+        float32 (`canonical_sampling_cohort`), so the "already filled" key needs no
+        second rounding on this per-step path."""
         key = (float(temperature), float(top_p), int(top_k), float(min_p), int(bucket))
         if self._cohort_filled == key:
             return
@@ -2127,6 +2161,10 @@ class CUDAGraphRunner:
             the static output buffers. `finished_i32` is 0/1; treat as bool.
         """
         num_reqs = int(token_ids_cpu.shape[0])
+        # `sampling_cohort` arrives canonical (float32-rounded): its only
+        # producers are `decode_graph_cohort` (canonical_sampling_cohort) and
+        # `mixed_graph_cohort` (None or ROW_SAMPLING_COHORT). It is not rounded again
+        # here, so a step pays no per-step Python cost for it.
         # Compatibility check: cascade_active is incompatible with flashinfer_active, mla_active, and non-greedy sampling
         # A model that plans its own attention never reads the cascade buffers (gpt-oss's layers
         # run its sink runners), and the cascade bank is never captured for it.

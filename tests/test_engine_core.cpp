@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include "csrc/core/batch_assembler.h"
 #include "csrc/core/block_manager.h"
+#include "csrc/core/engine_core.h"
 #include "csrc/core/scheduler_core.h"
 
 namespace tnd {
@@ -196,6 +197,60 @@ TEST_F(EngineCoreTest, MemoryRecoveryAfterFree) {
     scheduler_->drain_finished();
 
     EXPECT_EQ(block_mgr_->num_free_blocks(), initial_free);
+}
+
+TEST(EngineCoreForwardersTest, SeatOrderAndAdaptiveLrfuBindings) {
+    EngineCore core(/*num_blocks=*/256, /*block_size=*/16, /*max_num_seqs=*/4,
+                    /*max_num_tokens=*/1024, /*max_blocks_per_seq=*/64,
+                    /*enable_caching=*/true);
+    EXPECT_FALSE(core.eviction_adaptive_half_life()) << "adaptive half-life is opt-in";
+    EXPECT_DOUBLE_EQ(core.eviction_phase(), 0.0);
+    core.set_eviction_policy("lrfu");
+    core.set_eviction_half_life(128.0);
+    EXPECT_DOUBLE_EQ(core.eviction_half_life(), 128.0);
+    EXPECT_FALSE(core.eviction_adaptive_half_life());
+    core.set_eviction_adaptive_half_life(true);
+    EXPECT_TRUE(core.eviction_adaptive_half_life());
+
+    EXPECT_TRUE(core.kv_host_arrival_order());
+    EXPECT_FALSE(core.kv_gpu_fit_arrival_order());
+    EXPECT_FALSE(core.kv_row_bound_aging());
+    EXPECT_FALSE(core.lpm_linear_aging());
+    EXPECT_EQ(core.seat_order(), "stay_set");
+
+    core.enable_lpm_scheduling(true);
+    core.set_fit_cap(true);
+    core.set_kv_stay_set(true);
+    // Queue 8 > max_num_seqs(4) requests fitting in 256 blocks.
+    // Default OFF: stays in stay_set until explicitly opted in.
+    std::vector<int32_t> prompt(64);
+    for (int i = 0; i < 8; ++i) {
+        for (int j = 0; j < 64; ++j) prompt[j] = 1000 + i * 100 + j;
+        core.add_request_raw(static_cast<uint64_t>(i + 1), prompt.data(),
+                             static_cast<int32_t>(prompt.size()), 4);
+    }
+    EXPECT_EQ(core.seat_order(), "stay_set");
+    EXPECT_FALSE(core.stay_set_stats().arrival_order);
+
+    core.set_kv_gpu_fit_arrival_order(true);
+    EXPECT_TRUE(core.kv_gpu_fit_arrival_order());
+    EXPECT_EQ(core.seat_order(), "arrival");
+    EXPECT_TRUE(core.stay_set_stats().arrival_order);
+
+    core.set_kv_gpu_fit_arrival_order(false);
+    EXPECT_FALSE(core.kv_gpu_fit_arrival_order());
+    EXPECT_EQ(core.seat_order(), "stay_set");
+    EXPECT_FALSE(core.stay_set_stats().arrival_order);
+
+    core.set_kv_row_bound_aging(true);
+    EXPECT_TRUE(core.kv_row_bound_aging());
+    core.set_kv_row_bound_aging(false);
+    EXPECT_FALSE(core.kv_row_bound_aging());
+
+    core.set_lpm_linear_aging(true);
+    EXPECT_TRUE(core.lpm_linear_aging());
+    core.set_lpm_linear_aging(false);
+    EXPECT_FALSE(core.lpm_linear_aging());
 }
 
 } // namespace

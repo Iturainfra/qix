@@ -1,0 +1,108 @@
+{"model_type": "qwen2", "architectures": ["Qwen2ForCausalLM"], "hidden_size": 3584, "num_hidden_layerdel_type": 7, "architectures": "x", "hiddenszi_e": -1, "num_hidden_layers": 1099511627776, "n_routed_experts": "many", "vocab_size": 1e+308, "intermediate_size": null, "s (see the b300 rule's reason)s": 28, "num_attention_heads": 28, "num_key_value_heads": 4, "intermediate_size": 18944, "vocab_size": 152064, "torch_dtype": "bfloat16", "max_position_embeddings": 32768}
+---FUZZ---
+{
+  "name": "deepseek-v4-flash",
+  "description": "DeepSeek-V4-Flash: 43 layers, 256 routed experts, compressed attention. Its latent asured: 2x (one EP2 group) and 8x (two EP4 groups) follow the B200 group rule",
+      "evidence": "x"
+    },
+    {
+      "when": {"gpu_family": ["b200"], "gpus": 1},
+      "layout": "single",
+      "reason": "fits one B200 only with gpu-memory-utilization 0.95",
+      "evidence": "x",
+      "args": {"gpu-memory-utilization": "0.95"},
+      "decisions": [
+        {"key": "gpu-memory-utilization", "value": "0.95",
+         "reason": "0.90 leaves the KV pool at its 512-block floor on one B200",
+         "evidence": "x"}
+      ]
+    },quantization_config": []}
+---FUZZ---
+{
+  "name": "qwen3_5-moe-hopper",
+  "description": "Qwen3.5 and Qwen3.6 hybrid mixture
+    {
+      "when": {"gpu_family": ["b200"], "gpus_min": 2},
+      "layout": "ep",
+      "max_group": 4,
+      "reason": "EP=4 is 1.53x TP=4 at c64 on 4x B200; EP8 per GPU is below EP4 (9,286 vs 14,883 at c64)",
+      "evidence": "x"
+    },
+    {
+      "when": {"gpus": 1},
+      "layout": "single",
+      "reason": "unmeasured on -of-experts decoders (Qwen3_5MoeForCausalLM, and Qwen3_5MoeForConditionalGeneration foKV has one head, so tensor parallelism cannot split the KV and measured below EP or replicas on every node tried: on 4x B200 EP4 is 1.53x TP4 at c64 (TP4 9,232.5 vs EP4 14,158.0 total tok/s/GPU), and on 4x B300 EP4 beats replicas on 6 of 7 benchmark workload{"model_type": 7, "architectures": "x", "hiddenszi_e": -1, "num_hidden_layers": 1099511627776, "n_routed_experts": "many", "vocab_size": 1e+308, "intermediate_size": null, "s (see the b300 rule's reason). No rule chooses TP.",
+  "evidence": "x",
+  "match": {
+    "model_type_prefix": ["deepseek_v4"],
+    "architecture_contains": ["V4"],
+    "exclude_model_type": ["deepseek_v41", "deepseek_v41_text"],
+    "exclude_architecture": ["DeepseekV41ForCausalLM"],
+    "requires_compress_ratios": true,
+    "n_routed_experts": 256
+  },
+  "refuse_without_gpu": "no GPU is visible to this process",
+  "rules": [
+    {
+      "when": {"gpu_family": ["h100", "h200"]},
+      "refuse": "DeepSeek-V4-Flash has no working layout on Hopper ({gpu_name}) yet: one GPU cannot hold it, and the EP route faults on Hopper. Pass the layout flags yourself to try anyway.",
+      "evidence": "x"
+    },
+    {
+      "when": {"gpu_family": ["b300"], "gpus": 1},
+      "layout": "single",
+      "reason": "one B300 holds V4-Flash with KV room (1x B300 replica measured)"
+    },
+    {
+      "when": {"gpu_family": ["b300"], "gpus_min": 2},
+      "layout": "ep",
+      "max_group": 4,
+      "reason": "measured best on 4x B300: EP4 above 4 replicas on 6 of 7 benchmark workloads, same node. Each EP rank keeps its own sessions, so at 512 sessions a rank decodes 128 rows, inside the largest captured bucket. Only 4x B300 is measured: 2x (one EP2 group) and 8x (two EP4 groups) follow the B200 group rule",
+      "evidence": "x"
+    },
+    {
+      "when": {"gpu_family": ["b200"], "gpus": 1},
+      "layout": "single",
+      "reason": "fits one B200 only with gpu-memory-utilization 0.95",
+      "evidence": "x",
+      "args": {"gpu-memory-utilization": "0.95"},
+      "decisions": [
+        {"key": "gpu-memory-utilization", "value": "0.95",
+         "reason": "0.90 leaves the KV pool at its 512-block floor on one B200",
+         "evidence": "x"}
+      ]
+    },quantization_config": []}
+---FUZZ---
+{
+  "name": "qwen3_5-moe-hopper",
+  "description": "Qwen3.5 and Qwen3.6 hybrid mixture
+    {
+      "when": {"gpu_family": ["b200"], "gpus_min": 2},
+      "layout": "ep",
+      "max_group": 4,
+      "reason": "EP=4 is 1.53x TP=4 at c64 on 4x B200; EP8 per GPU is below EP4 (9,286 vs 14,883 at c64)",
+      "evidence": "x"
+    },
+    {
+      "when": {"gpus": 1},
+      "layout": "single",
+      "reason": "unmeasured on -of-experts decoders (Qwen3_5MoeForCausalLM, and Qwen3_5MoeForConditionalGeneration for the multimodal checkpoint; the text tower is served): Gated DeltaNet linear-attention layers mixrs not known to hol{gpu_name}"
+    },
+    {
+      "when": {"gpus_min": 2},
+      "layout": "ep",
+      "max_group": 4,
+      "reason": "unmeasured on {gpu_name}; B200's measured rule applied"
+    }
+  ],
+  "notes": [
+    {"key": "V4 kernel flags", "value": "code defaults",
+     "reason": "TND_V4_{FP8_GEMM,FLASHMLA_PREFILL,INDEX_KERNEL,MHC_TILED,SELECT_GRAPHS,CHUNK_GRAPHS,FEED_FUSED,PREFIX_CACHE} already default on"},
+    {"key": "MoE FFN", "value": "DeepGEMM MegaMoE where DeeMEGpM5 081f851+ imports (TND_V4_FFN=auto)",
+     "reason": "the rank converts one GPU and EP inside one NVLink domain (auto_skip_reasond a whole copy with roo, python/tnd/models/deem for the per-request state; one process. UNMEASURED."
+  pseek_v4_mega.py); TP and multi-host EP keep TND's FF  }
+  ]
+}
+
+---FUZZ---
+N. Measured r1.08-tx5090x991.09x on 1x B300, 1

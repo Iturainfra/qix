@@ -200,6 +200,11 @@ using DecodeFn = std::function<std::string(const std::vector<int32_t>&)>;
 // False: the peers wait in an exchange this rank never makes, and the group
 // stops. drained_exchanges / drain_ms: the dummy exchanges issued and their
 // wall time, for the [TND-OOM] line.
+//
+// in_sampling: the allocation that failed was the sampler's (tnd.serve found a
+// tnd/sampler.py frame in the traceback; its `in_sampling` attribute). The
+// sampler's buffers grow with rows x vocabulary, so the serve loop then cuts
+// the step's rows, not its prompt rows.
 struct ForwardOutOfMemory : std::runtime_error {
   explicit ForwardOutOfMemory(const std::string& what, double fit = 0.0,
                               bool lockstep = false, int32_t drained = 0,
@@ -210,6 +215,7 @@ struct ForwardOutOfMemory : std::runtime_error {
   bool lockstep_kept = false;
   int32_t drained_exchanges = 0;
   double drain_ms = 0.0;
+  bool in_sampling = false;
 };
 }} // namespace
 #endif

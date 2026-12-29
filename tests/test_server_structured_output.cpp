@@ -12,7 +12,9 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -30,8 +32,11 @@
 #include "csrc/server/grammar_compiler.h"
 #include "csrc/server/http_server.h"
 #include "csrc/server/serve_loop.h"
+#include "csrc/server/work_budget_binding.h"
 #include "csrc/tokenize/tokenizer.h"
 #include "tnd/plugin/admission.h"
+#include "csrc/plugin_host/plugin_host.h"
+#include "tnd/plugin/work_budget.h"
 
 using namespace tnd::server;
 
@@ -116,9 +121,12 @@ protected:
                                                                     *compiler_options)
                       : GrammarCompilerService::from_tokenizer_json(tokenizer_dir + "/tokenizer.json",
                                                                     cfg.vocab_size, tok_->stop_token_ids());
+      // As py_module.cpp does: a quota provider's work-budget table becomes the gate.
+      if (quota_ != nullptr) install_work_budget(*compiler_, quota_, quota_ctx_);
       server_->set_grammar_compiler(compiler_.get());
     }
-    if (identity != nullptr) server_->set_identity_provider(identity, nullptr);
+    if (identity != nullptr) server_->set_identity_provider(identity, identity_ctx_);
+    if (quota_ != nullptr) server_->set_quota_provider(quota_, quota_ctx_);
     port_ = server_->prepare_and_bind();
     ASSERT_GT(port_, 0);
     serve_thread_ = std::thread([this] { server_->listen_after_bind(); });
@@ -183,6 +191,12 @@ protected:
   // Set before start_server: a metrics page for the loop and the server, so
   // the terminal counters and the handler's entry time exist.
   bool record_metrics_ = false;
+  // Set before start_server: the identity provider's ctx, and a quota-stage
+  // provider (and its ctx) for the server and, through its work-budget table,
+  // for the compiler.
+  void* identity_ctx_ = nullptr;
+  const tnd_admission_v1* quota_ = nullptr;
+  void* quota_ctx_ = nullptr;
   std::unique_ptr<EngineMetricsPage> page_; // outlives loop_ and server_
   std::unique_ptr<ServeLoop> loop_;
   std::unique_ptr<HttpServer> server_;
@@ -1765,4 +1779,320 @@ TEST(ServeLoopGrammar, ARowWhoseRequestFinishedInTheFoldIsNamedWithAllOnes) {
   expect_late_mask_text(r);
   EXPECT_GE(r.named_after_finish, 1);
   EXPECT_EQ(r.finished_masks_not_all_ones, 0);
+}
+
+// ---- The quota stage and the work-budget hook (tenant limits) ----
+//
+// A recording provider for both stages and for the work-budget table. Its
+// verdicts are set by the test; it keeps every call in order.
+namespace {
+struct Rec {
+  std::mutex mu;
+  std::vector<std::string> log; // "id.admit", "q.admit", "q.release", "id.release", "wb.admit", "wb.done"
+  std::vector<uint64_t> q_admit_ids, q_release_ids, wb_req_ids, wb_done_req_ids, wb_admit_jobs, wb_done_jobs;
+  std::vector<uint64_t> q_tenants;
+  std::vector<uint32_t> wb_outcomes, wb_lanes;
+  std::vector<tnd_usage> q_usage;
+  bool q_saw_model = false;
+  std::atomic<uint32_t> q_verdict{TND_ADMIT_ADMIT};
+  std::atomic<uint32_t> q_http{0};
+  std::atomic<uint64_t> q_retry_ms{0};
+  std::atomic<int> q_status{TND_OK};
+  std::atomic<uint32_t> wb_verdict{TND_ADMIT_ADMIT};
+  std::atomic<uint32_t> wb_http{0};
+  std::atomic<int> wb_status{TND_OK};
+  std::atomic<int> attached{0};
+  uint64_t tenant = 0; // what the identity stage writes
+  void add(const char* what) {
+    std::lock_guard<std::mutex> lk(mu);
+    log.push_back(what);
+  }
+  size_t count(const std::string& what) {
+    std::lock_guard<std::mutex> lk(mu);
+    return static_cast<size_t>(std::count(log.begin(), log.end(), what));
+  }
+};
+
+tnd_status rec_id_admit(void* c, const tnd_http_req*, tnd_request_ctx* rctx, tnd_admit_verdict* out) {
+  auto* r = static_cast<Rec*>(c);
+  rctx->tenant_id = r->tenant;
+  out->verdict = TND_ADMIT_ADMIT;
+  r->add("id.admit");
+  return TND_OK;
+}
+void rec_id_release(void* c, uint64_t, const tnd_usage*) { static_cast<Rec*>(c)->add("id.release"); }
+tnd_status rec_q_admit(void* c, const tnd_http_req* req, tnd_request_ctx* rctx, tnd_admit_verdict* out) {
+  auto* r = static_cast<Rec*>(c);
+  {
+    std::lock_guard<std::mutex> lk(r->mu);
+    r->log.push_back("q.admit");
+    r->q_admit_ids.push_back(rctx->req_id);
+    r->q_tenants.push_back(rctx->tenant_id);
+    if (req->model != nullptr && std::string(req->model, req->model_len) == "m") r->q_saw_model = true;
+  }
+  out->verdict = r->q_verdict.load();
+  out->http_status = r->q_http.load();
+  out->retry_after_ms = r->q_retry_ms.load();
+  if (out->verdict != TND_ADMIT_ADMIT) std::snprintf(out->reason, sizeof(out->reason), "team %llu is over its limit",
+                                                     static_cast<unsigned long long>(rctx->tenant_id));
+  return static_cast<tnd_status>(r->q_status.load());
+}
+void rec_q_release(void* c, uint64_t id, const tnd_usage* u) {
+  auto* r = static_cast<Rec*>(c);
+  std::lock_guard<std::mutex> lk(r->mu);
+  r->log.push_back("q.release");
+  r->q_release_ids.push_back(id);
+  r->q_usage.push_back(*u);
+}
+tnd_status rec_wb_attach(void* c, const tnd_work_host_v0* h) {
+  if (h->struct_size != sizeof(*h) || h->caps != 0) return TND_E_INTERNAL;
+  static_cast<Rec*>(c)->attached.fetch_add(1);
+  return TND_OK;
+}
+tnd_status rec_wb_admit(void* c, const tnd_request_ctx* rctx, const tnd_work_job* job, tnd_admit_verdict* v,
+                        tnd_work_grant* g) {
+  auto* r = static_cast<Rec*>(c);
+  {
+    std::lock_guard<std::mutex> lk(r->mu);
+    r->log.push_back("wb.admit");
+    r->wb_req_ids.push_back(rctx->req_id);
+    r->wb_admit_jobs.push_back(job->job_id);
+  }
+  if (job->struct_size != sizeof(*job) || job->work_class != TND_WORK_GRAMMAR_COMPILE || job->job_id == 0 ||
+      g->struct_size != sizeof(*g))
+    return TND_E_INTERNAL;
+  v->verdict = r->wb_verdict.load();
+  v->http_status = r->wb_http.load();
+  v->retry_after_ms = 2000;
+  if (v->verdict >= TND_ADMIT_QUEUE) std::snprintf(v->reason, sizeof(v->reason), "team is over its compile allowance");
+  return static_cast<tnd_status>(r->wb_status.load());
+}
+void rec_wb_done(void* c, uint64_t job_id, uint64_t req_id, uint64_t, const tnd_work_usage* u) {
+  auto* r = static_cast<Rec*>(c);
+  std::lock_guard<std::mutex> lk(r->mu);
+  r->log.push_back("wb.done");
+  r->wb_done_jobs.push_back(job_id);
+  r->wb_done_req_ids.push_back(req_id);
+  r->wb_outcomes.push_back(u->outcome);
+  r->wb_lanes.push_back(u->lane);
+}
+
+tnd_admission_v1 rec_identity() {
+  tnd_admission_v1 t{};
+  t.struct_size = sizeof(t);
+  t.stage = TND_ADMIT_STAGE_IDENTITY;
+  t.admit = rec_id_admit;
+  t.release = rec_id_release;
+  return t;
+}
+const tnd_work_budget_v0 kRecWorkBudget = {sizeof(tnd_work_budget_v0), TND_WORK_BUDGET_VERSION, rec_wb_attach,
+                                           rec_wb_admit, nullptr, nullptr, rec_wb_done, nullptr};
+tnd_admission_v1 rec_quota(bool with_work_budget) {
+  tnd_admission_v1 t{};
+  t.struct_size = sizeof(t);
+  t.stage = TND_ADMIT_STAGE_QUOTA;
+  t.admit = rec_q_admit;
+  t.release = rec_q_release;
+  t.work_budget = with_work_budget ? &kRecWorkBudget : nullptr;
+  return t;
+}
+// The provider's release runs on the HTTP worker after the response is sent:
+// wait for it rather than race it.
+bool wait_for(const std::function<bool()>& f) {
+  for (int i = 0; i < 400; ++i) {
+    if (f()) return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  return f();
+}
+} // namespace
+
+// O1-A: one quota `admit` and one `release` per inference request, the release
+// before the identity stage's, with the identity stage's tenant and the model
+// name. A body that does not parse never reaches the quota stage; a grammar
+// refused after it still releases it.
+TEST_F(StructuredOutputHttpTest, TheQuotaStageIsAskedOnceAndReleasedOncePerRequest) {
+  Rec rec;
+  rec.tenant = 7;
+  const tnd_admission_v1 identity = rec_identity();
+  const tnd_admission_v1 quota = rec_quota(false);
+  identity_ctx_ = &rec;
+  quota_ = &quota;
+  quota_ctx_ = &rec;
+  testing::internal::CaptureStderr();
+  start_server(base_config(), true, TND_TEST_TOKENIZER_DIR, nullptr, &identity);
+  const std::string start_log = testing::internal::GetCapturedStderr();
+  EXPECT_EQ(start_log.find("quota provider with no identity provider"), std::string::npos) << start_log;
+  auto c = client();
+  auto a = c.Post("/v1/chat/completions", chat(), "application/json");
+  auto b = c.Post("/v1/completions", completion(), "application/json");
+  auto s = c.Post("/v1/chat/completions", chat("\"stream\":true"), "application/json");
+  auto bad = c.Post("/v1/chat/completions", "{not json", "application/json");
+  auto g = c.Post("/v1/completions", completion("\"min_tokens\":1,\"structured_outputs\":{\"regex\":\"(a|b)\"}"),
+                  "application/json");
+  for (auto* r : {&a, &b, &s, &bad, &g}) ASSERT_TRUE(*r != nullptr);
+  EXPECT_EQ(a->status, 200) << a->body;
+  EXPECT_EQ(b->status, 200) << b->body;
+  EXPECT_EQ(s->status, 200) << s->body;
+  EXPECT_EQ(bad->status, 400);
+  EXPECT_EQ(g->status, 400) << g->body;
+  ASSERT_TRUE(wait_for([&] { return rec.count("id.release") == 5; })) << "identity releases";
+  std::lock_guard<std::mutex> lk(rec.mu);
+  EXPECT_EQ(rec.q_admit_ids.size(), 4u) << "the body that does not parse never reaches the quota stage";
+  EXPECT_EQ(rec.q_release_ids, rec.q_admit_ids) << "one release per admit, with the same id";
+  for (uint64_t id : rec.q_admit_ids) EXPECT_NE(id, 0u);
+  for (uint64_t t : rec.q_tenants) EXPECT_EQ(t, 7u) << "the quota stage sees the identity stage's tenant";
+  EXPECT_TRUE(rec.q_saw_model);
+  // Each quota release comes just before its identity release.
+  for (size_t i = 0; i < rec.log.size(); ++i)
+    if (rec.log[i] == "q.release") {
+      ASSERT_LT(i + 1, rec.log.size());
+      EXPECT_EQ(rec.log[i + 1], "id.release") << "reverse stage order";
+    }
+  ASSERT_EQ(rec.q_usage.size(), 4u);
+  EXPECT_GT(rec.q_usage[0].completion_tokens, 0u);
+  EXPECT_GT(rec.q_usage[0].prompt_tokens, 0u);
+}
+
+// O1-B: what the quota stage answers reaches the client. SHED with 429 is a
+// 429 with Retry-After and rate_limit_error, and still gets its release. REJECT
+// is a 403 with no release. A status other than TND_OK is a 500 with no
+// release. None reaches the engine.
+TEST_F(StructuredOutputHttpTest, AQuotaRefusalIsAnsweredAndReleasedAsTheContractSays) {
+  Rec rec;
+  const tnd_admission_v1 quota = rec_quota(false);
+  quota_ = &quota;
+  quota_ctx_ = &rec;
+  testing::internal::CaptureStderr();
+  start_server(base_config());
+  const std::string start_log = testing::internal::GetCapturedStderr();
+  EXPECT_NE(start_log.find("quota provider with no identity provider: every request reaches the quota "
+                           "stage with tenant_id 0"),
+            std::string::npos)
+      << "a quota stage alone keeps one shared limit; start-up says so\n" << start_log;
+  auto c = client();
+  rec.q_verdict = TND_ADMIT_SHED;
+  rec.q_http = 429;
+  rec.q_retry_ms = 2500;
+  for (const char* path : {"/v1/chat/completions", "/v1/completions"}) {
+    const bool chat_route = std::string(path) == "/v1/chat/completions";
+    auto r = c.Post(path, chat_route ? chat() : completion(), "application/json");
+    ASSERT_TRUE(r != nullptr);
+    EXPECT_EQ(r->status, 429) << r->body;
+    EXPECT_EQ(r->get_header_value("Retry-After"), "3") << "2,500 ms rounded up";
+    EXPECT_EQ(error_type(r), "rate_limit_error");
+    EXPECT_EQ(error_message(r), "team 0 is over its limit") << "with no sign-in provider the team is 0";
+  }
+  ASSERT_TRUE(wait_for([&] { return rec.count("q.release") == 2; })) << "a SHED gets its release";
+  rec.q_verdict = TND_ADMIT_REJECT;
+  rec.q_http = 0;
+  auto rej = c.Post("/v1/chat/completions", chat(), "application/json");
+  ASSERT_TRUE(rej != nullptr);
+  EXPECT_EQ(rej->status, 403);
+  EXPECT_EQ(error_type(rej), "permission_error");
+  rec.q_verdict = TND_ADMIT_ADMIT;
+  rec.q_status = TND_E_INTERNAL;
+  auto err = c.Post("/v1/completions", completion(), "application/json");
+  ASSERT_TRUE(err != nullptr);
+  EXPECT_EQ(err->status, 500);
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  EXPECT_EQ(rec.count("q.admit"), 4u);
+  EXPECT_EQ(rec.count("q.release"), 2u) << "REJECT and a failed call get no release";
+  EXPECT_EQ(steps(), 0u) << "a refused request must not reach the engine";
+  // Within the limit again: served, and the req_id is never 0 without a sign-in provider.
+  rec.q_status = TND_OK;
+  auto ok = c.Post("/v1/chat/completions", chat(), "application/json");
+  ASSERT_TRUE(ok != nullptr);
+  EXPECT_EQ(ok->status, 200) << ok->body;
+  std::lock_guard<std::mutex> lk(rec.mu);
+  for (uint64_t id : rec.q_admit_ids) EXPECT_NE(id, 0u);
+}
+
+// O1-C / O2-D: with no quota provider, nothing is called and no gate is
+// installed; the plugin host counts no ADMISSION call.
+TEST_F(StructuredOutputHttpTest, WithNoQuotaProviderNoAdmissionCallIsMade) {
+  start_server(base_config());
+  EXPECT_FALSE(install_work_budget(*compiler_, nullptr, nullptr));
+  const uint64_t before = tnd_ph_calls(TND_KIND_ADMISSION);
+  auto c = client();
+  for (int i = 0; i < 20; ++i) {
+    auto r = c.Post("/v1/chat/completions",
+                    chat("\"structured_outputs\":{\"regex\":\"(a|b" + std::to_string(i % 3) + ")\"}"),
+                    "application/json");
+    ASSERT_TRUE(r != nullptr);
+    EXPECT_EQ(r->status, 200) << r->body;
+  }
+  EXPECT_EQ(tnd_ph_calls(TND_KIND_ADMISSION), before);
+  // A 32-byte (v1.0) quota table has no work-budget pointer to read.
+  tnd_admission_v1 old{};
+  old.struct_size = TND_ADMISSION_V1_MIN_SIZE;
+  old.stage = TND_ADMIT_STAGE_QUOTA;
+  old.work_budget = &kRecWorkBudget; // past its struct_size: never read
+  EXPECT_EQ(work_budget_of(&old), nullptr);
+}
+
+// O2-A / O2-B: the work-budget table is asked once per compile miss (never on a
+// grammar already compiled), told once per admitted compile with the same job
+// and request ids, and its refusals reach the client.
+TEST_F(StructuredOutputHttpTest, TheWorkBudgetIsAskedPerCompileAndItsRefusalIsAnswered) {
+  Rec rec;
+  const tnd_admission_v1 quota = rec_quota(true);
+  quota_ = &quota;
+  quota_ctx_ = &rec;
+  start_server(base_config());
+  EXPECT_EQ(rec.attached.load(), 1);
+  auto c = client();
+  const std::string first = "\"structured_outputs\":{\"regex\":\"(yes|no)\"}";
+  for (int i = 0; i < 2; ++i) {
+    auto r = c.Post("/v1/chat/completions", chat(first), "application/json");
+    ASSERT_TRUE(r != nullptr);
+    EXPECT_EQ(r->status, 200) << r->body;
+  }
+  ASSERT_TRUE(wait_for([&] { return rec.count("wb.done") == 1; }));
+  EXPECT_EQ(rec.count("wb.admit"), 1u) << "the second request found the grammar compiled";
+  {
+    std::lock_guard<std::mutex> lk(rec.mu);
+    EXPECT_EQ(rec.wb_done_jobs, rec.wb_admit_jobs);
+    ASSERT_EQ(rec.wb_req_ids.size(), 1u);
+    EXPECT_EQ(rec.wb_req_ids[0], rec.q_admit_ids[0]) << "the compile names the request the quota stage saw";
+    EXPECT_EQ(rec.wb_done_req_ids[0], rec.q_admit_ids[0]);
+    EXPECT_EQ(rec.wb_outcomes[0], TND_WORK_DONE_OK);
+  }
+  // SHED with 429: the client gets 429, rate_limit_error, tenant_compile_budget.
+  rec.wb_verdict = TND_ADMIT_SHED;
+  rec.wb_http = 429;
+  for (const char* path : {"/v1/chat/completions", "/v1/completions"}) {
+    const bool chat_route = std::string(path) == "/v1/chat/completions";
+    const std::string g = std::string("\"structured_outputs\":{\"regex\":\"(x|") + path[4] + ")\"}";
+    auto r = c.Post(path, chat_route ? chat(g) : completion(g), "application/json");
+    ASSERT_TRUE(r != nullptr);
+    EXPECT_EQ(r->status, 429) << r->body;
+    EXPECT_EQ(r->get_header_value("Retry-After"), "2");
+    const auto e = nlohmann::json::parse(r->body)["error"];
+    EXPECT_EQ(e["type"], "rate_limit_error");
+    EXPECT_EQ(e["code"], "tenant_compile_budget");
+    EXPECT_EQ(e["message"], "team is over its compile allowance");
+  }
+  EXPECT_EQ(compiler_->stats().refused_by_gate, 2u);
+  // DEGRADE: the compile runs in the long lane.
+  rec.wb_verdict = TND_ADMIT_DEGRADE;
+  rec.wb_http = 0;
+  const uint64_t long_before = compiler_->stats().lanes.long_admitted;
+  auto d = c.Post("/v1/chat/completions", chat("\"structured_outputs\":{\"regex\":\"(long|lane)\"}"),
+                  "application/json");
+  ASSERT_TRUE(d != nullptr);
+  EXPECT_EQ(d->status, 200) << d->body;
+  EXPECT_EQ(compiler_->stats().lanes.long_admitted, long_before + 1);
+  // A failed call refuses the compile with 500: fail closed.
+  rec.wb_verdict = TND_ADMIT_ADMIT;
+  rec.wb_status = TND_E_INTERNAL;
+  auto f = c.Post("/v1/completions", completion("\"structured_outputs\":{\"regex\":\"(fail|closed)\"}"),
+                  "application/json");
+  ASSERT_TRUE(f != nullptr);
+  EXPECT_EQ(f->status, 500) << f->body;
+  ASSERT_TRUE(wait_for([&] { return rec.count("wb.done") == 2; }));
+  EXPECT_EQ(rec.count("wb.admit"), 5u);
+  EXPECT_EQ(rec.count("wb.done"), 2u) << "a refused compile gets no done";
+  std::lock_guard<std::mutex> lk(rec.mu);
+  EXPECT_EQ(rec.wb_lanes.back(), TND_WORK_LANE_LONG);
 }

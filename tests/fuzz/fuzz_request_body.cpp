@@ -72,7 +72,8 @@ void refusal_is_fine(F &&f) {
 }
 
 void after_decode(ChatCompletionRequest cr) {
-  for (ToolFormat fmt : {ToolFormat::kNone, ToolFormat::kHermes, ToolFormat::kHarmony, ToolFormat::kDeepseekV4}) {
+  for (ToolFormat fmt : {ToolFormat::kNone, ToolFormat::kHermes, ToolFormat::kHarmony, ToolFormat::kDeepseekV4,
+                         ToolFormat::kQwenXml}) {
     refusal_is_fine([&] { check_tool_request(cr, fmt); });
     refusal_is_fine([&] { check_structured_output_request(cr, fmt); });
   }

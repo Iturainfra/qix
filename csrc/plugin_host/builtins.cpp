@@ -25,7 +25,10 @@ constexpr KindInfo kKinds[] = {
      false, "builtin.fused_block", "the per-op path and the mega chain", false},
     {TND_KIND_CONTROL, "control", TND_KIND_CONTROL_VERSION, sizeof(tnd_control_v0), true,
      "builtin.control", "none: no knob is read or set at run time", false},
-    {TND_KIND_ADMISSION, "admission", TND_KIND_ADMISSION_VERSION, sizeof(tnd_admission_v1), false,
+    // The table as v1.0 published it (32 bytes), not today's sizeof: the
+    // work_budget pointer was appended later, and a plugin built before the
+    // append must still load (admission.h, TND_ADMISSION_V1_MIN_SIZE).
+    {TND_KIND_ADMISSION, "admission", TND_KIND_ADMISSION_VERSION, TND_ADMISSION_V1_MIN_SIZE, false,
      "builtin.admission", "admit all, then the deadline refusal", true},
     {TND_KIND_EVENTS, "events", TND_KIND_EVENTS_VERSION, sizeof(tnd_events_v1), false,
      "builtin.events", "no event is written", false},

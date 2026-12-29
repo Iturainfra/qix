@@ -8,10 +8,12 @@ it includes. qix compiles them into one object library
 
 qix changes one thing: the fp8 epilogue. `params.h` gains five `SparseAttnFwdParams`
 fields (`out_fp8`, `out_sf`, `rope_freqs`, `rope_pos`, `sf_ld`, all marked "qix"),
-`config.h`'s `TmaParams` gains `tensor_map_o_fp8`, and `phase1.cuh` gains the branch that
-uses them (`if (params.out_fp8 != nullptr)`, before the bf16 store loop) plus that map's
-encode in `run()`. With `out_fp8` unset the kernel writes what upstream's writes. A
-refresh copies upstream over these files and re-applies that branch.
+`config.h` gains `TmaParams::tensor_map_o_fp8`, `SharedMemoryPlan::bar_o_fp8_staged`, and
+`NamedBarriers::w10_11_sync`, and `phase1.cuh` gains the `!HAVE_ROPE && out_fp8 != nullptr`
+epilogue (WG0 stages bf16 O into `qko_slots[o_slot_idx]`; idle warps 10–11 de-rotate,
+quantise, issue the TMA stores, and write `out_sf`) plus that map's encode in `run()`.
+With `out_fp8` unset the kernel writes what upstream's writes. A refresh copies upstream
+over these files and re-applies that branch.
 
 ## Where they come from
 

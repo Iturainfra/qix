@@ -75,5 +75,33 @@ TEST(BlockArenaTest, ContentHashField) {
     EXPECT_EQ(arena[0].kv_group_id, 5);
 }
 
+TEST(BlockArenaTest, FreeBlockListSupportsLruNewestAndLrfuFallbackToLru) {
+    BlockArena arena(4);
+    FreeBlockList list(arena, arena.sentinel_head_idx(), arena.sentinel_tail_idx());
+    int32_t init[4] = {0, 1, 2, 3};
+    list.append_n(init, 4);
+
+    // LRFU uncached free blocks follow LRU order (oldest first).
+    list.set_policy(EvictionPolicy::LRFU);
+    EXPECT_EQ(list.policy(), EvictionPolicy::LRU);
+    int32_t out = -1;
+    ASSERT_EQ(list.popleft_n(1, &out), 1);
+    EXPECT_EQ(out, 0);
+
+    // NEWEST pops tail (most recently appended).
+    list.set_policy(EvictionPolicy::NEWEST);
+    EXPECT_EQ(list.policy(), EvictionPolicy::NEWEST);
+    ASSERT_EQ(list.popleft_n(1, &out), 1);
+    EXPECT_EQ(out, 3);
+
+    // Grow places new uncached blocks at the eviction front for both LRU and NEWEST.
+    list.set_policy(EvictionPolicy::LRU);
+    list.grow(6);
+    int32_t grown[2] = {-1, -1};
+    ASSERT_EQ(list.popleft_n(2, grown), 2);
+    EXPECT_EQ(grown[0], 4);
+    EXPECT_EQ(grown[1], 5);
+}
+
 } // namespace
 } // namespace tnd

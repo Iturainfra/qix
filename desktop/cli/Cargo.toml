@@ -1,0 +1,20 @@
+[package]
+name = "qix-cli"
+description = "The qix-cli command and the background service it shares with the menu bar app."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "qix-cli"
+path = "src/main.rs"
+
+[features]
+# The key in a file instead of the Keychain, for checks where no Keychain prompt may appear.
+# Never set in a build that ships.
+test-keys = []
+
+[dependencies]
+qix-core = { path = "../core" }
+serde_json = "1"
