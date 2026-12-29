@@ -126,6 +126,24 @@ def mhc_tiled_on() -> bool:
     return os.environ.get("TND_V4_MHC_TILED", "1") == "1"
 
 
+def _resolve_onepass(D: int, onepass: bool | None) -> bool:
+    """The one-pass form (C1): the post+pre kernels in 5 splits
+    (1,024 columns each at V4.1's width 5,120) and the single-pass register-resident
+    reduce-norm kernel (`_hc_reduce_norm_onepass_5_kernel`: no pass-1 global store, no
+    `debug_barrier`, no pass-2 global load). Only an explicit ``onepass=True`` takes it: the
+    V4.1 runner passes it from `tnd.config.v41_mhc_onepass_decision`, read once. None and
+    False keep the kernels' own choice."""
+    if not onepass:
+        return False
+    if D % 5 != 0:
+        raise ValueError(f"onepass mHC requires D divisible by 5, got D={D}")
+    ch = D // 5
+    if ch & (ch - 1) or ch < 16 or ch > 1024:
+        raise ValueError(
+            f"onepass mHC requires D / 5 to be a power of 2 in [16, 1024], got {ch}")
+    return True
+
+
 # THE MEASURED SWITCH (`calibrate_tiled`, run at model load): per hidden size D, the
 # smallest row count from which the tiled pair beat the row kernels at every larger size
 # measured. Without a measurement (a CPU build) `TILED_MIN_ROWS` stands. 2026-10-16,
@@ -803,7 +821,8 @@ def nsplit_for(D: int) -> int:
     """How many splits of the hidden dim the post+pre kernels run: `NSPLIT` (8) when
     ``D`` is a power of two (V4: 512 columns each at 4,096), else the count that
     makes each split the largest power of two dividing ``D``, at most 512 (V4.1:
-    5,120 -> 10 x 512). A split must be at least 16 columns."""
+    5,120 -> 10 x 512; the one-pass form, ``onepass=True``, takes 5 x 1,024 instead).
+    A split must be at least 16 columns."""
     if D <= 0:
         raise ValueError(f"D={D}")
     if D & (D - 1) == 0:
@@ -1252,53 +1271,58 @@ if HAVE_TRITON:
         stream_ptr, pmix_ptr, psq_ptr,
         n_rows,
         D: tl.constexpr, HC: tl.constexpr, MIX: tl.constexpr,
-        BLOCK_D: tl.constexpr, POST: tl.constexpr, PRE: tl.constexpr,
+        BLOCK_D: tl.constexpr, SUB_D: tl.constexpr, POST: tl.constexpr, PRE: tl.constexpr,
         MIX_P2: tl.constexpr,
     ):
-        b = tl.program_id(0)
+        b = tl.program_id(0).to(tl.int64)
         s = tl.program_id(1)
         if b >= n_rows:
             return
-        d = s * BLOCK_D + tl.arange(0, BLOCK_D)
         mrow = tl.arange(0, MIX_P2)                 # MIX = 24 is not a power of two
         mmask = mrow < MIX
         HD: tl.constexpr = HC * D
         res_base = res_ptr + b * HD
-        # the hc copies of this slice, as fp32
-        r0 = tl.load(res_base + 0 * D + d).to(tl.float32)
-        r1 = tl.load(res_base + 1 * D + d).to(tl.float32)
-        r2 = tl.load(res_base + 2 * D + d).to(tl.float32)
-        r3 = tl.load(res_base + 3 * D + d).to(tl.float32)
-        if POST:
-            x = tl.load(x_ptr + b * D + d).to(tl.float32)
-            # new_k = post[k] * x + sum_j comb[j, k] * res_j      (column contraction)
-            cb = comb_ptr + b * HC * HC
-            for k in tl.static_range(HC):
-                pk = tl.load(post_ptr + b * HC + k)
-                nk = (pk * x
-                      + tl.load(cb + 0 * HC + k) * r0 + tl.load(cb + 1 * HC + k) * r1
-                      + tl.load(cb + 2 * HC + k) * r2 + tl.load(cb + 3 * HC + k) * r3)
-                nk = nk.to(tl.bfloat16)
-                tl.store(stream_ptr + b * HD + k * D + d, nk)
-                if k == 0:
-                    n0 = nk.to(tl.float32)
-                elif k == 1:
-                    n1 = nk.to(tl.float32)
-                elif k == 2:
-                    n2 = nk.to(tl.float32)
-                else:
-                    n3 = nk.to(tl.float32)
-            r0 = n0; r1 = n1; r2 = n2; r3 = n3
+        sq = tl.zeros([], dtype=tl.float32)
+        mix = tl.zeros([MIX_P2], dtype=tl.float32)
+        for k0 in tl.static_range(0, BLOCK_D, SUB_D):
+            d = s * BLOCK_D + k0 + tl.arange(0, SUB_D)
+            # the hc copies of this slice, as fp32
+            r0 = tl.load(res_base + 0 * D + d).to(tl.float32)
+            r1 = tl.load(res_base + 1 * D + d).to(tl.float32)
+            r2 = tl.load(res_base + 2 * D + d).to(tl.float32)
+            r3 = tl.load(res_base + 3 * D + d).to(tl.float32)
+            if POST:
+                x = tl.load(x_ptr + b * D + d).to(tl.float32)
+                # new_k = post[k] * x + sum_j comb[j, k] * res_j      (column contraction)
+                cb = comb_ptr + b * HC * HC
+                for k in tl.static_range(HC):
+                    pk = tl.load(post_ptr + b * HC + k)
+                    nk = (pk * x
+                          + tl.load(cb + 0 * HC + k) * r0 + tl.load(cb + 1 * HC + k) * r1
+                          + tl.load(cb + 2 * HC + k) * r2 + tl.load(cb + 3 * HC + k) * r3)
+                    nk = nk.to(tl.bfloat16)
+                    tl.store(stream_ptr + b * HD + k * D + d, nk)
+                    if k == 0:
+                        n0 = nk.to(tl.float32)
+                    elif k == 1:
+                        n1 = nk.to(tl.float32)
+                    elif k == 2:
+                        n2 = nk.to(tl.float32)
+                    else:
+                        n3 = nk.to(tl.float32)
+                r0 = n0; r1 = n1; r2 = n2; r3 = n3
+            if PRE:
+                sq += (tl.sum(r0 * r0, axis=0) + tl.sum(r1 * r1, axis=0)
+                       + tl.sum(r2 * r2, axis=0) + tl.sum(r3 * r3, axis=0))
+                f0 = tl.load(fn_ptr + mrow[:, None] * HD + 0 * D + d[None, :], mask=mmask[:, None], other=0.0).to(tl.float32)
+                mix += tl.sum(f0 * r0[None, :], axis=1)
+                f1 = tl.load(fn_ptr + mrow[:, None] * HD + 1 * D + d[None, :], mask=mmask[:, None], other=0.0).to(tl.float32)
+                mix += tl.sum(f1 * r1[None, :], axis=1)
+                f2 = tl.load(fn_ptr + mrow[:, None] * HD + 2 * D + d[None, :], mask=mmask[:, None], other=0.0).to(tl.float32)
+                mix += tl.sum(f2 * r2[None, :], axis=1)
+                f3 = tl.load(fn_ptr + mrow[:, None] * HD + 3 * D + d[None, :], mask=mmask[:, None], other=0.0).to(tl.float32)
+                mix += tl.sum(f3 * r3[None, :], axis=1)
         if PRE:
-            sq = tl.sum(r0 * r0, axis=0) + tl.sum(r1 * r1, axis=0) + tl.sum(r2 * r2, axis=0) + tl.sum(r3 * r3, axis=0)
-            f0 = tl.load(fn_ptr + mrow[:, None] * HD + 0 * D + d[None, :], mask=mmask[:, None], other=0.0).to(tl.float32)
-            mix = tl.sum(f0 * r0[None, :], axis=1)
-            f1 = tl.load(fn_ptr + mrow[:, None] * HD + 1 * D + d[None, :], mask=mmask[:, None], other=0.0).to(tl.float32)
-            mix += tl.sum(f1 * r1[None, :], axis=1)
-            f2 = tl.load(fn_ptr + mrow[:, None] * HD + 2 * D + d[None, :], mask=mmask[:, None], other=0.0).to(tl.float32)
-            mix += tl.sum(f2 * r2[None, :], axis=1)
-            f3 = tl.load(fn_ptr + mrow[:, None] * HD + 3 * D + d[None, :], mask=mmask[:, None], other=0.0).to(tl.float32)
-            mix += tl.sum(f3 * r3[None, :], axis=1)
             nsplit = tl.num_programs(1)
             tl.store(pmix_ptr + (b * nsplit + s) * MIX + mrow, mix, mask=mmask)
             tl.store(psq_ptr + b * nsplit + s, sq)
@@ -1380,6 +1404,107 @@ if HAVE_TRITON:
             yf = tl.load(ob + d).to(tl.float32)
             out = (yf * r * tl.load(nw_ptr + d).to(tl.float32)).to(tl.bfloat16)
             tl.store(ob + d, out)
+
+    @triton.jit(do_not_specialize=["n_rows", "nsplit"])
+    def _hc_reduce_norm_onepass_5_kernel(
+        stream_ptr, pmix_ptr, psq_ptr, scale_ptr, base_ptr, nw_ptr, pre_in_ptr,
+        out_ptr, post_ptr, comb_ptr, pre_out_ptr,
+        n_rows, nsplit,
+        D: tl.constexpr, HC: tl.constexpr, MIX: tl.constexpr, NSPLIT_P2: tl.constexpr,
+        ITERS: tl.constexpr, NORM_EPS: tl.constexpr, HC_EPS: tl.constexpr,
+        MIX_P2: tl.constexpr, CHUNK: tl.constexpr, PRE_IN: tl.constexpr,
+    ):
+        """Single-pass reduce-norm for widths ``D == 5 * CHUNK`` (V4.1: 5 x 1,024).
+        Keeps all five bf16 reduced chunks in registers, avoiding pass-1's global
+        store, `tl.debug_barrier()`, and pass-2's global reload of `out`."""
+        b = tl.program_id(0).to(tl.int64)
+        if b >= n_rows:
+            return
+        HD: tl.constexpr = HC * D
+        # --- gather the partials
+        sp = tl.arange(0, NSPLIT_P2)
+        smask = sp < nsplit
+        sq = tl.sum(tl.load(psq_ptr + b * nsplit + sp, mask=smask, other=0.0), axis=0)
+        mrow = tl.arange(0, MIX_P2)
+        mmask = mrow < MIX
+        mixes = tl.sum(tl.load(pmix_ptr + (b * nsplit + sp)[:, None] * MIX + mrow[None, :],
+                               mask=smask[:, None] & mmask[None, :], other=0.0), axis=0)
+        rs = tl.rsqrt(sq / HD + NORM_EPS)
+        mixes = mixes * rs
+        # --- split + Sinkhorn (exact match to _hc_reduce_norm_kernel)
+        h = tl.arange(0, HC)
+        s0 = tl.load(scale_ptr + 0).to(tl.float32)
+        s1 = tl.load(scale_ptr + 1).to(tl.float32)
+        s2 = tl.load(scale_ptr + 2).to(tl.float32)
+        m_pre = tl.sum(tl.where(mrow[None, :] == h[:, None], mixes[None, :], 0.0), axis=1)
+        m_post = tl.sum(tl.where(mrow[None, :] == (HC + h)[:, None], mixes[None, :], 0.0), axis=1)
+        pre = tl.sigmoid(m_pre * s0 + tl.load(base_ptr + h).to(tl.float32)) + HC_EPS
+        post = 2.0 * tl.sigmoid(m_post * s1 + tl.load(base_ptr + HC + h).to(tl.float32))
+        off = 2 * HC + h[:, None] * HC + h[None, :]
+        m_comb = tl.sum(tl.where(mrow[None, None, :] == off[:, :, None], mixes[None, None, :], 0.0), axis=2)
+        c = m_comb * s2 + tl.load(base_ptr + off).to(tl.float32)
+        c = c - tl.max(c, axis=1)[:, None]
+        c = tl.exp(c)
+        c = c / tl.sum(c, axis=1)[:, None]
+        c = c + HC_EPS
+        c = c / (tl.sum(c, axis=0)[None, :] + HC_EPS)
+        for _ in tl.static_range(ITERS - 1):
+            c = c / (tl.sum(c, axis=1)[:, None] + HC_EPS)
+            c = c / (tl.sum(c, axis=0)[None, :] + HC_EPS)
+        tl.store(post_ptr + b * HC + h, post)
+        tl.store(comb_ptr + b * HC * HC + off - 2 * HC, c)
+        tl.store(pre_out_ptr + b * HC + h, pre)
+        if PRE_IN:
+            pre = tl.load(pre_in_ptr + b * HC + h).to(tl.float32)
+        # --- single-pass reduce + RMSNorm over 5 chunks of CHUNK columns in registers
+        sb = stream_ptr + b * HD
+        ob = out_ptr + b * D
+        p0 = tl.sum(tl.where(h == 0, pre, 0.0), axis=0)
+        p1 = tl.sum(tl.where(h == 1, pre, 0.0), axis=0)
+        p2 = tl.sum(tl.where(h == 2, pre, 0.0), axis=0)
+        p3 = tl.sum(tl.where(h == 3, pre, 0.0), axis=0)
+        co = tl.arange(0, CHUNK)
+        d0 = 0 * CHUNK + co
+        yb0 = (p0 * tl.load(sb + 0 * D + d0).to(tl.float32)
+               + p1 * tl.load(sb + 1 * D + d0).to(tl.float32)
+               + p2 * tl.load(sb + 2 * D + d0).to(tl.float32)
+               + p3 * tl.load(sb + 3 * D + d0).to(tl.float32)).to(tl.bfloat16)
+        yf0 = yb0.to(tl.float32)
+        ss = tl.sum(yf0 * yf0, axis=0)
+        d1 = 1 * CHUNK + co
+        yb1 = (p0 * tl.load(sb + 0 * D + d1).to(tl.float32)
+               + p1 * tl.load(sb + 1 * D + d1).to(tl.float32)
+               + p2 * tl.load(sb + 2 * D + d1).to(tl.float32)
+               + p3 * tl.load(sb + 3 * D + d1).to(tl.float32)).to(tl.bfloat16)
+        yf1 = yb1.to(tl.float32)
+        ss += tl.sum(yf1 * yf1, axis=0)
+        d2 = 2 * CHUNK + co
+        yb2 = (p0 * tl.load(sb + 0 * D + d2).to(tl.float32)
+               + p1 * tl.load(sb + 1 * D + d2).to(tl.float32)
+               + p2 * tl.load(sb + 2 * D + d2).to(tl.float32)
+               + p3 * tl.load(sb + 3 * D + d2).to(tl.float32)).to(tl.bfloat16)
+        yf2 = yb2.to(tl.float32)
+        ss += tl.sum(yf2 * yf2, axis=0)
+        d3 = 3 * CHUNK + co
+        yb3 = (p0 * tl.load(sb + 0 * D + d3).to(tl.float32)
+               + p1 * tl.load(sb + 1 * D + d3).to(tl.float32)
+               + p2 * tl.load(sb + 2 * D + d3).to(tl.float32)
+               + p3 * tl.load(sb + 3 * D + d3).to(tl.float32)).to(tl.bfloat16)
+        yf3 = yb3.to(tl.float32)
+        ss += tl.sum(yf3 * yf3, axis=0)
+        d4 = 4 * CHUNK + co
+        yb4 = (p0 * tl.load(sb + 0 * D + d4).to(tl.float32)
+               + p1 * tl.load(sb + 1 * D + d4).to(tl.float32)
+               + p2 * tl.load(sb + 2 * D + d4).to(tl.float32)
+               + p3 * tl.load(sb + 3 * D + d4).to(tl.float32)).to(tl.bfloat16)
+        yf4 = yb4.to(tl.float32)
+        ss += tl.sum(yf4 * yf4, axis=0)
+        r = tl.rsqrt(ss / D + NORM_EPS)
+        tl.store(ob + d0, (yb0.to(tl.float32) * r * tl.load(nw_ptr + d0).to(tl.float32)).to(tl.bfloat16))
+        tl.store(ob + d1, (yb1.to(tl.float32) * r * tl.load(nw_ptr + d1).to(tl.float32)).to(tl.bfloat16))
+        tl.store(ob + d2, (yb2.to(tl.float32) * r * tl.load(nw_ptr + d2).to(tl.float32)).to(tl.bfloat16))
+        tl.store(ob + d3, (yb3.to(tl.float32) * r * tl.load(nw_ptr + d3).to(tl.float32)).to(tl.bfloat16))
+        tl.store(ob + d4, (yb4.to(tl.float32) * r * tl.load(nw_ptr + d4).to(tl.float32)).to(tl.bfloat16))
 
     @triton.jit(do_not_specialize=["one", "n_rows"])
     def _hc_post_pre_tiled_kernel(
@@ -1540,7 +1665,7 @@ def hc_step(x, residual, post, comb, hc_fn, hc_scale, hc_base, hc_mult: int,
             nsplit: int | None = None, tiled: bool | None = None, dot: str | None = None,
             block_m: int | None = None, num_warps: int | None = None,
             block_k: int | None = None, block_r: int | None = None,
-            block_dr: int | None = None):
+            block_dr: int | None = None, onepass: bool | None = None):
     """`hc_post(x, residual, post, comb)` then `hc_pre` + weighted RMSNorm on the result.
 
     ``x=None``: no post (the stream IS `residual`; the step's first layer).
@@ -1552,12 +1677,15 @@ def hc_step(x, residual, post, comb, hc_fn, hc_scale, hc_base, hc_mult: int,
     and tile (None reads `TND_V4_MHC_DOT` / `TND_V4_MHC_BLOCK_M` / `TND_V4_MHC_WARPS` /
     `TND_V4_MHC_BLOCK_K`, else the measured choice); ``block_r``, ``block_dr``: the
     tiled reduce's tile (`reduce_launch`).
+    ``onepass``: True takes the one-pass form (`_resolve_onepass`); None keeps the kernels'
+    own choice.
     Returns ``(stream [B, hc, D] bf16, x_normed [B, D] bf16, post [B, hc], comb [B, hc, hc])``.
     The reduce uses the `pre` this call computes (V4's order).
     """
     return _hc_step_impl(x, residual, post, comb, hc_fn, hc_scale, hc_base, hc_mult,
                          sinkhorn_iters, norm_eps, hc_eps, norm_weight, None, nsplit,
-                         tiled, dot, block_m, num_warps, block_k, block_r, block_dr)[:4]
+                         tiled, dot, block_m, num_warps, block_k, block_r, block_dr,
+                         onepass=onepass)[:4]
 
 
 def hc_step_chained(x, residual, post, comb, hc_fn, hc_scale, hc_base, hc_mult: int,
@@ -1565,7 +1693,8 @@ def hc_step_chained(x, residual, post, comb, hc_fn, hc_scale, hc_base, hc_mult: 
                     pre_in, nsplit: int | None = None, tiled: bool | None = None,
                     dot: str | None = None, block_m: int | None = None,
                     num_warps: int | None = None, block_k: int | None = None,
-                    block_r: int | None = None, block_dr: int | None = None):
+                    block_r: int | None = None, block_dr: int | None = None,
+                    onepass: bool | None = None):
     """`hc_step` in V4.1's order (reference ``Block.forward``): the reduce uses
     ``pre_in [B, hc]`` fp32, the `pre` the PREVIOUS sublayer computed, and the `pre`
     this call computes comes back as a fifth value for the next sublayer.
@@ -1578,29 +1707,33 @@ def hc_step_chained(x, residual, post, comb, hc_fn, hc_scale, hc_base, hc_mult: 
     if not (HAVE_TRITON and residual.is_cuda):
         return hc_step_chained_torch(x, residual, post, comb, hc_fn, hc_scale, hc_base,
                                      hc_mult, sinkhorn_iters, norm_eps, hc_eps, norm_weight,
-                                     pre_in, nsplit=nsplit, block_k=block_k, block_dr=block_dr)
+                                     pre_in, nsplit=nsplit, block_k=block_k, block_dr=block_dr,
+                                     onepass=onepass)
     return _hc_step_impl(x, residual, post, comb, hc_fn, hc_scale, hc_base, hc_mult,
                          sinkhorn_iters, norm_eps, hc_eps, norm_weight, pre_in, nsplit,
-                         tiled, dot, block_m, num_warps, block_k, block_r, block_dr)
+                         tiled, dot, block_m, num_warps, block_k, block_r, block_dr,
+                         onepass=onepass)
 
 
 def _hc_step_impl(x, residual, post, comb, hc_fn, hc_scale, hc_base, hc_mult: int,
                   sinkhorn_iters: int, norm_eps: float, hc_eps: float, norm_weight,
                   pre_in, nsplit, tiled, dot, block_m, num_warps, block_k=None,
-                  block_r=None, block_dr=None):
+                  block_r=None, block_dr=None, onepass: bool | None = None):
     """The launches behind `hc_step` (``pre_in=None``) and `hc_step_chained`."""
     lead = residual.shape[:-2]
     HC, D = residual.shape[-2], residual.shape[-1]
     if HC != 4:
         raise ValueError(f"the fused mHC step is written for hc_mult=4, got {HC}")
+    use_onepass = _resolve_onepass(D, onepass) and (nsplit is None or nsplit == 5)
     if nsplit is None:
-        nsplit = nsplit_for(D)
+        nsplit = 5 if use_onepass else nsplit_for(D)
     split_width(D, nsplit)
     res = residual.reshape(-1, HC, D)
     if res.dtype != torch.bfloat16:
         raise ValueError("the fused mHC step expects a bf16 stream")
     B = res.shape[0]
     if (tiled is None and hc_fn is not None and pre_in is None and dot is None
+            and onepass is None and not use_onepass
             and block_m is None and num_warps is None and block_k is None and block_r is None
             and block_dr is None and res.is_cuda and small_takes(D, B)
             and small_eligible(hc_fn.dtype, D, HC, hc_fn.shape[0])):
@@ -1610,6 +1743,7 @@ def _hc_step_impl(x, residual, post, comb, hc_fn, hc_scale, hc_base, hc_mult: in
         return (stream.reshape(residual.shape), out.reshape(*lead, D),
                 post2.reshape(*lead, HC), comb2.reshape(*lead, HC, HC), pre2.reshape(*lead, HC))
     if (tiled is None and hc_fn is not None and pre_in is None and dot is None and x is not None
+            and onepass is None and not use_onepass
             and block_m is None and num_warps is None and block_k is None and block_r is None
             and block_dr is None and dg_takes(D, B) and res.is_cuda):
         r = _hc_step_dg(x, res, post, comb, hc_fn, hc_scale, hc_base, sinkhorn_iters, norm_eps,
@@ -1619,6 +1753,7 @@ def _hc_step_impl(x, residual, post, comb, hc_fn, hc_scale, hc_base, hc_mult: in
             return (stream.reshape(residual.shape), out.reshape(*lead, D),
                     post2.reshape(*lead, HC), comb2.reshape(*lead, HC, HC), None)
     if (tiled is None and hc_fn is not None and pre_in is None and dot is None
+            and onepass is None and not use_onepass
             and block_m is None and num_warps is None and block_k is None and block_r is None
             and block_dr is None and B >= _CUDA_FROM.get(D, 1 << 62)
             and cuda_eligible(hc_fn.dtype, D, HC, hc_fn.shape[0])):
@@ -1670,9 +1805,10 @@ def _hc_step_impl(x, residual, post, comb, hc_fn, hc_scale, hc_base, hc_mult: in
             MIX_P2=triton.next_power_of_2(MIX), BLOCK_M=bm, BLOCK_K=min(bk, bd),
             DOT=mode, num_warps=warps)
     else:
+        bd = D // nsplit
         _hc_post_pre_kernel[(B, nsplit)](
             xin, res, post_c, comb_c, fn, stream, pmix, psq, B,
-            D=D, HC=HC, MIX=MIX, BLOCK_D=D // nsplit, POST=do_post, PRE=do_pre,
+            D=D, HC=HC, MIX=MIX, BLOCK_D=bd, SUB_D=min(bd, 512), POST=do_post, PRE=do_pre,
             MIX_P2=triton.next_power_of_2(MIX), num_warps=8)
     if not do_pre:
         return stream.reshape(residual.shape), None, None, None, None
@@ -1689,7 +1825,15 @@ def _hc_step_impl(x, residual, post, comb, hc_fn, hc_scale, hc_base, hc_mult: in
         pre_c = pre2                               # unused pointer
     if D % min(BLOCK_DR, D):
         raise ValueError(f"D={D} must be a multiple of {min(BLOCK_DR, D)}")
-    if tiled:
+    if use_onepass:
+        _hc_reduce_norm_onepass_5_kernel[(B,)](
+            stream, pmix, psq, hc_scale, hc_base,
+            norm_weight, pre_c, out, post2, comb2, pre2, B, nsplit,
+            D=D, HC=HC, MIX=MIX, NSPLIT_P2=max(2, triton.next_power_of_2(nsplit)),
+            ITERS=int(sinkhorn_iters), NORM_EPS=norm_eps, HC_EPS=hc_eps,
+            MIX_P2=triton.next_power_of_2(MIX), CHUNK=D // 5,
+            PRE_IN=pre_in is not None, num_warps=8)
+    elif tiled:
         br, bdr = reduce_launch(D, block_r, block_dr)
         bdr = min(bdr, D)
         if D % bdr:
@@ -1716,7 +1860,7 @@ def _hc_step_impl(x, residual, post, comb, hc_fn, hc_scale, hc_base, hc_mult: in
 def hc_step_tiled_torch(x, residual, post, comb, hc_fn, hc_scale, hc_base, hc_mult: int,
                         sinkhorn_iters: int, norm_eps: float, hc_eps: float, norm_weight,
                         nsplit: int | None = None, block_m: int = BLOCK_M, block_k: int | None = None,
-                        block_dr: int | None = None):
+                        block_dr: int | None = None, onepass: bool | None = None):
     """The tiled pair's arithmetic in torch: the CPU twin of `hc_step(tiled=True)`.
 
     Same arguments and results as `hc_step`. It repeats what the kernels do, in
@@ -1732,25 +1876,27 @@ def hc_step_tiled_torch(x, residual, post, comb, hc_fn, hc_scale, hc_base, hc_mu
     """
     return _hc_step_torch_impl(x, residual, post, comb, hc_fn, hc_scale, hc_base, hc_mult,
                                sinkhorn_iters, norm_eps, hc_eps, norm_weight, None, nsplit,
-                               block_m, block_k, block_dr)[:4]
+                               block_m, block_k, block_dr, onepass=onepass)[:4]
 
 
 def hc_step_chained_torch(x, residual, post, comb, hc_fn, hc_scale, hc_base, hc_mult: int,
                           sinkhorn_iters: int, norm_eps: float, hc_eps: float, norm_weight,
                           pre_in, nsplit: int | None = None, block_m: int = BLOCK_M,
-                          block_k: int | None = None, block_dr: int | None = None):
+                          block_k: int | None = None, block_dr: int | None = None,
+                          onepass: bool | None = None):
     """The CPU twin of `hc_step_chained`: `hc_step_tiled_torch` with the reduce
     weighted by ``pre_in`` and the computed `pre` returned fifth."""
     return _hc_step_torch_impl(x, residual, post, comb, hc_fn, hc_scale, hc_base, hc_mult,
                                sinkhorn_iters, norm_eps, hc_eps, norm_weight, pre_in, nsplit,
-                               block_m, block_k, block_dr)
+                               block_m, block_k, block_dr, onepass=onepass)
 
 
 def _hc_step_torch_impl(x, residual, post, comb, hc_fn, hc_scale, hc_base, hc_mult: int,
                         sinkhorn_iters: int, norm_eps: float, hc_eps: float, norm_weight,
-                        pre_in, nsplit, block_m, block_k, block_dr):
+                        pre_in, nsplit, block_m, block_k, block_dr, onepass: bool | None = None):
     lead = residual.shape[:-2]
     HC, D = residual.shape[-2], residual.shape[-1]
+    use_onepass = _resolve_onepass(D, onepass) and (nsplit is None or nsplit == 5)
     # None: the tile the kernels would take for this D (the env or the measured
     # choice), so a twin and a kernel called without a tile agree by construction
     if block_k is None or block_dr is None:
@@ -1759,11 +1905,11 @@ def _hc_step_torch_impl(x, residual, post, comb, hc_fn, hc_scale, hc_base, hc_mu
         if block_k is None:
             block_k = tiled_launch(D=D, form=form)[2]
         if block_dr is None:
-            block_dr = reduce_launch(D)[1]
+            block_dr = (D // 5) if use_onepass else reduce_launch(D)[1]
     if HC != 4:
         raise ValueError(f"the fused mHC step is written for hc_mult=4, got {HC}")
     if nsplit is None:
-        nsplit = nsplit_for(D)
+        nsplit = 5 if use_onepass else nsplit_for(D)
     split_width(D, nsplit)
     res = residual.reshape(-1, HC, D)
     if res.dtype != torch.bfloat16:

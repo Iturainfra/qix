@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <set>
 #include <stdexcept>
 
@@ -47,14 +49,41 @@ std::string str(const json &j, const std::string &where) {
   return j.get<std::string>();
 }
 
+uint64_t saturate_u64(double x) {
+  if (!(x > 0.0)) return 0;
+  constexpr double kTwoTo64 = 18446744073709551616.0;  // 2^64; every finite double below it fits in uint64_t
+  if (x >= kTwoTo64) return std::numeric_limits<uint64_t>::max();
+  return static_cast<uint64_t>(x);
+}
+
+uint64_t sat_mul_u64(uint64_t a, uint64_t b) {
+  if (a == 0 || b == 0) return 0;
+  if (a > std::numeric_limits<uint64_t>::max() / b) return std::numeric_limits<uint64_t>::max();
+  return a * b;
+}
+
+uint64_t sat_add_u64(uint64_t a, uint64_t b) {
+  if (a > std::numeric_limits<uint64_t>::max() - b) return std::numeric_limits<uint64_t>::max();
+  return a + b;
+}
+
 int positive_int(const json &j, const std::string &where) {
-  if (!j.is_number_integer() || j.get<int>() < 1) fail(where, "must be a positive integer");
-  return j.get<int>();
+  if (!j.is_number_integer()) fail(where, "must be a positive integer");
+  if (j.is_number_unsigned()) {
+    const uint64_t u = j.get<uint64_t>();
+    if (u < 1 || u > static_cast<uint64_t>(std::numeric_limits<int>::max()))
+      fail(where, "must be a positive integer");
+    return static_cast<int>(u);
+  }
+  const long long v = j.get<long long>();
+  if (v < 1 || v > std::numeric_limits<int>::max()) fail(where, "must be a positive integer");
+  return static_cast<int>(v);
 }
 
 // "0.95", 0.95 and 4 all become the flag's text form.
 std::string scalar_text(const json &j, const std::string &where) {
   if (j.is_string()) return j.get<std::string>();
+  if (j.is_number_unsigned()) return std::to_string(j.get<uint64_t>());
   if (j.is_number_integer()) return std::to_string(j.get<long long>());
   if (j.is_number_float()) {
     std::string s = j.dump();
@@ -134,8 +163,13 @@ bool is_pack_quantized_int4(const json &q) {
     if (!strategy || !strategy->is_string() || strategy->get<std::string>() != "group") continue;
     if (!symmetric || !symmetric->is_boolean() || !symmetric->get<bool>()) continue;
     if (!group_size || !group_size->is_number_integer()) continue;
-    const long long size = group_size->get<long long>();
-    if (size > 0 && size % 8 == 0) return true;
+    if (group_size->is_number_unsigned()) {
+      const uint64_t u = group_size->get<uint64_t>();
+      if (u > 0 && u % 8 == 0) return true;
+    } else {
+      const long long size = group_size->get<long long>();
+      if (size > 0 && size % 8 == 0) return true;
+    }
   }
   return false;
 }
@@ -232,8 +266,18 @@ ModelFacts facts_from_config(const std::string &model, const json *cfg) {
   bool fused_expert_keys = false;  // the count came from num_local_experts / num_experts
   for (const char *key : {"n_routed_experts", "num_local_experts", "num_experts"}) {
     for (const json *src : {get(text, key), get(*cfg, key)}) {
-      if (src && src->is_number_integer() && src->get<long long>() > 0) {
-        f.n_routed_experts = static_cast<int>(src->get<long long>());
+      if (!src || !src->is_number_integer()) continue;
+      if (src->is_number_unsigned()) {
+        const uint64_t u = src->get<uint64_t>();
+        if (u > 0) {
+          constexpr uint64_t kMaxInt = static_cast<uint64_t>(std::numeric_limits<int>::max());
+          f.n_routed_experts = static_cast<int>(std::min(u, kMaxInt));
+          fused_expert_keys = std::string(key) != "n_routed_experts";
+          break;
+        }
+      } else if (const long long v = src->get<long long>(); v > 0) {
+        constexpr long long kMaxInt = static_cast<long long>(std::numeric_limits<int>::max());
+        f.n_routed_experts = static_cast<int>(std::min(v, kMaxInt));
         fused_expert_keys = std::string(key) != "n_routed_experts";
         break;
       }
@@ -259,8 +303,16 @@ ModelFacts facts_from_config(const std::string &model, const json *cfg) {
   // Dense 16-bit weight bytes from the config. The count follows the grouped-attention
   // layout (k and v use the kv heads), so Qwen2.5-7B comes out at 15.2 GB, its checkpoint size.
   auto positive = [&](const char *key) -> long long {
-    for (const json *src : {get(text, key), get(*cfg, key)})
-      if (src && src->is_number_integer() && src->get<long long>() > 0) return src->get<long long>();
+    constexpr long long kMaxConfigDim = std::numeric_limits<long long>::max() / 8;
+    for (const json *src : {get(text, key), get(*cfg, key)}) {
+      if (!src || !src->is_number_integer()) continue;
+      if (src->is_number_unsigned()) {
+        const uint64_t u = src->get<uint64_t>();
+        if (u > 0) return u > static_cast<uint64_t>(kMaxConfigDim) ? kMaxConfigDim : static_cast<long long>(u);
+      } else if (const long long v = src->get<long long>(); v > 0) {
+        return std::min(v, kMaxConfigDim);
+      }
+    }
     return 0;
   };
   const long long layers = positive("num_hidden_layers"), hidden = positive("hidden_size");
@@ -270,8 +322,9 @@ ModelFacts facts_from_config(const std::string &model, const json *cfg) {
   if (inter == 0) inter = 4 * hidden;
   if (kv_heads == 0) kv_heads = heads;
   if (head_dim == 0 && heads > 0) head_dim = hidden / heads;
-  f.num_attention_heads = static_cast<int>(heads);
-  f.num_key_value_heads = static_cast<int>(kv_heads);
+  constexpr long long kMaxInt = static_cast<long long>(std::numeric_limits<int>::max());
+  f.num_attention_heads = static_cast<int>(std::min(heads, kMaxInt));
+  f.num_key_value_heads = static_cast<int>(std::min(kv_heads, kMaxInt));
   f.intermediate_size = inter;
   if (layers > 0 && hidden > 0 && vocab > 0 && heads > 0 && head_dim > 0) {
     const bool tied = truthy(get(text, "tie_word_embeddings")) || truthy(get(*cfg, "tie_word_embeddings"));
@@ -314,8 +367,10 @@ ModelFacts facts_from_config(const std::string &model, const json *cfg) {
       // one-output gate sit in every layer.
       const double shared = 3.0 * hidden * positive("shared_expert_intermediate_size") + hidden;
       per_layer_dense = (kv_layers * full + linear_layers * linear) / layers + shared;
-      f.linear_state_bytes_per_request = static_cast<uint64_t>(
-          linear_layers * (conv_dim * lin_k * 2.0 + static_cast<double>(lin_vh) * lin_kd * lin_vd * 4.0 + 4.0));
+      f.linear_state_bytes_per_request = saturate_u64(
+          static_cast<double>(linear_layers) *
+          (conv_dim * static_cast<double>(lin_k) * 2.0 +
+           static_cast<double>(lin_vh) * static_cast<double>(lin_kd) * static_cast<double>(lin_vd) * 4.0 + 4.0));
     }
     const double embed = (tied ? 1.0 : 2.0) * vocab * hidden;
     // A MoE named by num_local_experts / num_experts (gpt-oss, Qwen3-MoE, Mixtral, Qwen2-MoE)
@@ -343,7 +398,7 @@ ModelFacts facts_from_config(const std::string &model, const json *cfg) {
       const double router = static_cast<double>(hidden) * *f.n_routed_experts;
       const double bytes = layers * (experts * expert_bytes + per_layer_dense * dense_bytes + router * 2.0) +
                            embed * 2.0;
-      f.approx_weight_bytes = static_cast<uint64_t>(bytes);
+      f.approx_weight_bytes = saturate_u64(bytes);
       f.expert_weights = layers * experts;
       f.linear_weights = layers * per_layer_dense;
       f.wide_weights = layers * router + embed;
@@ -367,7 +422,7 @@ ModelFacts facts_from_config(const std::string &model, const json *cfg) {
     } else {
       const double mlp = 3.0 * hidden * inter;
       const double params = layers * (attention + mlp) + embed;
-      f.approx_weight_bytes = static_cast<uint64_t>(params * 2.0);
+      f.approx_weight_bytes = saturate_u64(params * 2.0);
       f.linear_weights = layers * (attention + mlp);
       f.wide_weights = embed;
     }
@@ -377,7 +432,8 @@ ModelFacts facts_from_config(const std::string &model, const json *cfg) {
     // full-attention layers count; its linear layers hold the state above instead.
     const bool mla = positive("kv_lora_rank") > 0;
     if (!mla && !f.has_compress_ratios && (!linear_hybrid || hybrid_known) && kv_layers > 0)
-      f.kv_bytes_per_token = static_cast<uint64_t>(2 * kv_heads * head_dim * 2 * kv_layers);
+      f.kv_bytes_per_token = sat_mul_u64(sat_mul_u64(4, static_cast<uint64_t>(kv_heads)),
+                                         sat_mul_u64(static_cast<uint64_t>(head_dim), static_cast<uint64_t>(kv_layers)));
   }
   return f;
 }
@@ -426,8 +482,8 @@ uint64_t resident_weight_bytes(const ModelFacts &f) {
   } else if (!q.empty()) {
     return 0;
   }
-  return static_cast<uint64_t>(f.expert_weights * expert_b + f.linear_weights * linear_b +
-                               f.wide_weights * 2.0);
+  return saturate_u64(f.expert_weights * expert_b + f.linear_weights * linear_b +
+                      f.wide_weights * 2.0);
 }
 
 FitCheck check_fit(const GpuInfo &gpu, const ModelFacts &facts) {
@@ -439,10 +495,10 @@ FitCheck check_fit(const GpuInfo &gpu, const ModelFacts &facts) {
   if (c.gpu_memory == 0 || c.weights == 0 || kv_per_token == 0) return c;
   c.known = true;
   c.headroom = std::max(kFitHeadroomFloorBytes,
-                        static_cast<uint64_t>(kFitHeadroomFraction * static_cast<double>(c.gpu_memory)));
-  c.min_kv = kFitMinKvBlocks * kFitBlockTokens * kv_per_token;
-  c.min_state = kFitMinStateRows * facts.linear_state_bytes_per_request;
-  c.need = c.weights + c.headroom + c.min_kv + c.min_state;
+                        saturate_u64(kFitHeadroomFraction * static_cast<double>(c.gpu_memory)));
+  c.min_kv = sat_mul_u64(kFitMinKvBlocks * kFitBlockTokens, kv_per_token);
+  c.min_state = sat_mul_u64(kFitMinStateRows, facts.linear_state_bytes_per_request);
+  c.need = sat_add_u64(sat_add_u64(c.weights, c.headroom), sat_add_u64(c.min_kv, c.min_state));
   c.fits = c.need <= c.gpu_memory;
   return c;
 }
@@ -474,11 +530,11 @@ FitCheck check_tp_fit(const GpuInfo &gpu, const ModelFacts &facts, int width) {
   const uint64_t kv = static_cast<uint64_t>(facts.num_key_value_heads);
   // KV heads one rank holds: kv / width, or one replicated head when width > kv.
   const uint64_t kv_local = kv % w == 0 ? kv / w : 1;
-  c.weights = (c.weights + w - 1) / w;
-  c.min_kv = c.min_kv / kv * kv_local;
+  c.weights = c.weights / w + (c.weights % w != 0 ? 1 : 0);
+  c.min_kv = sat_mul_u64(c.min_kv / kv, kv_local);
   // The linear-attention state of a hybrid model is not split: no TP path shards it, so each rank
   // keeps the whole of check_fit's min_state.
-  c.need = c.weights + c.headroom + c.min_kv + c.min_state;
+  c.need = sat_add_u64(sat_add_u64(c.weights, c.headroom), sat_add_u64(c.min_kv, c.min_state));
   c.fits = c.need <= c.gpu_memory;
   return c;
 }

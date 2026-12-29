@@ -91,12 +91,14 @@ private:
 //             shared-prefix-cache-survival path needs.
 //   NEWEST  — pop the most-recently-freed block (tail / MRU). The old LIFO
 //             behaviour, kept opt-in.
-//   PRIORITY / LARGEST — not yet implemented; the BlockManager parser
-//             fail-opens these to LRU (documented in block_manager.cpp).
+//   PRIORITY / LARGEST — not implemented as free-pool orderings; the
+//             BlockManager parser fails them open to LRU (block_manager.cpp),
+//             and the list pops them from the head as LRU.
 //   LRFU    — BlockManager keeps the cached free blocks in a heap keyed by
 //             log2(crf) + log2(1 + 1/depth) and evicts the lowest key first.
 //             This list then holds only the uncached free blocks, in LRU
 //             order, and they go before any cached block.
+// The numeric values are kept as they are: a new policy gets the next value.
 enum class EvictionPolicy : uint8_t { LRU = 0, NEWEST = 1, PRIORITY = 2, LARGEST = 3, LRFU = 4 };
 
 // Intrusive doubly-linked free block list with O(1) pop, push, and remove-by-ID.
@@ -163,16 +165,7 @@ public:
         BlockMeta* arena_data = arena_->data();
         uint8_t* in_free_data = in_free_.data();
 
-        if (policy_ == EvictionPolicy::LRU) {
-            int32_t current = arena_data[head_].next;
-            for (int32_t i = 0; i < count; ++i) {
-                out_ids[i] = current;
-                in_free_data[current] = 0;
-                current = arena_data[current].next;
-            }
-            arena_data[head_].next = current;
-            arena_data[current].prev = head_;
-        } else {
+        if (policy_ == EvictionPolicy::NEWEST) {
             int32_t current = arena_data[tail_].prev;
             for (int32_t i = 0; i < count; ++i) {
                 out_ids[i] = current;
@@ -181,6 +174,15 @@ public:
             }
             arena_data[tail_].prev = current;
             arena_data[current].next = tail_;
+        } else {
+            int32_t current = arena_data[head_].next;
+            for (int32_t i = 0; i < count; ++i) {
+                out_ids[i] = current;
+                in_free_data[current] = 0;
+                current = arena_data[current].next;
+            }
+            arena_data[head_].next = current;
+            arena_data[current].prev = head_;
         }
         num_free_ -= count;
         return count;
@@ -233,8 +235,9 @@ public:
 
     // Grow the arena to new_num_blocks blocks and put the new ids
     // (old count .. new_num_blocks-1) where the next pop takes them first:
-    // after the head under LRU, before the tail otherwise (popleft_n takes from
-    // the tail for every non-LRU policy). A new block holds no prefix-cache
+    // before the tail under NEWEST, after the head otherwise (popleft_n takes
+    // from the tail only for NEWEST and from the head for LRU/LRFU). A new
+    // block holds no prefix-cache
     // content, so taking it first keeps cached blocks alive longer. The
     // sentinels move to the arena's new end; the free blocks already listed
     // keep their order. No-op when new_num_blocks <= the arena's size.
@@ -264,7 +267,7 @@ public:
         }
 
         // Splice old .. new_num_blocks-1 in between `before` and `after`.
-        const int32_t before = policy_ == EvictionPolicy::LRU ? head_ : a[tail_].prev;
+        const int32_t before = policy_ == EvictionPolicy::NEWEST ? a[tail_].prev : head_;
         const int32_t after = a[before].next;
         int32_t prev = before;
         for (int32_t id = old; id < new_num_blocks; ++id) {

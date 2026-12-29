@@ -15,7 +15,7 @@ struct KindInfo {
   uint32_t kind;
   const char *name;        // config spelling: "model_source"
   uint32_t version;        // TND_KIND_<X>_VERSION
-  uint32_t table_size;     // sizeof the v1.0 (or v0) call table
+  uint32_t table_size;     // the v1.0 (or v0) call table's size as first published
   bool exclusive;          // at most one provider may be selected
   const char *builtin;     // "builtin.model_source"
   const char *builtin_what;  // where the builtin lives today
@@ -34,6 +34,7 @@ struct PluginEntry {
   std::string name;
   std::string path;
   bool enabled = true;
+  bool required = false;                        // any refusal stops start-up
   std::vector<uint32_t> kinds;                  // declared, required, non-empty
   std::map<std::string, std::string> config;    // returned by host_api.config_get
 };

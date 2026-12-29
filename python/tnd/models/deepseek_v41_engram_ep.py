@@ -47,7 +47,26 @@ from tnd.models.row_exchange import RowShardExchange
 # call can exceed.
 DEFAULT_CAPACITY = 4096
 
-__all__ = ["EngramExchange", "ThreadTransport", "Transport"]
+__all__ = ["EngramExchange", "EngramPrefetchHandle", "ThreadTransport", "Transport"]
+
+# The overlap (D1): each Engram layer's row exchange is issued ahead of its layer (layer 1's
+# right after `_hashes`, overlapping layer 0; the next Engram layer's right after the
+# previous Engram layer finishes) on a side CUDA stream joined with stream events. The
+# paged runner decides it once (`tnd.config.v41_engram_overlap_decision`) and calls
+# `EngramExchange.launch_async` / `wait_and_get`.
+
+
+class EngramPrefetchHandle:
+    """In-flight result of `EngramExchange.launch_async`, consumed once by
+    `EngramExchange.wait_and_get`."""
+
+    __slots__ = ("rows", "done_event", "side_stream", "used")
+
+    def __init__(self, rows: torch.Tensor, done_event=None, side_stream=None):
+        self.rows = rows
+        self.done_event = done_event
+        self.side_stream = side_stream
+        self.used = False
 
 
 class Transport(Protocol):
@@ -82,6 +101,55 @@ class EngramExchange:
 
     def __call__(self, hash_ids: torch.Tensor) -> torch.Tensor:
         return self.x(hash_ids).reshape(*hash_ids.shape, self.table.head_dim)
+
+    def _get_side_stream(self, device: torch.device):
+        s = getattr(self, "_side_stream", None)
+        if s is None or s.device != device:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "EngramExchange side stream must be created before CUDA-graph capture "
+                    "(run one eager step with the Engram overlap on first)")
+            s = torch.cuda.Stream(device=device)
+            self._side_stream = s
+        return s
+
+    def launch_async(self, hash_ids: torch.Tensor, stream=None) -> EngramPrefetchHandle:
+        """Issue this table's exchange ahead of its layer (D1).
+
+        On CUDA: waits on a ``hashes_ready`` event recorded on the current stream,
+        runs the exchange on ``stream`` (or this exchange's dedicated side stream),
+        and records ``engram_done`` (CUDA-graph-capturable fork/join via events).
+        Note: on multi-rank GPU serving, verify that the MoE exchange uses a
+        separate transport (e.g. FlashInfer NVLink ``MoeAlltoAll``) rather than
+        sharing the NCCL communicator concurrently with ``all_to_all_bytes``.
+
+        On CPU / ``ThreadTransport``: executes deterministically in place so
+        multi-rank barrier lockstep order is preserved identically."""
+        if hash_ids.is_cuda and torch.cuda.is_available():
+            cur = torch.cuda.current_stream(hash_ids.device)
+            side = stream if stream is not None else self._get_side_stream(hash_ids.device)
+            hashes_ready = torch.cuda.Event()
+            engram_done = torch.cuda.Event()
+            hashes_ready.record(cur)
+            with torch.cuda.stream(side):
+                side.wait_event(hashes_ready)
+                rows = self(hash_ids)
+                engram_done.record(side)
+            hash_ids.record_stream(side)
+            return EngramPrefetchHandle(rows, done_event=engram_done, side_stream=side)
+        return EngramPrefetchHandle(self(hash_ids))
+
+    def wait_and_get(self, handle: EngramPrefetchHandle) -> torch.Tensor:
+        """Join ``handle`` onto the current stream (if async CUDA) and return
+        its ``[..., cols, head_dim]`` bf16 rows."""
+        if handle.used:
+            raise RuntimeError("EngramPrefetchHandle consumed twice")
+        handle.used = True
+        if handle.done_event is not None and torch.cuda.is_available():
+            cur = torch.cuda.current_stream(handle.rows.device)
+            cur.wait_event(handle.done_event)
+            handle.rows.record_stream(cur)
+        return handle.rows
 
     def dummy(self) -> None:
         """This rank's part of a lookup it has no tokens for: both exchanges,

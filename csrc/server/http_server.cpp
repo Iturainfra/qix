@@ -11,6 +11,8 @@
 #include <cstdio>
 #include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -35,6 +37,7 @@
 #include "csrc/server/dsv4_chat.h"
 #include "csrc/server/http_empty_body.h"
 #include "csrc/server/identity_stage.h"
+#include "csrc/server/static_key.h"
 #include "csrc/server/openai_schema.h"
 #include "csrc/server/prom_render.h"
 #include "csrc/server/request_ctx.h"
@@ -75,7 +78,284 @@ struct DrainGate {
   std::condition_variable cv;
 };
 
+// The desktop routes' shared state (desktop_routes.h): the last kv_map answer
+// and the open event streams.
+struct DesktopState {
+  std::mutex map_mu;
+  std::chrono::steady_clock::time_point map_at{};
+  bool map_asked = false;
+  std::string map_body; // empty when the last read of the source failed
+
+  // Set by begin_drain: streams end once no inference request is in flight.
+  std::atomic<bool> drain_began{false};
+
+  // stream_mu guards `streams` and `stopping`. No holder blocks on a socket.
+  struct Open {
+    socket_t sock; // the client socket of an event stream
+    bool closing;  // shut down to make room; its worker has not left yet
+  };
+  std::mutex stream_mu;
+  std::vector<Open> streams; // oldest first
+  bool stopping = false;
+
+  // 0 when the stream has a place; else the status that refuses it. With `cap`
+  // streams open the oldest is ended, so one client cannot keep the others out.
+  // A closing stream still holds its worker for up to kClientCheckMs, so at
+  // most `cap` of them may be on the way out: a flood gets 429, not workers.
+  int enter(socket_t sock, size_t cap) {
+    std::lock_guard<std::mutex> lk(stream_mu);
+    if (stopping) return 503;
+    if (cap == 0 || streams.size() >= 2 * cap) return 429;
+    size_t live = 0;
+    for (const Open &o : streams) live += o.closing ? 0 : 1;
+    if (live >= cap)
+      for (Open &o : streams)
+        if (!o.closing) {
+          o.closing = true;
+          ::shutdown(o.sock, SHUT_RDWR);
+          break;
+        }
+    streams.push_back({sock, false});
+    return 0;
+  }
+  // Runs before the connection closes its socket, so `streams` never holds a
+  // number the process has reused.
+  void leave(socket_t sock) {
+    std::lock_guard<std::mutex> lk(stream_mu);
+    const auto it = std::find_if(streams.begin(), streams.end(),
+                                 [sock](const Open &o) { return o.sock == sock; });
+    if (it != streams.end()) streams.erase(it);
+  }
+  // Shuts each stream's socket, which also wakes a worker blocked in a write
+  // to a client that stopped reading. Without it the listener would wait the
+  // whole write timeout for that worker.
+  void end_all() {
+    std::lock_guard<std::mutex> lk(stream_mu);
+    stopping = true;
+    for (const Open &o : streams) ::shutdown(o.sock, SHUT_RDWR);
+  }
+};
+
 namespace {
+// ---- The browser guard (set_browser_guard) ---------------------------------
+
+std::string ascii_lower(std::string v) {
+  for (char &c : v)
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+  return v;
+}
+
+// True for "scheme://host" or "scheme://host:port" and nothing more: no path,
+// query, user name, wildcard or space.
+bool is_bare_origin(const std::string &o) {
+  const size_t sep = o.find("://");
+  if (sep == std::string::npos || sep == 0) return false;
+  for (size_t i = 0; i < sep; ++i) {
+    const unsigned char c = o[i];
+    if (!std::isalpha(c) && (i == 0 || (!std::isdigit(c) && c != '+' && c != '-' && c != '.')))
+      return false;
+  }
+  const std::string rest = o.substr(sep + 3);
+  for (const unsigned char c : rest)
+    if (c <= 0x20 || c >= 0x7f || std::strchr("/?#@*\\,", c) != nullptr) return false;
+  size_t host_end;
+  if (!rest.empty() && rest[0] == '[') {
+    const size_t close = rest.find(']');
+    if (close == std::string::npos || close == 1) return false;
+    host_end = close + 1;
+  } else {
+    host_end = std::min(rest.find(':'), rest.size());
+    if (host_end == 0) return false;
+  }
+  if (host_end == rest.size()) return true;
+  return rest[host_end] == ':' && host_end + 1 < rest.size() &&
+         rest.find_first_not_of("0123456789", host_end + 1) == std::string::npos;
+}
+
+// Why this request is refused, or null. A DNS-rebinding page reaches a loopback
+// port under its own host name, so `check_host` pins Host to this machine's
+// names. A cross-origin page sends Origin, which `allowed` (lower case) lists.
+const char *browser_refusal(const httplib::Request &req, bool check_host, int port,
+                            const std::vector<std::string> &allowed) {
+  if (check_host) {
+    bool local = false;
+    if (req.get_header_value_count("Host") == 1) {
+      const std::string host = ascii_lower(req.get_header_value("Host"));
+      for (const char *name : {"127.0.0.1", "localhost", "[::1]"})
+        local = local || host == std::string(name) + ":" + std::to_string(port) ||
+                (port == 80 && host == name);
+    }
+    if (!local) return "the Host header does not name this server on this machine";
+  }
+  const size_t origins = req.get_header_value_count("Origin");
+  if (origins == 0) return nullptr;
+  if (origins == 1 && std::find(allowed.begin(), allowed.end(),
+                                ascii_lower(req.get_header_value("Origin"))) != allowed.end())
+    return nullptr;
+  return "this server does not accept requests from that web origin";
+}
+
+// Set before routing and read after the response, on the worker that serves the
+// request. cpp-httplib answers some requests without routing them (a request
+// line it cannot parse, a URI over 8,192 bytes, a bad Range) and leaves their
+// unread bytes on the connection.
+thread_local bool t_request_routed = false;
+
+// ---- Request limits (set_request_limits) -----------------------------------
+
+// The stream one request is read from, in place of cpp-httplib's SocketStream,
+// which reads lines of any length and waits its full read timeout for every
+// byte. It reads the socket itself, so it can end the wait at a deadline, and
+// hands the parser no more bytes than the part of the request may have. Writes
+// go to the wrapped stream. Plain sockets only.
+class CappedStream final : public httplib::Stream {
+public:
+  CappedStream(httplib::Stream &out, const RequestLimits &limits, std::chrono::seconds idle)
+      : out_(out), limits_(limits), idle_(idle) {
+    begin(limits.header_bytes);
+  }
+
+  // The headers are in: the body gets its own byte count and arrival time.
+  void headers_done() {
+    in_body_ = true;
+    begin(limits_.body_bytes);
+  }
+  // The request asked for more bytes than its part may have.
+  bool over() const { return over_; }
+  bool in_body() const { return in_body_; }
+  // Over the cap, or out of time: the connection must close.
+  bool failed() const { return over_ || late_; }
+
+  ssize_t read(char *ptr, size_t size) override {
+    if (left_ == 0) {
+      over_ = true;
+      return -1;
+    }
+    if (at_ == end_) {
+      using std::chrono::microseconds;
+      auto wait = std::chrono::duration_cast<microseconds>(idle_);
+      if (timed_)
+        wait = std::min(wait, std::chrono::duration_cast<microseconds>(
+                                  deadline_ - std::chrono::steady_clock::now()));
+      if (wait.count() <= 0 ||
+          httplib::detail::select_read(socket(), wait.count() / 1000000,
+                                       wait.count() % 1000000) <= 0) {
+        late_ = true;
+        return -1;
+      }
+      const ssize_t got = httplib::detail::read_socket(socket(), buf_, sizeof buf_,
+                                                       CPPHTTPLIB_RECV_FLAGS);
+      if (got <= 0) return got;
+      at_ = 0;
+      end_ = static_cast<size_t>(got);
+    }
+    const size_t n = static_cast<size_t>(
+        std::min<uint64_t>(std::min(size, end_ - at_), left_));
+    std::memcpy(ptr, buf_ + at_, n);
+    at_ += n;
+    left_ -= n;
+    return static_cast<ssize_t>(n);
+  }
+
+  bool is_readable() const override { return at_ < end_ || out_.is_readable(); }
+  bool is_writable() const override { return out_.is_writable(); }
+  ssize_t write(const char *ptr, size_t size) override { return out_.write(ptr, size); }
+  void get_remote_ip_and_port(std::string &ip, int &port) const override {
+    out_.get_remote_ip_and_port(ip, port);
+  }
+  void get_local_ip_and_port(std::string &ip, int &port) const override {
+    out_.get_local_ip_and_port(ip, port);
+  }
+  socket_t socket() const override { return out_.socket(); }
+
+private:
+  void begin(uint64_t bytes) {
+    left_ = bytes != 0 ? bytes : UINT64_MAX;
+    timed_ = limits_.arrival_time.count() > 0;
+    if (timed_) deadline_ = std::chrono::steady_clock::now() + limits_.arrival_time;
+  }
+
+  httplib::Stream &out_;
+  const RequestLimits limits_;
+  const std::chrono::seconds idle_; // the server's read timeout
+  uint64_t left_ = 0;
+  std::chrono::steady_clock::time_point deadline_{};
+  bool timed_ = false, in_body_ = false, over_ = false, late_ = false;
+  char buf_[4096];
+  size_t at_ = 0, end_ = 0;
+};
+
+// The capped stream of the request this worker is serving, else null.
+thread_local CappedStream *t_capped = nullptr;
+
+// ClientSocketServer (client_socket.h) with each request read through a
+// CappedStream. It repeats that class's connection body, which is final.
+class LimitedSocketServer final : public httplib::Server {
+public:
+  explicit LimitedSocketServer(const RequestLimits &limits) : limits_(limits) {}
+
+private:
+  bool process_and_close_socket(socket_t sock) override {
+    std::string remote_addr, local_addr;
+    int remote_port = 0, local_port = 0;
+    httplib::detail::get_remote_ip_and_port(sock, remote_addr, remote_port);
+    httplib::detail::get_local_ip_and_port(sock, local_addr, local_port);
+    t_client_sock = sock;
+    bool ret = false;
+    // A new connection that sends nothing holds its worker for arrival_time,
+    // not for the keep-alive timeout. The wait ends early on stop().
+    if (limits_.arrival_time.count() == 0 ||
+        httplib::detail::keep_alive(svr_sock_, sock,
+                                    static_cast<time_t>(limits_.arrival_time.count())))
+      ret = httplib::detail::process_server_socket(
+          svr_sock_, sock, keep_alive_max_count_, keep_alive_timeout_sec_, read_timeout_sec_,
+          read_timeout_usec_, write_timeout_sec_, write_timeout_usec_,
+          [&](httplib::Stream &out, bool close_connection, bool &connection_closed) {
+            CappedStream strm(out, limits_, std::chrono::seconds(read_timeout_sec_));
+            t_capped = &strm;
+            t_close_after_response = false;
+            const bool ok = process_request(strm, remote_addr, remote_port, local_addr,
+                                            local_port, close_connection, connection_closed,
+                                            nullptr);
+            if (t_close_after_response || strm.failed()) connection_closed = true;
+            t_capped = nullptr;
+            return ok;
+          });
+    t_client_sock = INVALID_SOCKET;
+    httplib::detail::shutdown_socket(sock);
+    httplib::detail::close_socket(sock);
+    return ret;
+  }
+
+  const RequestLimits limits_;
+};
+
+// ---- /tnd/events -----------------------------------------------------------
+
+// How often an idle stream sends a comment line, so a proxy or the client sees
+// the connection live. With kClientCheckMs waits the gap stays under 1 s.
+constexpr auto kEventsCommentEvery = std::chrono::milliseconds(500);
+
+struct EventCursor {
+  uint64_t after = 0;
+  std::chrono::steady_clock::time_point wrote{};
+};
+
+// `?after=` as a number. False for anything but decimal digits that fit.
+bool parse_event_seq(const std::string &v, uint64_t *out) {
+  if (v.empty() || v.find_first_not_of("0123456789") != std::string::npos) return false;
+  errno = 0;
+  *out = std::strtoull(v.c_str(), nullptr, 10);
+  return errno != ERANGE;
+}
+
+void answer_desktop_failed(httplib::Response &res, const char *path, const char *why) {
+  std::fprintf(stderr, "[tnd] GET %s failed: %s\n", path, why);
+  res.status = 500;
+  res.set_content(error_json("the server could not read its engine state", "server_error").dump(),
+                  "application/json");
+}
+
 // One in-flight inference request. Made at the top of the handler and kept in
 // the Response's resource releaser, which cpp-httplib runs in ~Response: after
 // write_response returned, so after the last byte of a stream or of a buffered
@@ -139,13 +419,19 @@ int wait_or_client_gone(Step step, Alive alive) {
 // time) is abandoned when its client goes away, not at its first token.
 // Before this, a client (the node router, a benchmark) that gave up on a queued
 // request left it to run to its first token and keep its KV blocks.
+//
+// The alive check asks both the sink and client_connected(). Under TLS the
+// sink's is_writable() peeks one byte, and a client's unread close_notify
+// alert is such a byte, so a gone TLS client looks alive to it.
+// client_connected() asks tls_client_alive on a TLS connection, which sees the
+// FIN behind that byte (client_socket.h).
 bool next_or_client_gone(SseSink &sink, httplib::DataSink &data_sink, std::string &delta,
                          bool &done, std::string &finish_reason) {
   return wait_or_client_gone(
              [&](std::chrono::milliseconds wait) {
                return sink.next_for(delta, done, finish_reason, wait);
              },
-             [&] { return data_sink.is_writable(); }) > 0;
+             [&] { return data_sink.is_writable() && client_connected(); }) > 0;
 }
 
 // ClientSocketServer, t_client_sock, client_connected and kClientCheckMs live in
@@ -340,7 +626,13 @@ enum RouteIndex : size_t {
   kRouteSleep,
   kRouteWakeUp,
   kRouteIsSleeping,
-  kRouteCount
+  // The desktop routes (desktop_routes.h). Each is registered only when its
+  // source is set, so they stay last and route_table() does not count them.
+  kRouteEngineInfo,
+  kRouteKvMap,
+  kRouteEvents,
+  kRouteCount,
+  kRouteAlwaysCount = kRouteEngineInfo
 };
 constexpr HttpServer::RouteDecl kRoutes[kRouteCount] = {
     {"/health", TND_HTTP_GET, TND_ROUTE_HEALTH},
@@ -355,6 +647,9 @@ constexpr HttpServer::RouteDecl kRoutes[kRouteCount] = {
     {"/sleep", TND_HTTP_POST, TND_ROUTE_ADMIN},
     {"/wake_up", TND_HTTP_POST, TND_ROUTE_ADMIN},
     {"/is_sleeping", TND_HTTP_GET, TND_ROUTE_ADMIN},
+    {"/tnd/engine_info", TND_HTTP_GET, TND_ROUTE_ADMIN},
+    {"/tnd/kv_map", TND_HTTP_GET, TND_ROUTE_ADMIN},
+    {"/tnd/events", TND_HTTP_GET, TND_ROUTE_ADMIN},
 };
 
 // The identity call itself lives in csrc/server/identity_stage.h, shared with
@@ -412,6 +707,12 @@ struct IdentityRelease {
     usage.finish_reason = TND_FINISH_ERROR;
   }
   bool armed = true; // false once the second call rejects: the last call decides
+  // The quota stage (admission.h). Armed once its `admit` returned a verdict
+  // other than REJECT (SHED included) with TND_OK; it is released before the
+  // identity stage (reverse stage order).
+  const tnd_admission_v1 *quota_prov = nullptr;
+  void *quota_ctx = nullptr;
+  bool quota_armed = false;
   // Set by accepted(): the loop that runs the request and the sink it writes.
   ServeLoop *loop = nullptr;
   std::shared_ptr<SseSink> sse;
@@ -463,8 +764,13 @@ struct IdentityRelease {
   // record. Neither call can fail or wait, and the driver thread runs neither.
   ~IdentityRelease() {
     const bool rel = armed && prov != nullptr && prov->release != nullptr;
-    if (!rel && !usage_place) return;
+    const bool rel_q = quota_armed && quota_prov != nullptr && quota_prov->release != nullptr;
+    if (!rel && !rel_q && !usage_place) return;
     if (loop != nullptr) fill_from_sink();
+    if (rel_q) {
+      tnd_ph_count_call(TND_KIND_ADMISSION); // plan P14: one count per provider call
+      quota_prov->release(quota_ctx, req_id, &usage);
+    }
     if (rel) {
       tnd_ph_count_call(TND_KIND_ADMISSION); // plan P14: one count per provider call
       prov->release(pctx, req_id, &usage);
@@ -576,6 +882,8 @@ HttpServer::HttpServer(ServeLoop &loop, ChatTemplate &tmpl,
   // Read once at start, never per request (plugin_host.h).
   identity_ = static_cast<const tnd_admission_v1 *>(
       tnd_ph_admission(TND_ADMIT_STAGE_IDENTITY, &identity_ctx_));
+  quota_ = static_cast<const tnd_admission_v1 *>(
+      tnd_ph_admission(TND_ADMIT_STAGE_QUOTA, &quota_ctx_));
   if (harmony_)
     std::fprintf(stderr, "[TND-ENGAGE][core] harmony chat responses INIT: final -> content, "
                          "analysis -> reasoning_content\n");
@@ -595,7 +903,7 @@ HttpServer::HttpServer(ServeLoop &loop, ChatTemplate &tmpl,
   // its name. One start-up line says what was chosen and why.
   const bool dsv4 = tmpl_.format() == ChatTemplate::Format::kDeepseekV4;
   tool_format_ = detect_tool_format(harmony_, tmpl_.tool_source(), dsv4);
-  if (tool_format_ == ToolFormat::kHermes) {
+  if (has_tool_call_tags(tool_format_)) {
     special_texts_ = tok_.special_token_texts();
     tool_tags_special_ = std::find(special_texts_.begin(), special_texts_.end(),
                                    std::string(kHermesToolCallOpen)) != special_texts_.end();
@@ -609,9 +917,13 @@ HttpServer::HttpServer(ServeLoop &loop, ChatTemplate &tmpl,
           ? "the tokenizer is a Harmony tokenizer"
           : tool_format_ == ToolFormat::kHermes
                 ? "the chat template shows <tool_call> tags around a JSON name/arguments body"
+          : tool_format_ == ToolFormat::kQwenXml
+                ? "the chat template shows a <tool_call><function=...> block"
           : tool_format_ == ToolFormat::kDeepseekV4
-                ? "the chat renderer is DeepSeek-V4's, which writes the DSML tool prompt"
-                : "the chat template shows no <tool_call> JSON body and the tokenizer is not "
+                ? (dsv4 ? "the chat renderer is DeepSeek-V4's, which writes the DSML tool prompt"
+                        : "the chat template shows a <｜DSML｜tool_calls> block in DeepSeek-V4's form")
+                : "the chat template shows no <tool_call> JSON body and no DSML tool block in "
+                  "DeepSeek-V4's form, and the tokenizer is not "
                   "Harmony; a request with tools is answered 400";
   // What a tool request removes from its content: every special-token text
   // but the tool markup (V4 adds its BOS and EOS, which the decode keeps
@@ -628,7 +940,7 @@ HttpServer::HttpServer(ServeLoop &loop, ChatTemplate &tmpl,
       special_hold = std::max(special_hold, sp.size() - 1);
     };
     for (const std::string& sp : special_texts_) {
-      if (tool_format_ == ToolFormat::kHermes &&
+      if (has_tool_call_tags(tool_format_) &&
           (sp == kHermesToolCallOpen || sp == kHermesToolCallClose))
         continue;
       if (tool_format_ == ToolFormat::kDeepseekV4 && dsv4_is_tool_markup(sp)) continue;
@@ -646,7 +958,7 @@ HttpServer::HttpServer(ServeLoop &loop, ChatTemplate &tmpl,
                "for a special-token text (the longest one - 1)\n",
                tool_format_name(tool_format_), why, tool_tags_special_ ? "yes" : "no",
                tool_format_ == ToolFormat::kNone ? "no" : "yes",
-               tool_format_ == ToolFormat::kHermes ? hermes_content_holdback_bytes() : size_t{0},
+               has_tool_call_tags(tool_format_) ? hermes_content_holdback_bytes() : size_t{0},
                kHermesToolCallOpen, special_hold);
 }
 
@@ -661,6 +973,74 @@ void HttpServer::set_sleep_remote(bool allow) {
   sleep_remote_.store(allow, std::memory_order_release);
 }
 
+bool HttpServer::tls_built() { return kHttpTlsBuilt; }
+
+std::string HttpServer::set_tls(const std::string &cert_path, const std::string &key_path) {
+  if (limited_())
+    return "cannot be combined with set_request_limits: the limits are for plain HTTP";
+  if (cert_path.empty() && key_path.empty()) return "";
+  if (cert_path.empty() || key_path.empty())
+    return "--ssl-certfile and --ssl-keyfile go together; only one was given";
+  if (prepared_) return "TLS must be set before the server binds";
+#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
+  auto tls = std::make_unique<ClientSocketTlsServer>(cert_path, key_path);
+  if (!tls->is_valid()) return tls->load_error();
+  srv_ = std::move(tls);
+  tls_ = true;
+  return "";
+#else
+  return "this build has no TLS (it was built without OpenSSL: CMake TND_HTTP_TLS found none)";
+#endif
+}
+
+std::string HttpServer::set_api_key(std::string key) {
+  // The HTTP worker threads read api_key_ with no lock. They start in
+  // listen_after_bind, after prepare_and_bind, so a key set before
+  // prepare_and_bind is the only value they ever see. A later call would race
+  // with them and is refused.
+  if (prepared_) return "cannot be set once the server is bound (call set_api_key first)";
+  if (!key.empty()) {
+    std::string why = static_key_problem(key);
+    if (!why.empty()) return why;
+  }
+  api_key_ = std::move(key);
+  return "";
+}
+
+void HttpServer::set_desktop_routes(DesktopRoutes r) {
+  if (prepared_)
+    throw std::logic_error("set_desktop_routes: call it before prepare_and_bind()");
+  desktop_ = std::move(r);
+  desktop_state_ = std::make_shared<DesktopState>();
+}
+
+void HttpServer::set_browser_guard(bool check_host, std::vector<std::string> allowed_origins) {
+  if (prepared_)
+    throw std::logic_error("set_browser_guard: call it before prepare_and_bind()");
+  for (std::string &origin : allowed_origins) {
+    // The reason names no entry: an Origin value never reaches a log.
+    if (!is_bare_origin(origin))
+      throw std::invalid_argument("set_browser_guard: an allowed origin must be "
+                                  "scheme://host or scheme://host:port, with no path or '*'");
+    origin = ascii_lower(std::move(origin));
+  }
+  browser_guard_ = true;
+  guard_check_host_ = check_host;
+  allowed_origins_ = std::move(allowed_origins);
+}
+
+void HttpServer::set_request_limits(RequestLimits limits) {
+  if (prepared_)
+    throw std::logic_error("set_request_limits: call it before prepare_and_bind()");
+  if (tls_)
+    throw std::invalid_argument("set_request_limits: the limits are for plain HTTP, and TLS is on");
+  limits_ = limits;
+  if (limited_())
+    srv_ = std::make_unique<LimitedSocketServer>(limits);
+  else
+    srv_ = std::make_unique<ClientSocketServer>();
+}
+
 void HttpServer::set_reopen_window_hook_for_test(std::function<void()> hook) {
   reopen_window_for_test_ = std::move(hook);
 }
@@ -670,7 +1050,7 @@ void HttpServer::set_sleep_unavailable(std::string reason) {
 }
 
 const HttpServer::RouteDecl *HttpServer::route_table(size_t *n) {
-  if (n) *n = kRouteCount;
+  if (n) *n = kRouteAlwaysCount;
   return kRoutes;
 }
 
@@ -679,7 +1059,7 @@ std::string HttpServer::next_id(const char *prefix) {
 }
 
 bool HttpServer::resolve_grammar(const GrammarSpec &spec, const ServerSamplingParams &sp,
-                                 const AdmissionDeadline &deadline, uint64_t tenant_id,
+                                 const AdmissionDeadline &deadline, const tnd_request_ctx &rctx,
                                  std::shared_ptr<tnd::GrammarState> *out, std::string *why) {
   // a layout or model where the mask would not reach the rows that
   // sample (speculative decoding, tensor parallelism, ...). Never mis-sample.
@@ -716,7 +1096,10 @@ bool HttpServer::resolve_grammar(const GrammarSpec &spec, const ServerSamplingPa
     // tenant id (0 with no identity provider) goes to the compile lanes'
     // admission policy and is read by nothing else here. in_flight() is the
     // number of requests that hold a worker of this pool, this one included.
-    *out = grammar_compiler_->compile(spec, deadline.stated() ? deadline.at_ns() : 0, tenant_id, in_flight());
+    // The request's id and context go to the compile gate (work_budget_binding.cpp)
+    // only; with no gate nothing reads them.
+    *out = grammar_compiler_->compile(spec, deadline.stated() ? deadline.at_ns() : 0, rctx.tenant_id,
+                                      in_flight(), rctx.req_id, &rctx);
   } catch (const GrammarCompileTimeout &) {
     throw; // the handler answers 503: not the client's error
   } catch (const std::exception &e) {
@@ -890,8 +1273,83 @@ int HttpServer::prepare_and_bind() {
                    "status and the time; no request text\n");
       done_line = [](const std::string &line) { std::fprintf(stderr, "%s\n", line.c_str()); };
     }
-    install_request_id(*srv_, std::move(done_line));
+    // --api-key (static_key.h): a POST without the key whose body is large or
+    // chunked is refused before cpp-httplib reads the body. The key and the
+    // identity provider are set before this call (set_api_key refuses a later
+    // call; set_identity_provider's contract is the same) and the worker
+    // threads start only in listen_after_bind. So the gate copies both values
+    // here, and every request reads the same ones with no lock.
+    // The browser guard runs first, on every path, before the body is read.
+    // Its refusal closes the connection: the unread body must not be parsed as
+    // a second request.
+    install_request_id(*srv_, std::move(done_line),
+                       [this, key = api_key_, gate_on = identity_ == nullptr](
+                           const httplib::Request &req, httplib::Response &res) {
+                         if (t_capped != nullptr) t_capped->headers_done();
+                         if (browser_guard_) {
+                           t_request_routed = true;
+                           if (const char *why = browser_refusal(req, guard_check_host_,
+                                                                 bound_port_, allowed_origins_)) {
+                             res.status = 403;
+                             res.set_content(error_json(why, "forbidden").dump(),
+                                             "application/json");
+                             res.set_header("Connection", "close");
+                             t_close_after_response = true;
+                             return true;
+                           }
+                         }
+                         if (gate_on && static_key_refuses_before_body(key, req, res))
+                           return true;
+                         // A chunked body declares no length: CappedStream counts it.
+                         if (limits_.body_bytes != 0 && httplib::detail::expect_content(req) &&
+                             !httplib::detail::is_chunked_transfer_encoding(req.headers) &&
+                             req.get_header_value_u64("Content-Length") > limits_.body_bytes) {
+                           res.status = 413;
+                           res.set_content(error_json("the request body is larger than this "
+                                                      "server accepts",
+                                                      "invalid_request_error")
+                                               .dump(),
+                                           "application/json");
+                           res.set_header("Connection", "close");
+                           t_close_after_response = true;
+                           return true;
+                         }
+                         return false;
+                       });
+    // A request answered without routing never met the guard, and the bytes it
+    // left unread could be a second request with any Host: close instead. A
+    // request cut off at a limit is a read failure to cpp-httplib (400): name
+    // the limit. With limits set, a caller without the key also keeps no idle
+    // connection, which would hold a worker for the keep-alive timeout.
+    const bool limited = limited_();
+    if (browser_guard_ || limited)
+      srv_->set_post_routing_handler(
+          [guard = browser_guard_, key = limited && identity_ == nullptr ? api_key_ : ""](
+              const httplib::Request &req, httplib::Response &res) {
+            stamp_request_id(req, res);
+            bool close = guard && !std::exchange(t_request_routed, false);
+            if (!key.empty() && !static_key_carries(key, req)) close = true;
+            if (t_capped != nullptr && t_capped->over()) {
+              if (res.status == 400) res.status = t_capped->in_body() ? 413 : 431;
+              close = true;
+            }
+            if (close) {
+              res.headers.erase("Keep-Alive");
+              res.headers.erase("Connection");
+              res.set_header("Connection", "close");
+              t_close_after_response = true;
+            }
+          });
   }
+
+  // KV events are plain: every subscriber reads the token ids of every announced
+  // block. An identity provider means requests belong to tenants, so the two do
+  // not start together. Keyed, tenant-safe events are not in this build.
+  if (identity_ != nullptr && loop_.kv_events_on())
+    throw std::runtime_error(
+        "kv events are on and an admission identity provider is loaded: plain KV events carry "
+        "token ids and cannot be limited to one tenant. Start without --kv-events-config, or "
+        "without the identity provider.");
 
   // One line at start, and only with an identity provider: what this host does
   // with each verdict and what `release` carries (admission.h).
@@ -902,6 +1360,37 @@ int HttpServer::prepare_and_bind() {
                  "DEGRADE lowers max_tokens only (priority and slo_class are not acted on); "
                  "HOLD is answered 503 with Retry-After from retry_after_ms, else from "
                  "hold_until_ns\n");
+  if (quota_ != nullptr)
+    std::fprintf(stderr,
+                 "[tnd] admission quota provider: admit once per chat or completion request, "
+                 "after the identity stage and before any grammar compile, with the model name; "
+                 "release once when the request ends, before the identity stage's; a SHED or QUEUE "
+                 "is answered with the provider's status and Retry-After (429 carries "
+                 "rate_limit_error); DEGRADE lowers max_tokens only; admit_tokens is not called, "
+                 "and priority, slo_class and deadline_ns are not acted on; the limits it keeps "
+                 "are this process's own (behind tnd-node-router, each rank keeps its own)\n");
+  // Only the identity stage writes tenant_id. Without it the quota stage sees
+  // tenant 0 on every request, and a per-tenant limit becomes one shared limit.
+  if (quota_ != nullptr && identity_ == nullptr)
+    std::fprintf(stderr,
+                 "[tnd] admission quota provider with no identity provider: every request "
+                 "reaches the quota stage with tenant_id 0, so a limit kept per tenant is one "
+                 "limit shared by all requests\n");
+
+  if (tls_)
+    std::fprintf(stderr, "[tnd] TLS on: this listener speaks https only (--ssl-certfile, "
+                         "--ssl-keyfile)\n");
+  // --api-key (static_key.h): one line saying what the key covers, or that a
+  // loaded identity provider decides instead. Never the key.
+  if (const std::string line = static_key_start_line(!api_key_.empty(), identity_ != nullptr);
+      !line.empty())
+    std::fprintf(stderr, "[tnd] %s\n", line.c_str());
+  else if (identity_ == nullptr && !(host_ == "localhost" || host_ == "::1" ||
+                                     host_.rfind("127.", 0) == 0))
+    std::fprintf(stderr, "[tnd] listening on %s with no API key: anyone who reaches the port "
+                         "can call every route; pass --api-key or set QIX_API_KEY "
+                         "(docs/user/trusted-network.md)\n",
+                 host_.c_str());
 
   // Every route goes through the table (kRoutes), so the identity stage runs on
   // each one before its handler. With no identity provider (the builtin) the
@@ -918,6 +1407,9 @@ int HttpServer::prepare_and_bind() {
         first.struct_size = sizeof(first);
         if (!identity_admits(identity_, identity_ctx_, r, req, res, &first, nullptr, nullptr))
           return;
+      } else if (!api_key_.empty() &&
+                 !static_key_admits(api_key_, r.route_class, r.path, req, res)) [[unlikely]] {
+        return; // --api-key: 401, before the handler (static_key.h)
       }
       h(req, res);
     };
@@ -939,8 +1431,15 @@ int HttpServer::prepare_and_bind() {
     const RouteDecl &r = kRoutes[i];
     srv_->Post(r.path, [this, &r, h = std::move(h)](const httplib::Request &req,
                                                      httplib::Response &res) {
+      // --api-key (static_key.h), only with no identity provider: a refused
+      // request takes no usage place, gets no request id and owes no release.
+      // A large or chunked body without the key never gets here: the gate in
+      // install_request_id above refused it before the body was read.
+      if (identity_ == nullptr && !api_key_.empty() &&
+          !static_key_admits(api_key_, r.route_class, r.path, req, res)) [[unlikely]]
+        return;
       IdentityCall idc;
-      if (identity_ != nullptr || usage_events_) [[unlikely]] {
+      if (identity_ != nullptr || quota_ != nullptr || usage_events_) [[unlikely]] {
         // The USAGE place comes first, before any stage's `admit`, so a request
         // refused for a full share owes no release (ABI events.h, "Usage").
         bool place = false;
@@ -972,6 +1471,8 @@ int HttpServer::prepare_and_bind() {
         if (v != TND_ADMIT_REJECT) {
           idc.release = std::make_shared<IdentityRelease>(identity_, identity_ctx_, idc.req_id);
           idc.release->usage_place = place;
+          idc.release->quota_prov = quota_;
+          idc.release->quota_ctx = quota_ctx_;
         } else if (place) {
           tnd_ph_usage_give_back(); // rejected before the waiting queue: no record
         }
@@ -987,10 +1488,16 @@ int HttpServer::prepare_and_bind() {
   // "status":"draining": the rank still finishes what it has and takes nothing
   // new.
   add_route(kRouteHealth,
-            [this](const httplib::Request &, httplib::Response &res) {
+            [this](const httplib::Request &req, httplib::Response &res) {
+              // Behind the browser guard, a caller without the key learns the
+              // status and nothing about the model or its load.
+              const bool brief = browser_guard_ && identity_ == nullptr && !api_key_.empty() &&
+                                 !static_key_carries(api_key_, req);
               if (sleep_->refusing()) {
                 // Asleep, falling asleep or waking: not ready.
-                json j = {{"status", sleep_state_name(sleep_->state())}, {"model", model_id_}};
+                json j = {{"status", sleep_state_name(sleep_->state())}};
+                if (!brief)
+                  j["model"] = model_id_;
                 res.status = 503;
                 res.set_header("Retry-After",
                                std::to_string((sleep_->retry_after_ms() + 999) / 1000));
@@ -998,6 +1505,12 @@ int HttpServer::prepare_and_bind() {
                 return;
               }
               const bool draining = gate_->draining.load(std::memory_order_acquire);
+              if (brief) {
+                res.status = draining ? 503 : 200;
+                res.set_content(json{{"status", draining ? "draining" : "ok"}}.dump(),
+                                "application/json");
+                return;
+              }
               // Compatibility keys first, followed by router and admission state.
               const auto router = loop_.router_snapshot();
               const auto engine = loop_.engine_metrics_snapshot();
@@ -1055,37 +1568,76 @@ int HttpServer::prepare_and_bind() {
         return h;
     return {};
   };
+  // A refusal also writes a SECURITY record (events.h, TND_EV_SEC_ADMIN_REFUSED),
+  // so an audit record shows a remote host probing these routes. With no
+  // EVENTS subscriber the post returns at its first branch.
   auto sleep_peer_refused = [this, sleep_relay_header](const httplib::Request &req,
-                                                       httplib::Response &res) {
+                                                       httplib::Response &res, uint8_t route) {
     const bool allow_remote = sleep_remote_.load(std::memory_order_acquire);
-    const std::string why = sleep_peer_refusal(
-        req.remote_addr, allow_remote, allow_remote ? std::string() : sleep_relay_header(req));
+    const std::string relay = allow_remote ? std::string() : sleep_relay_header(req);
+    const std::string why = sleep_peer_refusal(req.remote_addr, allow_remote, relay);
     if (why.empty())
       return false;
+    const uint8_t rec[2] = {route, static_cast<uint8_t>(relay.empty() ? 1 : 2)};
+    (void)tnd_ph_event_post(TND_EV_SEC_ADMIN_REFUSED, 0, 0, rec, sizeof rec);
     res.status = 403;
     res.set_content(json{{"error", {{"message", why}, {"type", "forbidden"}}}}.dump(),
                     "application/json");
     return true;
   };
-  add_route(kRouteSleep, [this, sleep_answer, sleep_peer_refused](const httplib::Request &req,
-                                                                httplib::Response &res) {
-    if (sleep_peer_refused(req, res))
+  // The outcome record of /sleep and /wake_up: the HTTP status the call
+  // answered (events.h, TND_EV_ADMIN_SLEEP_RESULT). Best effort: the action has
+  // happened, so a refused record is only counted as lost.
+  auto post_result = [](uint32_t kind, uint8_t level, int status, bool with_level) {
+    uint8_t rec[3] = {level, static_cast<uint8_t>(status & 0xff), static_cast<uint8_t>((status >> 8) & 0xff)};
+    if (with_level)
+      (void)tnd_ph_event_post(kind, 0, 0, rec, 3);
+    else
+      (void)tnd_ph_event_post(kind, 0, 0, rec + 1, 2);
+  };
+  add_route(kRouteSleep, [this, sleep_answer, sleep_peer_refused, post_result](
+                             const httplib::Request &req, httplib::Response &res) {
+    if (sleep_peer_refused(req, res, TND_EV_ADMIN_ROUTE_SLEEP))
       return;
     int level = 1;
     if (req.has_param("level")) {
       const std::string v = req.get_param_value("level");
       level = (v == "1") ? 1 : (v == "2") ? 2 : 0;
     }
+    // The admin event is written before the action, as for the cache reset: a
+    // provider that fails closed on a full queue stops the sleep (events.h). It
+    // means "attempted"; the SLEEP_RESULT record after the call says how it
+    // ended. A level the call refuses anyway (400) writes only the result.
+    if (level != 0) {
+      const uint8_t lv = static_cast<uint8_t>(level);
+      if (!tnd_ph_event_post(TND_EV_ADMIN_SLEEP, 0, 0, &lv, 1)) {
+        res.status = 503;
+        res.set_content(error_json("event queue full; the engine is not put to sleep",
+                                   "service_unavailable").dump(),
+                        "application/json");
+        return;
+      }
+    }
     // The graceful drain's cap (stop_deadlines.h): sleep waits for open
     // responses exactly as long as a SIGTERM drain does, then refuses.
-    sleep_answer(res, sleep_->sleep(level, std::chrono::milliseconds(tnd::stop::kDrainGraceCapMs)));
+    const SleepResult r = sleep_->sleep(level, std::chrono::milliseconds(tnd::stop::kDrainGraceCapMs));
+    sleep_answer(res, r);
+    post_result(TND_EV_ADMIN_SLEEP_RESULT, static_cast<uint8_t>(level), r.http_status, true);
   });
-  add_route(kRouteWakeUp, [this, sleep_answer, sleep_peer_refused](const httplib::Request &req,
-                                                                  httplib::Response &res) {
-    if (sleep_peer_refused(req, res))
+  add_route(kRouteWakeUp, [this, sleep_answer, sleep_peer_refused, post_result](
+                              const httplib::Request &req, httplib::Response &res) {
+    if (sleep_peer_refused(req, res, TND_EV_ADMIN_ROUTE_WAKE))
       return;
+    if (!tnd_ph_event_post(TND_EV_ADMIN_WAKE, 0, 0, nullptr, 0)) {
+      res.status = 503;
+      res.set_content(error_json("event queue full; the engine is not woken",
+                                 "service_unavailable").dump(),
+                      "application/json");
+      return;
+    }
     SleepResult r = sleep_->wake();
     sleep_answer(res, r);
+    post_result(TND_EV_ADMIN_WAKE_RESULT, 0, r.http_status, false);
     if (req.has_param("tags")) {
       // vLLM wakes weights and KV separately by tag. TND wakes both on the
       // first call; a second call answers already_awake.
@@ -1096,7 +1648,7 @@ int HttpServer::prepare_and_bind() {
   });
   add_route(kRouteIsSleeping, [this, sleep_peer_refused](const httplib::Request &req,
                                                        httplib::Response &res) {
-    if (sleep_peer_refused(req, res))
+    if (sleep_peer_refused(req, res, TND_EV_ADMIN_ROUTE_IS_SLEEPING))
       return;
     // vLLM's meaning: true only when fully asleep (owner decision 2026-11-27).
     // `state` says draining or waking; inference is refused in those too.
@@ -1191,6 +1743,7 @@ int HttpServer::prepare_and_bind() {
                              : std::string()) +
                         // 0 blocks when this process does not record: the label is then left out.
                         render_cache_config_prometheus(loop_.block_tokens(), snap.kv_total_blocks) +
+                        loop_.kv_events_prometheus(model_id_) +
                         // The EVENTS queues, last on the page. Empty with no subscribed provider:
                         // stats() then returns at its first branch, and the page is unchanged.
                         render_events_prometheus(tnd::plugin_host::EventBus::get().stats()),
@@ -1202,6 +1755,103 @@ int HttpServer::prepare_and_bind() {
       kRouteModels, [this](const httplib::Request &, httplib::Response &res) {
         res.set_content(models_json(model_id_).dump(), "application/json");
       });
+
+  // The desktop app's routes (desktop_routes.h), each only with its source.
+  if (desktop_.engine_info)
+    add_route(kRouteEngineInfo, [this](const httplib::Request &, httplib::Response &res) {
+      try {
+        res.set_content(desktop_.engine_info().dump(), "application/json");
+      } catch (const std::exception &e) {
+        answer_desktop_failed(res, "/tnd/engine_info", e.what());
+      }
+    });
+  if (desktop_.kv_map)
+    add_route(kRouteKvMap, [this, state = desktop_state_](const httplib::Request &,
+                                                          httplib::Response &res) {
+      std::lock_guard<std::mutex> lk(state->map_mu);
+      // One second is the app's fastest poll. Inside it every caller gets the
+      // last answer, so any number of readers read the pool once a second.
+      const auto now = std::chrono::steady_clock::now();
+      if (!state->map_asked || now - state->map_at >= std::chrono::seconds(1)) {
+        state->map_asked = true;
+        state->map_at = now;
+        state->map_body.clear();
+        try {
+          state->map_body = kv_map_json(desktop_.kv_map()).dump();
+        } catch (const std::exception &e) {
+          answer_desktop_failed(res, "/tnd/kv_map", e.what());
+          return;
+        }
+      }
+      if (state->map_body.empty()) {
+        answer_desktop_failed(res, "/tnd/kv_map", "the last read of the KV map failed");
+        return;
+      }
+      res.set_content(state->map_body, "application/json");
+    });
+  if (desktop_.events) {
+    // A stream holds one HTTP worker for its life. The app needs one; the other
+    // places cover a second window and a reconnect. At most half of
+    // kHttpControlWorkers, so /health and /metrics keep the other half when
+    // requests hold every other worker. A new stream past the cap ends the
+    // oldest one (DesktopState::enter). UNMEASURED.
+    const size_t stream_cap =
+        std::min<size_t>(static_cast<size_t>(kHttpControlWorkers) / 2, http_threads / 2);
+    add_route(kRouteEvents, [this, stream_cap, state = desktop_state_](
+                                const httplib::Request &req, httplib::Response &res) {
+      auto cur = std::make_shared<EventCursor>();
+      if (req.has_param("after") && !parse_event_seq(req.get_param_value("after"), &cur->after)) {
+        res.status = 400;
+        res.set_content(error_json("after must be a whole number", "invalid_request_error").dump(),
+                        "application/json");
+        return;
+      }
+      const socket_t sock = t_client_sock;
+      if (const int refused = state->enter(sock, stream_cap)) {
+        res.status = refused;
+        res.set_header("Retry-After", "1");
+        res.set_content(error_json(refused == 429 ? "too many event streams are open"
+                                                  : "the server is stopping",
+                                   refused == 429 ? "rate_limit_error" : "service_unavailable")
+                            .dump(),
+                        "application/json");
+        return;
+      }
+      res.set_header("Cache-Control", "no-cache");
+      // No track_flight: an open stream is not an inference request, and a
+      // drain must not wait for it.
+      res.set_chunked_content_provider(
+          "text/event-stream",
+          [cur, state, gate = gate_, ring = desktop_.events](size_t, httplib::DataSink &sink) {
+            // Read before the ring, so what was pushed before the drain ended
+            // is still sent.
+            const bool drained = state->drain_began.load(std::memory_order_acquire) &&
+                                 gate->open.load(std::memory_order_seq_cst) == 0;
+            std::vector<RequestEvent> events;
+            const bool open = ring->read_after(
+                cur->after, std::chrono::milliseconds(drained ? 0 : kClientCheckMs), &events);
+            if (!client_connected())
+              return false;
+            std::string out;
+            for (const RequestEvent &e : events) {
+              out += "data: " + event_json(e).dump() + "\n\n";
+              cur->after = e.seq;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (out.empty() && now - cur->wrote >= kEventsCommentEvery)
+              out = ": keep-alive\n\n";
+            if (!out.empty()) {
+              if (!sink.write(out.data(), out.size()))
+                return false;
+              cur->wrote = now;
+            }
+            if (!open || drained)
+              sink.done();
+            return true;
+          },
+          [state, sock](bool) { state->leave(sock); });
+    });
+  }
 
   // POST /v1/chat/completions
   add_inference_route(kRouteChat, [this](const httplib::Request &req,
@@ -1285,6 +1935,22 @@ int HttpServer::prepare_and_bind() {
       }
     }
 
+    // Quota (team limits). Once per request, after the identity stage's last
+    // call and before any grammar compile, with the model name. A verdict other
+    // than REJECT arms its release (admission.h); a status other than TND_OK
+    // counts as REJECT and is answered 500.
+    if (id_release && quota_ != nullptr) [[unlikely]] {
+      uint32_t v = TND_ADMIT_REJECT;
+      const bool go = admission_stage_admits(
+          TND_ADMIT_STAGE_QUOTA, quota_, quota_ctx_,
+          IdentityRoute{kRoutes[kRouteChat].path, kRoutes[kRouteChat].method,
+                        kRoutes[kRouteChat].route_class},
+          req, res, &rctx, &cr.model, &v, &idc.max_tokens_cap);
+      idc.host_fields(); // submit takes the reserved id, not one the provider wrote
+      if (v != TND_ADMIT_REJECT) id_release->quota_armed = true;
+      if (!go) return;
+    }
+
     // PHASE 1b — structured output. Skipped for a request
     // with no response_format / structured_outputs. A refusal or a grammar
     // XGrammar rejects is a 400; a compile that missed the stated deadline is
@@ -1293,7 +1959,7 @@ int HttpServer::prepare_and_bind() {
     if (cr.grammar.active()) {
       std::string why;
       try {
-        bool ok = resolve_grammar(cr.grammar, cr.sampling, deadline, rctx.tenant_id, &grammar, &why);
+        bool ok = resolve_grammar(cr.grammar, cr.sampling, deadline, rctx, &grammar, &why);
         if (ok && harmony_) {
           // gpt-oss: `content` is the final channel, so the constraint starts there.
           const tnd::HarmonyAnswerStart *start = grammar_compiler_->harmony_answer_start();
@@ -1424,6 +2090,21 @@ int HttpServer::prepare_and_bind() {
       prio_ctx.priority = cr.priority;
       const bool salted = seed_cache_key_from_salt(prio_ctx, cr.cache_salt);
       const tnd_request_ctx *ctx = (cr.priority != 0 || salted) ? &prio_ctx : nullptr;
+      // KV events carry the session id of an unkeyed request (vLLM's body field
+      // `session_id`; the `x-session-id` header when the body has none). The id
+      // is bound to a reserved request id, so the context is passed. A keyed
+      // request is not announced, so its id is not kept.
+      if (loop_.kv_events_on() && !salted && !id_release) {
+        const std::string &session =
+            !cr.session_id.empty() ? cr.session_id : req.get_header_value("x-session-id");
+        if (!session.empty()) {
+          const uint64_t rid = loop_.reserve_req_id();
+          if (loop_.bind_kv_session(rid, session)) {
+            prio_ctx.req_id = rid;
+            ctx = &prio_ctx;
+          }
+        }
+      }
       if (id_release) {
         // An identity provider is loaded: the request keeps the context that stage
         // filled (tenant, policy, cache key, the reserved id). Its priority is the
@@ -1516,7 +2197,7 @@ int HttpServer::prepare_and_bind() {
         std::shared_ptr<ToolSse> ts;
         if (cr.tools_active()) {
           ts.reset(new ToolSse{ToolStream(tool_format_, cr.parallel_tool_calls,
-                                          tool_decode_specials_ ? tool_stream_strip_ : nullptr),
+                                          tool_decode_specials_ ? tool_stream_strip_ : nullptr, cr.tools),
                                false, nullptr, false});
           if (tool_choice_forced(cr)) {
             ts->forced.reset(new ForcedToolStream(cr.tool_choice, cr.tool_choice_name,
@@ -1772,7 +2453,7 @@ int HttpServer::prepare_and_bind() {
       ToolParseResult tool_result;
       const bool parse_tools = cr.tools_active();
       if (parse_tools)
-        tool_result = parse_tool_calls(tool_format_, text);
+        tool_result = parse_tool_calls(tool_format_, text, cr.tools);
       if (harmony_) {
         HarmonyView v = harmony_view(text);
         text = std::move(v.content);
@@ -1865,6 +2546,22 @@ int HttpServer::prepare_and_bind() {
       }
     }
 
+    // Quota (team limits). Once per request, after the identity stage's last
+    // call and before any grammar compile, with the model name. A verdict other
+    // than REJECT arms its release (admission.h); a status other than TND_OK
+    // counts as REJECT and is answered 500.
+    if (id_release && quota_ != nullptr) [[unlikely]] {
+      uint32_t v = TND_ADMIT_REJECT;
+      const bool go = admission_stage_admits(
+          TND_ADMIT_STAGE_QUOTA, quota_, quota_ctx_,
+          IdentityRoute{kRoutes[kRouteCompletions].path, kRoutes[kRouteCompletions].method,
+                        kRoutes[kRouteCompletions].route_class},
+          req, res, &rctx, &cr.model, &v, &idc.max_tokens_cap);
+      idc.host_fields(); // submit takes the reserved id, not one the provider wrote
+      if (v != TND_ADMIT_REJECT) id_release->quota_armed = true;
+      if (!go) return;
+    }
+
     // PHASE 1b — structured output. Skipped for a request
     // with no response_format / structured_outputs. A refusal or a grammar
     // XGrammar rejects is a 400; a compile that missed the stated deadline is
@@ -1873,7 +2570,7 @@ int HttpServer::prepare_and_bind() {
     if (cr.grammar.active()) {
       std::string why;
       try {
-        if (!resolve_grammar(cr.grammar, cr.sampling, deadline, rctx.tenant_id, &grammar, &why)) {
+        if (!resolve_grammar(cr.grammar, cr.sampling, deadline, rctx, &grammar, &why)) {
           record_pre_submit_failure(TerminalSlot::kFailed400);
           res.status = 400;
           res.set_content(error_json(why, "invalid_request_error").dump(),
@@ -1949,6 +2646,21 @@ int HttpServer::prepare_and_bind() {
       prio_ctx.priority = cr.priority;
       const bool salted = seed_cache_key_from_salt(prio_ctx, cr.cache_salt);
       const tnd_request_ctx *ctx = (cr.priority != 0 || salted) ? &prio_ctx : nullptr;
+      // KV events carry the session id of an unkeyed request (vLLM's body field
+      // `session_id`; the `x-session-id` header when the body has none). The id
+      // is bound to a reserved request id, so the context is passed. A keyed
+      // request is not announced, so its id is not kept.
+      if (loop_.kv_events_on() && !salted && !id_release) {
+        const std::string &session =
+            !cr.session_id.empty() ? cr.session_id : req.get_header_value("x-session-id");
+        if (!session.empty()) {
+          const uint64_t rid = loop_.reserve_req_id();
+          if (loop_.bind_kv_session(rid, session)) {
+            prio_ctx.req_id = rid;
+            ctx = &prio_ctx;
+          }
+        }
+      }
       if (id_release) {
         // An identity provider is loaded: the request keeps the context that stage
         // filled (tenant, policy, cache key, the reserved id). Its priority is the
@@ -2029,11 +2741,11 @@ int HttpServer::prepare_and_bind() {
                 bool done = false;
                 std::string finish_reason;
                 if (next_or_client_gone(*sink, data_sink, delta, done, finish_reason)) {
+                  // The completions shape, not the chat one:
+                  // choices[0].text, object "text_completion".
                   std::string frame =
                       "data: " +
-                      ChatCompletionChunk::delta(id, model, delta, 0)
-                          .to_json()
-                          .dump() +
+                      text_completion_chunk_json(id, model, delta).dump() +
                       "\n\n";
                   if (!data_sink.write(frame.data(), frame.size())) {
                     if (id_release) id_release->client_gone.store(true);
@@ -2044,9 +2756,7 @@ int HttpServer::prepare_and_bind() {
                 }
                 std::string fin =
                     "data: " +
-                    ChatCompletionChunk::final_(id, model, finish_reason, 0)
-                        .to_json()
-                        .dump() +
+                    text_completion_chunk_json(id, model, "", finish_reason).dump() +
                     "\n\n";
                 data_sink.write(fin.data(), fin.size());
                 if (include_usage) {
@@ -2127,9 +2837,12 @@ int HttpServer::prepare_and_bind() {
     }
   });
 
-  if (registered != kRouteCount) // a table row with no handler
+  // Every row that is due: all but the desktop rows with no source.
+  const size_t due = static_cast<size_t>(kRouteAlwaysCount) + (desktop_.engine_info ? 1u : 0u) +
+                     (desktop_.kv_map ? 1u : 0u) + (desktop_.events ? 1u : 0u);
+  if (registered != due) // a table row with no handler
     throw std::logic_error("http_server: " + std::to_string(registered) + " routes registered, " +
-                           std::to_string(static_cast<size_t>(kRouteCount)) + " in the table");
+                           std::to_string(due) + " due from the table");
   bound_port_ = tnd::http::bind_server(*srv_, host_, port_, &bind_error_);
   return bound_port_;
 }
@@ -2150,6 +2863,8 @@ bool HttpServer::begin_drain() {
   if (!loop_.begin_drain())
     return false;
   gate_->draining.store(true, std::memory_order_seq_cst);
+  if (desktop_state_)
+    desktop_state_->drain_began.store(true, std::memory_order_release);
   return true;
 }
 
@@ -2169,6 +2884,8 @@ void HttpServer::stop() {
   // a thread blocked in listen()'s accept loop returns promptly. It is itself
   // idempotent (flag + socket close), so this is safe to call repeatedly and
   // from a thread other than the one blocked in listen().
+  if (desktop_state_)
+    desktop_state_->end_all();
   if (srv_) {
     srv_->stop();
   }

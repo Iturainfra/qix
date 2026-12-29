@@ -55,7 +55,9 @@ extern "C" {
 
 /* ABI version of the descriptors in this file. A different major is refused. */
 #define TND_PLUGIN_ABI_MAJOR 1u
-#define TND_PLUGIN_ABI_MINOR 0u
+/* 1.1: tnd_host_api.posture; 1.2: tnd_host_api.events; 1.3: the engine calls the
+ * ADMISSION quota stage and reads tnd_admission_v1.work_budget (work_budget.h). */
+#define TND_PLUGIN_ABI_MINOR 3u
 
 /* ---- Status codes -------------------------------------------------------- */
 typedef uint32_t tnd_status;
@@ -129,6 +131,51 @@ typedef uint64_t tnd_pool;
 #define TND_LOG_INFO  2u
 #define TND_LOG_DEBUG 3u
 
+/* ---- Event posting by a plugin (version 0) -------------------------------- */
+/* A plugin writes a SECURITY or ADMIN event (events.h) through this table, for
+ * example a refusal it decided or an admin change it made. Version 0: outside
+ * the compatibility promise, so it lives in its own table, reached through
+ * tnd_host_api.events, and the frozen host table never changes shape when it
+ * does. NULL in an engine that offers none: check before use.
+ *
+ *   post        `kind` is TND_EV_MAKE(class, code). The class must be
+ *               TND_EV_SECURITY or TND_EV_ADMIN, and the code at or above
+ *               TND_EV_CODE_PROVIDER, so a plugin cannot write a record that
+ *               reads as one of the engine's own codes. `n` is at most
+ *               TND_EV_PAYLOAD_BYTES; `payload` may be NULL only when `n` is 0.
+ *               TND_OK: the record is queued, or no provider subscribed to the
+ *               class (nothing is written then). TND_E_DENIED: the record is
+ *               refused (its share is full and the EVENTS provider fails closed,
+ *               or the share is 0); it takes its `seq` and counts as lost, and
+ *               the caller fails the action it records, when one is left to
+ *               fail. TND_E_INVALID: a wrong class, an engine code, or a payload
+ *               too large; nothing is written and no `seq` is used. Under
+ *               TND_EV_OVERFLOW_BLOCK a full share blocks the caller until the
+ *               provider pumps. Any thread but the driver thread: never call it
+ *               from inside a call the engine makes on the step path.
+ *   subscribed  1 when an EVENTS provider subscribed to class `cls`, else 0. A
+ *               plugin may skip building a record nobody reads.
+ *
+ * The table is reached through tnd_host_api.events, appended in ABI 1.2 at
+ * offset 88, after the ABI 1.1 slot `posture` at offset 80. A plugin that
+ * needs it checks all of
+ *   host->abi_minor >= TND_EVENTS_HOST_ABI_MINOR
+ *   host->struct_size >= offsetof(tnd_host_api, events) + sizeof(void *)
+ *   host->events != NULL and host->events->version == TND_EVENTS_HOST_VERSION
+ * before it calls it. The minor check matters: a 1.1 host's table can be as
+ * long as the slot, so struct_size alone cannot tell them apart. */
+#define TND_EVENTS_HOST_VERSION 0u
+/* The tnd_plugin.h ABI minor that appended tnd_host_api.events. */
+#define TND_EVENTS_HOST_ABI_MINOR 2u
+
+typedef struct tnd_events_host_v0 {
+  uint32_t struct_size;
+  uint32_t version; /* TND_EVENTS_HOST_VERSION */
+  tnd_status (*post)(uint32_t kind, uint64_t req_id, uint64_t tenant_id, const void *payload,
+                     size_t n);
+  uint32_t (*subscribed)(uint32_t cls);
+} tnd_events_host_v0;
+
 /* ---- Lifecycle calls (version 0, D45 §2 item 9) --------------------------- */
 /* What a provider (or the builtin sleep/wake endpoint) asks the engine to do.
  * `model` names the model when one process serves several; NULL means the only
@@ -145,6 +192,9 @@ typedef struct tnd_lifecycle_v0 {
   tnd_status (*release_gpu_memory)(const char *model);
   tnd_status (*restore)(const char *model);
 } tnd_lifecycle_v0;
+
+/* The start-up report and the ready gate, version 0 (posture.h). */
+struct tnd_posture_v0;
 
 /* ---- Services the engine offers a plugin ---------------------------------- */
 typedef struct tnd_host_api {
@@ -178,6 +228,14 @@ typedef struct tnd_host_api {
   size_t (*events_pump)(void *provider_ctx, size_t max_events);
   /* Lifecycle calls, version 0; NULL when the engine offers none. */
   const tnd_lifecycle_v0 *lifecycle;
+  /* ABI 1.1. The start-up report and the ready gate, version 0 (posture.h);
+   * NULL when the engine offers none. A plugin reads it only when abi_minor is
+   * at least TND_POSTURE_ABI_MINOR and struct_size covers it. */
+  const struct tnd_posture_v0 *posture;
+  /* ABI 1.2. Event posting, version 0 (tnd_events_host_v0 above); NULL when the
+   * engine offers none. A plugin reads it only when abi_minor is at least
+   * TND_EVENTS_HOST_ABI_MINOR and struct_size covers it. */
+  const tnd_events_host_v0 *events;
 } tnd_host_api;
 
 /* ---- One provider: one kind, one call table ------------------------------- */

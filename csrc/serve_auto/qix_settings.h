@@ -15,6 +15,10 @@
 //                  set to the resolved directory.
 //   QIX_ARGS       more flags, split like a POSIX shell (shlex), never by a shell expansion, placed BEFORE the command line so a flag
 //                  on the command line wins (the last occurrence wins, as in argparse)
+//   QIX_API_KEY    --api-key, when no flag gives it: the open engine's one static API key
+//                  (csrc/server/static_key.h). It is taken OFF the argv and handed to every
+//                  process in QIX_API_KEY, so it never appears in a child's command line or in a
+//                  log line; the settings table says only whether it is set.
 //
 // A flag always wins over the environment. QIX_ARGS counts as the environment, so
 // `QIX_ARGS="--port 9000"` and `QIX_PORT=9001` give 9000 (a flag beats the dedicated variable
@@ -36,7 +40,7 @@ namespace tnd::serve_auto {
 std::optional<std::vector<std::string>> shell_split(const std::string &s, std::string *error);
 
 struct QixSetting {
-  std::string name;    // model | host | port | cache-dir | extra args
+  std::string name;    // model | host | port | cache-dir | api-key | extra args
   std::string value;   // "" when unset
   std::string source;  // flag | env QIX_ARGS | env QIX_<NAME> | default
 };
@@ -45,13 +49,20 @@ struct QixSettings {
   // The tnd.serve argv to use: the flags the dedicated variables supply, then QIX_ARGS, then the
   // command line, with every --cache-dir removed (tnd.serve has no such flag).
   std::vector<std::string> argv;
-  std::vector<QixSetting> table;  // model, host, port, cache-dir, extra args, in that order
+  std::vector<QixSetting> table;  // model, host, port, cache-dir, api-key, extra args, in that order
   std::string cache_dir;          // resolved; never empty (the default is default_qix_cache_dir())
   // The variables to set on every process started: QIX_CACHE_DIR (always, the resolved value) and
   // the cache variables the environment leaves unset.
   std::map<std::string, std::string> env;
+  // --api-key / QIX_API_KEY, resolved; "" when none. Never printed. The caller puts it in
+  // QIX_API_KEY for every process it starts; `argv` holds no --api-key.
+  std::string api_key;
   std::string error;  // non-empty: refuse the launch (exit 2)
 };
+
+// `argv` joined by spaces with the value of every --api-key replaced by "<set>": the form a log
+// line may show.
+std::string join_hiding_api_key(const std::vector<std::string> &argv);
 
 // ${XDG_CACHE_HOME:-$HOME/.cache}/qix (the passwd home when HOME is unset).
 std::string default_qix_cache_dir(const std::function<const char *(const char *)> &getenv_fn);

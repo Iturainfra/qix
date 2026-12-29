@@ -193,6 +193,12 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "replay: plugin host: %s\n", why);
     return 2;
   }
+  // The FINAL stage of the ready gates (posture.h), where a rank calls it: just
+  // before ready. With no plugin config it calls nothing.
+  if (tnd_ph_ready_gate(why, sizeof why) != TND_PH_OK) {
+    std::fprintf(stderr, "replay: plugin host: %s\n", why);
+    return 2;
+  }
   const uint64_t calls_before = tnd_ph_counter(TND_PH_COUNT_PROVIDER_CALLS);
 #endif
   ServeLoop loop(cfg, stub, decode);

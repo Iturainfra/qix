@@ -28,12 +28,15 @@
 #include "csrc/distributed/rank_context.h"
 #include "csrc/server/chat_template.h"
 #include "csrc/server/log_tags.h"
+#include "csrc/server/static_key_rules.h"
 #include "csrc/server/forward_bridge.h"
 #include "csrc/server/forward_bridge_py.h"
 #include "csrc/server/grammar_compiler.h"
 #include "csrc/server/http_server.h"
 #include "csrc/serve_auto/stop_deadlines.h"
 #include "csrc/server/serve_loop.h"
+#include "csrc/server/work_budget_binding.h"
+#include "csrc/plugin_host/plugin_host.h"
 #include "csrc/tokenize/tokenizer.h"
 
 // Discovery + gateway election (Part B step 8, item 5). Included ONLY when the
@@ -115,6 +118,7 @@ public:
     // /health, /v1/models, and the response "model" field report model_id
     // (the friendly repo id); model_dir stays the tokenizer/snapshot path.
     const std::string &reported_id = model_id.empty() ? model_dir : model_id;
+    reported_model_id_ = reported_id;
 
     // The metrics page is created before loop_ and http_ and destroyed after
     // both (declaration order below), so the non-owning references they hold
@@ -214,6 +218,16 @@ public:
     http_ = std::make_unique<HttpServer>(*loop_, *tmpl_, *tok_, reported_id,
                                          host, port, metrics_page_.get(),
                                          sampling_defaults);
+    // The open engine's one static API key: QIX_API_KEY, which
+    // tnd.serve sets from --api-key and tnd-serve passes to every rank. Read
+    // once here, like the identity provider; a key that cannot be one stops the
+    // start with a reason that never quotes it.
+    if (const char *k = std::getenv("QIX_API_KEY"); k != nullptr) {
+      if (*k == '\0') throw std::invalid_argument(kApiKeyEnvEmpty);
+      const std::string why = http_->set_api_key(k);
+      if (!why.empty())
+        throw std::invalid_argument("QIX_API_KEY (--api-key) " + why);
+    }
 
     // Structured output. One XGrammar compiler for the process,
     // built here from the same tokenizer.json the tokenizer read. Every value
@@ -229,11 +243,22 @@ public:
         // The compile queues are held inside the HTTP pool: a request that waits
         // for a compile holds a worker. An operator's TND_GRAMMAR_MAX_WAITING_*
         // replaces a queue's bound, and 0 turns it off.
-        grammar_compiler_ = GrammarCompilerService::from_tokenizer_json(
+        auto compiler = GrammarCompilerService::from_tokenizer_json(
             model_dir + "/tokenizer.json", vocab_size, tok_->stop_token_ids(),
             GrammarCompilerOptions::derive(std::thread::hardware_concurrency())
                 .within_http_workers(http_worker_threads(), kHttpControlWorkers)
                 .with_environment());
+        // A QUOTA-stage provider's work-budget table (tnd/plugin/work_budget.h)
+        // becomes the compile gate. Read once at start, like the stages
+        // (plugin_host.h). No table: nothing is installed. An `attach` that
+        // fails throws, and structured output stays off (fail closed).
+        {
+          void *quota_ctx = nullptr;
+          const auto *quota = static_cast<const tnd_admission_v1 *>(
+              tnd_ph_admission(TND_ADMIT_STAGE_QUOTA, &quota_ctx));
+          install_work_budget(*compiler, quota, quota_ctx);
+        }
+        grammar_compiler_ = std::move(compiler);
         http_->set_grammar_compiler(grammar_compiler_.get());
         std::fprintf(stderr,
                      TND_TAG_SERVE_REQUEST "[tnd] structured output ON (response_format, structured_outputs): %s; "
@@ -448,6 +473,15 @@ public:
     http_->set_sleep_hooks(call(hold(std::move(release))), call(hold(std::move(restore))));
   }
 
+  // --ssl-certfile / --ssl-keyfile on the public listener (HttpServer::set_tls).
+  // Called before serve(); a file that does not load raises ValueError with
+  // OpenSSL's reason, and the server never falls back to plain HTTP.
+  void set_tls(const std::string &cert_path, const std::string &key_path) {
+    if (!http_) return;
+    const std::string why = http_->set_tls(cert_path, key_path);
+    if (!why.empty()) throw py::value_error("--ssl-certfile / --ssl-keyfile: " + why);
+  }
+
   void set_sleep_remote(bool allow) {
     if (http_)
       http_->set_sleep_remote(allow);
@@ -458,6 +492,30 @@ public:
   // reads the template; "think" always splits ("qwen3" and "deepseek_r1" are
   // vLLM's names for the same split); "none" never does. Called before serve().
   // Returns the start-up sentence; an unknown name raises ValueError.
+  // --kv-events-config: vLLM's JSON keys (csrc/server/kv_events.h). Call before
+  // serve(). Returns what was decided, for the log. A bad configuration, a taken
+  // port or prefix caching off raises, so the server does not start half-configured.
+  // `copy_index` is this process's place among the node's server processes
+  // (tnd-serve's replicas and EP ranks): copy N binds port + N and stamps N
+  // into every message (offset_kv_events_endpoint).
+  std::string set_kv_events_config(const std::string &json_text, int64_t copy_index = 0) {
+    KvEventsConfig cfg;
+    try {
+      cfg = parse_kv_events_config(json_text);
+      if (!cfg.enabled)
+        return "off";
+      offset_kv_events_endpoint(cfg, copy_index);
+      loop_->enable_kv_events(cfg, reported_model_id_);
+    } catch (const std::exception &e) {
+      throw py::value_error(std::string("--kv-events-config: ") + e.what());
+    }
+    const KvEventPublisher *p = loop_->kv_event_publisher();
+    return "on, tcp://" + cfg.host + ":" + std::to_string(p->port()) + ", topic " + p->topic() +
+           (copy_index > 0 ? ", copy " + std::to_string(copy_index) + " (the configured port + " +
+                                 std::to_string(copy_index) + ")"
+                           : "");
+  }
+
   std::string set_reasoning_parser(const std::string &name) {
     ReasoningSplit mode;
     if (name == "auto")
@@ -681,6 +739,7 @@ private:
   // Structured output. Declared before http_, which holds a
   // non-owning pointer to it; null when start-up could not build one.
   std::unique_ptr<GrammarCompilerService> grammar_compiler_;
+  std::string reported_model_id_; // the model label, for the KV events topic
   std::unique_ptr<ServeLoop> loop_;
   std::unique_ptr<HttpServer> http_;
   // Guarded-readiness rendezvous between serve() and stop(). Set by stop()
@@ -765,6 +824,9 @@ void Server::start_gateway_discovery(
 
 PYBIND11_MODULE(_tnd_server, m) {
   m.doc() = "TND C++-native OpenAI server";
+  // True when this build can serve --ssl-certfile (HttpServer::tls_built):
+  // tnd.serve checks it before the model loads (serve.py precheck_tls_files).
+  m.attr("HTTP_TLS_BUILT") = tnd::server::HttpServer::tls_built();
 
   // The compile log's hooks (python/tnd/compile_log.py): every JIT compile it
   // sees, and every DeepGEMM 2.x call, is bracketed, so a rank's convoy
@@ -837,9 +899,17 @@ PYBIND11_MODULE(_tnd_server, m) {
            py::arg("restore"),
            "Register the GPU memory work behind POST /sleep and /wake_up: "
            "release(level) and restore(level), each raising on failure.")
+      .def("set_tls", &tnd::server::Server::set_tls, py::arg("cert_path"), py::arg("key_path"),
+           "--ssl-certfile, --ssl-keyfile: TLS on this listener. Call before serve(). "
+           "Raises ValueError when the files do not load or the build has no OpenSSL.")
       .def("set_sleep_remote", &tnd::server::Server::set_sleep_remote, py::arg("allow"),
            "Let non-loopback peers use /sleep, /wake_up and /is_sleeping "
            "(tnd.serve --sleep-remote). Default: loopback peers only; others get 403.")
+      .def("set_kv_events_config", &tnd::server::Server::set_kv_events_config, py::arg("json_text"),
+           py::arg("copy_index") = 0,
+           "Turn on KV events for KV-aware routers from vLLM's --kv-events-config JSON. Call "
+           "before serve(). copy_index N > 0 binds the endpoint's port + N. Returns the "
+           "decision; raises ValueError on a bad configuration.")
       .def("set_reasoning_parser", &tnd::server::Server::set_reasoning_parser, py::arg("name"),
            "--reasoning-parser: auto, think (qwen3, deepseek_r1) or none. Returns the "
            "start-up sentence.")

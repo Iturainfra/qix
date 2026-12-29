@@ -38,6 +38,8 @@ yet reachable from the loader (see the capability gate).
 """
 from __future__ import annotations
 
+import functools
+import logging
 import os
 
 import torch
@@ -129,6 +131,49 @@ def gate_scores_bf16(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
 # lies outside every rank's `[offset, offset + E/N)`, so the expert kernel skips
 # the slot.
 _A2A_EMPTY_SLOT = -1
+_A2A_SANITIZE_SIG_CACHE: dict = {}
+_A2A_SANITIZE_WARNED: set = set()
+
+
+@functools.lru_cache(maxsize=1)
+def _a2a_skip_sanitize_on() -> bool:
+    """Whether the dispatch asks FlashInfer to skip its expert-id check
+    (`tnd.config.v41_a2a_skip_sanitize_decision`, D1):
+    read once per process, at the first dispatch, and logged then."""
+    from tnd.config import v41_a2a_skip_sanitize_decision
+    on, why = v41_a2a_skip_sanitize_decision()
+    logging.getLogger(__name__).info("MoE all-to-all expert-id check skip: %s (%s)",
+                                     "on" if on else "off", why)
+    return on
+
+
+def _a2a_sanitize_kwarg(a2a, on: bool) -> dict:
+    """Cached signature probe for `a2a.dispatch`: with ``on`` (`_a2a_skip_sanitize_on`),
+    the kwargs that skip the expert-id check if this FlashInfer build exposes one, else
+    ``{}`` (logging once)."""
+    if not on:
+        return {}
+    cls = type(a2a)
+    kw = _A2A_SANITIZE_SIG_CACHE.get(cls)
+    if kw is None:
+        import inspect
+        kw = {}
+        try:
+            params = inspect.signature(a2a.dispatch).parameters
+            if "sanitize_expert_ids" in params:
+                kw = {"sanitize_expert_ids": False}
+            elif "skip_sanitize" in params:
+                kw = {"skip_sanitize": True}
+        except (TypeError, ValueError):
+            kw = {}
+        _A2A_SANITIZE_SIG_CACHE[cls] = kw
+        if not kw and cls not in _A2A_SANITIZE_WARNED:
+            _A2A_SANITIZE_WARNED.add(cls)
+            logging.getLogger(__name__).warning(
+                "MoE all-to-all expert-id check skip is on, but %s.dispatch exposes neither "
+                "'sanitize_expert_ids' nor 'skip_sanitize'; keeping the default dispatch call",
+                cls.__name__)
+    return kw
 
 
 def expert_arm(se, device) -> tuple:
@@ -736,9 +781,10 @@ class V4MoE(nn.Module):
         ids = indices.to(torch.int32).contiguous()
         wts = weights.to(torch.float32).contiguous()
         _LEDGER.opened(self)
+        extra_kw = _a2a_sanitize_kwarg(a2a, _a2a_skip_sanitize_on())
         rq, rsf, rids, rw = a2a.dispatch(ids, [xq, xsf, ids, wts], rows,
                                          invalid_token_expert_id=_A2A_EMPTY_SLOT,
-                                         expert_id_payload_index=2)
+                                         expert_id_payload_index=2, **extra_kw)
         R = int(rq.shape[0]) * int(rq.shape[1])
         try:
             out = a2a.get_combine_payload_tensor_in_workspace(rows, dim, torch.bfloat16)
@@ -795,9 +841,10 @@ class V4MoE(nn.Module):
         ids = indices.to(torch.int32).contiguous()
         wts = weights.to(torch.float32).contiguous()
         _LEDGER.opened(self)
+        extra_kw = _a2a_sanitize_kwarg(a2a, _a2a_skip_sanitize_on())
         rx, rids, rw = a2a.dispatch(ids, [x, ids, wts], rows,
                                     invalid_token_expert_id=_A2A_EMPTY_SLOT,
-                                    expert_id_payload_index=1)
+                                    expert_id_payload_index=1, **extra_kw)
         world, slab = int(rx.shape[0]), int(rx.shape[1])      # [world, rows, dim]
         try:
             local = rids.reshape(world, slab, k) - self.ep_expert_offset

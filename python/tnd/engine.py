@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import numpy as np
 
+import logging
+
 from tnd import session_log
 from tnd.config import EngineConfig
 
@@ -15,6 +17,8 @@ except ImportError as e:
     _EngineCore = None
     _GrammarState = None
     _IMPORT_ERROR = e
+
+logger = logging.getLogger(__name__)
 
 
 class PagedAttentionEngine:
@@ -98,7 +102,17 @@ class PagedAttentionEngine:
         # Wire eviction policy
         if config.scheduler.eviction_policy != "lru":
             if config.scheduler.eviction_policy == "lrfu":
+                # H comes from the config; whether it adapts is a decision
+                # (tnd.config.eviction_adaptive_half_life_decision).
+                from tnd.config import eviction_adaptive_half_life_decision
                 self._core.set_eviction_half_life(float(config.scheduler.eviction_half_life))
+                adaptive, why = eviction_adaptive_half_life_decision(
+                    getattr(config.scheduler, "eviction_adaptive_half_life", None))
+                if adaptive:
+                    self._core.set_eviction_adaptive_half_life(True)
+                logger.info("kv eviction: LRFU half-life %s (%s)",
+                            "adaptive" if adaptive else f"{config.scheduler.eviction_half_life:g} steps",
+                            why)
                 self._core.set_eviction_depth(bool(config.scheduler.eviction_depth))
             self._core.set_eviction_policy(config.scheduler.eviction_policy)
 
@@ -125,9 +139,11 @@ class PagedAttentionEngine:
         stay = getattr(sch, "kv_stay_set", None)
         if stay is None:
             stay = bool(lpm and fit and config.cache.enable_prefix_caching)
-        if stay and fit and config.cache.enable_prefix_caching:
+        stay_on = bool(stay and fit and config.cache.enable_prefix_caching)
+        if stay_on:
             self._core.set_kv_stay_rounds(float(getattr(sch, "kv_stay_rounds", 0.0) or 0.0))
             self._core.set_kv_stay_set(True)
+        self._apply_section19_policies(sch, lpm, fit, stay_on, config.cache.enable_prefix_caching)
 
         # Pre-allocated output buffers for step()
         max_seqs = config.scheduler.max_num_seqs
@@ -141,6 +157,36 @@ class PagedAttentionEngine:
         except Exception:  # noqa: BLE001 — logging must never fault the engine
             free_blocks = None
         session_log.log_engine_init(config, free_blocks=free_blocks)
+
+    def _apply_section19_policies(self, sch, lpm: bool, fit: bool, stay_on: bool,
+                                  caching: bool) -> None:
+        """The opt-in scheduler policies of §19, once at start.
+
+        Each comes from its decision in tnd.config, which logs the reason here once. A policy
+        whose preconditions are missing is not set, with the same conditions as the C++
+        ServeLoop (csrc/server/serve_loop.cpp)."""
+        from tnd.config import (kv_gpu_fit_arrival_order_decision, kv_row_bound_aging_decision,
+                                lpm_linear_aging_decision)
+        rows = (
+            ("lpm linear aging", lpm_linear_aging_decision(getattr(sch, "lpm_linear_aging", None)),
+             lpm, "needs LPM scheduling", "set_lpm_linear_aging"),
+            ("gpu-fit arrival order",
+             kv_gpu_fit_arrival_order_decision(getattr(sch, "kv_gpu_fit_arrival_order", None)),
+             fit and caching and (lpm or stay_on),
+             "needs the fit cap, prefix caching, and LPM or the stay set",
+             "set_kv_gpu_fit_arrival_order"),
+            ("row-bound aging", kv_row_bound_aging_decision(getattr(sch, "kv_row_bound_aging", None)),
+             fit and caching and lpm, "needs the fit cap, prefix caching and LPM",
+             "set_kv_row_bound_aging"),
+        )
+        for name, (on, why), ready, needs, setter in rows:
+            if on and not ready:
+                logger.info("kv admission: %s ignored (%s): %s", name, why, needs)
+            elif on:
+                getattr(self._core, setter)(True)
+                logger.info("kv admission: %s on (%s)", name, why)
+            else:
+                logger.info("kv admission: %s off (%s)", name, why)
 
     def add_request(self, request_id: int, token_ids: list[int],
                     max_new_tokens: int = 128,

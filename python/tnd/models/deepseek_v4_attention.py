@@ -1152,6 +1152,10 @@ class V4Attention(nn.Module):
         if self.wo_a_fp8:
             self.wo_a = Fp8BlockLinear(n_heads * head_dim // o_groups, o_groups * o_lora_rank,
                                        gemm="deepgemm")
+            # The FlashMLA fp8 epilogue feeds this route only: decide it (and log the
+            # choice once) at load, not on the first prefill call.
+            from tnd.config import v4_flashmla_fp8_out_decision
+            v4_flashmla_fp8_out_decision()
         else:
             self.wo_a = nn.Linear(n_heads * head_dim // o_groups,
                                   o_groups * o_lora_rank, bias=False, dtype=dtype)
@@ -2754,13 +2758,16 @@ class V4Attention(nn.Module):
 
     def _o_fp8_rope(self, q2: torch.Tensor, freqs_cis, pos):
         """``(freqs_cis, pos)`` when FlashMLA's prefill should write `wo_a`'s FP8 input
-        itself (``sparse_prefill(rope_fp8=)``): ``TND_V4_FLASHMLA_FP8_OUT=1``, an op built
-        with the fp8 epilogue, the DeepGEMM `wo_a` route, all 64 heads on the rank and
-        the rows' positions known. Else None, and `_o_proj_fp8` runs `heads_rope_fp8_dg`."""
+        itself (``sparse_prefill(rope_fp8=)``): auto-config turns the epilogue on
+        (`tnd.config.v4_flashmla_fp8_out_decision`, off by default and cached per process),
+        an op built with the fp8 epilogue, the DeepGEMM `wo_a` route, all 64 heads on the
+        rank and the rows' positions known. Else None, and `_o_proj_fp8` runs
+        `heads_rope_fp8_dg`."""
+        from tnd.config import v4_flashmla_fp8_out_decision
         from tnd.kernels import v4_flashmla_prefill as _fmla
         if (pos is None or q2.shape[1] != _fmla.HEADS or not getattr(self, "wo_a_fp8", False)
                 or q2.dtype != torch.bfloat16
-                or os.environ.get(_fmla.ENV_FP8_OUT, "0") != "1" or not _fmla.fp8_out_built()):
+                or not v4_flashmla_fp8_out_decision()[0] or not _fmla.fp8_out_built()):
             return None
         return freqs_cis, pos
 

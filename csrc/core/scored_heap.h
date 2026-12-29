@@ -86,22 +86,33 @@ public:
 
     // Live ids whose key is below `k`. A pruned walk from the root: an entry
     // with key >= k has only keys >= k below it (heap order), so the walk visits
-    // the counted entries and their direct children only.
+    // the counted entries and their direct children only. Left-first DFS with a
+    // fixed stack of deferred right children: every stacked index sits at a
+    // strictly distinct tree depth in [1, floor(log2(heap_.size()))], so at most
+    // 63 entries are ever live on the stack (zero heap allocations per call).
     int32_t count_below(double k) const {
-        int32_t n = 0;
         if (heap_.empty()) return 0;
-        std::vector<size_t> stack;
-        stack.push_back(0);
-        while (!stack.empty()) {
-            const size_t r = stack.back();
-            stack.pop_back();
-            const Entry& e = heap_[r];
-            if (!(e.key < k)) continue;
-            const size_t i = static_cast<size_t>(e.id);
-            if (live_[i] != 0 && stamp_[i] == e.stamp) ++n;
-            const size_t c = 2 * r + 1;
-            if (c < heap_.size()) stack.push_back(c);
-            if (c + 1 < heap_.size()) stack.push_back(c + 1);
+        int32_t n = 0;
+        size_t stack[64];
+        size_t sp = 0;
+        size_t r = 0;
+        for (;;) {
+            if (r < heap_.size()) {
+                const Entry& e = heap_[r];
+                if (e.key < k) {
+                    const size_t i = static_cast<size_t>(e.id);
+                    if (live_[i] != 0 && stamp_[i] == e.stamp) ++n;
+                    const size_t left = 2 * r + 1;
+                    const size_t right = left + 1;
+                    if (right < heap_.size()) stack[sp++] = right;
+                    if (left < heap_.size()) {
+                        r = left;
+                        continue;
+                    }
+                }
+            }
+            if (sp == 0) break;
+            r = stack[--sp];
         }
         return n;
     }

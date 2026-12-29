@@ -24,19 +24,38 @@
  *   FX_ADM_ID_A/B/C  three ADMISSION providers that all fill the identity stage.
  *   FX_ADM_QUOTA     an ADMISSION provider that fills the quota stage.
  *   FX_ADM_QUOTA_B   a second ADMISSION provider for the quota stage.
+ *   FX_ADM_QUOTA_WB  a quota-stage provider whose table carries a work-budget table.
+ *   FX_ADM_QUOTA_WB_BAD the same with a work-budget table of version 1: refused.
+ *   FX_ADM_ID_WB     an identity-stage provider that names a work-budget table: refused.
+ *   FX_ADM_QUOTA_V10 a 32-byte quota table, built before work_budget was appended.
  *   FX_CHAN          a CHANNEL_SECURITY provider that counts its calls and records
  *                    the last tnd_channel_info of each side. It holds
  *                    no mechanism: it passes, refuses, or asks for the seal, as
  *                    fx_chan_set_mode says. Read back with fx_chan_get.
+ *   FX_EV_POST       an EVENTS provider alone (no model source, so a model open
+ *                    takes the builtin path), subscribed to SECURITY and ADMIN,
+ *                    failing closed. It exports fx_post and fx_subscribed, which
+ *                    call tnd_host_api.events as a plugin that writes its own
+ *                    records does, and fx_events_host_size.
  *   FX_EV_BLOCK      an EVENTS provider with a drain, subscribed to every class,
  *                    whose full no-loss queue blocks the writer, and a MODEL_SOURCE.
  *   FX_EV_FAIL_CLOSED the same pair; a full no-loss queue refuses the record.
+ *   FX_GATE          a KERNELS provider whose init registers a ready gate
+ *                    (posture.h). Config "refuse_at" is "selected", "final" or
+ *                    unset (never refuses). Config "reenter" = "1" makes the gate
+ *                    call the engine's tnd_ph_posture_fact from inside the gate,
+ *                    which the host must refuse, not wait on. Read back with
+ *                    fx_gate_calls, fx_gate_last_stage, fx_gate_report (the last
+ *                    report the gate got), fx_gate_init_report_len (the report call
+ *                    inside init) and fx_gate_reenter (what that call returned; -1:
+ *                    not made).
  * Exported for the tests: fx_call_count (calls into any provider), fx_shutdown_count,
  * fx_ctx_token (the ctx init hands the engine). The two EVENTS modes also export
  * fx_pump (calls tnd_host_api.events_pump, as a provider's own thread does) and
  * what drain received: fx_ev_count, fx_ev_kind, fx_ev_seq, fx_ev_stride,
  * fx_ev_dropped.
  */
+#include <stddef.h>
 #include <string.h>
 
 #include "tnd/plugin/plugin.h"
@@ -55,6 +74,57 @@ static void fx_say(char *why, size_t why_len, const char *msg) {
   strncpy(why, msg, why_len - 1);
   why[why_len - 1] = '\0';
 }
+
+#if defined(FX_GATE)
+#include <dlfcn.h>
+
+static int g_gate_calls;
+static unsigned g_gate_last_stage;
+static char g_gate_report[16384];
+static size_t g_gate_init_report_len;
+static char g_gate_refuse_at[16];
+static int g_gate_reenter_on;
+static int g_gate_reenter = -1;
+TND_PLUGIN_EXPORT int fx_gate_calls(void) { return g_gate_calls; }
+TND_PLUGIN_EXPORT unsigned fx_gate_last_stage(void) { return g_gate_last_stage; }
+TND_PLUGIN_EXPORT const char *fx_gate_report(void) { return g_gate_report; }
+TND_PLUGIN_EXPORT size_t fx_gate_init_report_len(void) { return g_gate_init_report_len; }
+TND_PLUGIN_EXPORT int fx_gate_reenter(void) { return g_gate_reenter; }
+
+/* Calls the engine's tnd_ph_posture_fact from inside the gate, on the thread that
+ * holds the plugin-host lock. The symbol is found in the process, not linked: a
+ * plugin has no link-time tie to the engine. -2: the symbol is not in the process. */
+static void fx_gate_reenter_call(void) {
+  typedef int (*fact_fn)(const char *, const char *);
+  fact_fn fact = 0;
+  void *self = dlopen(0, RTLD_NOW);
+  void *sym = self != 0 ? dlsym(self, "tnd_ph_posture_fact") : 0;
+  if (sym == 0) {
+    g_gate_reenter = -2;
+  } else {
+    memcpy(&fact, &sym, sizeof fact); /* C99 has no cast from void * to a function pointer */
+    g_gate_reenter = fact("fx_reenter", "true");
+  }
+  if (self != 0) dlclose(self);
+}
+
+static tnd_status fx_gate(void *ctx, uint32_t stage, const char *report, size_t report_len,
+                          char *why, size_t why_len) {
+  (void)ctx;
+  ++g_gate_calls;
+  g_gate_last_stage = stage;
+  if (g_gate_reenter_on) fx_gate_reenter_call();
+  if (report_len >= sizeof g_gate_report) report_len = sizeof g_gate_report - 1;
+  memcpy(g_gate_report, report, report_len);
+  g_gate_report[report_len] = '\0';
+  if ((stage == TND_POSTURE_STAGE_SELECTED && strcmp(g_gate_refuse_at, "selected") == 0) ||
+      (stage == TND_POSTURE_STAGE_FINAL && strcmp(g_gate_refuse_at, "final") == 0)) {
+    fx_say(why, why_len, "fixture gate: the offline switch is off");
+    return TND_E_DENIED;
+  }
+  return TND_OK;
+}
+#endif
 
 #if defined(FX_WORKSPACE)
 static int g_ws_default = -1, g_ws_other = -1, g_ws_out_null;
@@ -75,6 +145,35 @@ static tnd_status fx_init(const tnd_host_api *host, void **ctx, char *why, size_
     g_ws_out_null = (a == 0 && b == 0);
     host->workspace_free(2, TND_POOL_HOST_DEFAULT, a);
     host->workspace_free(2, (tnd_pool)7, b);
+  }
+#endif
+#if defined(FX_GATE)
+  {
+    const char *at = host->config_get("fx", "refuse_at");
+    g_gate_refuse_at[0] = '\0';
+    if (at != 0) {
+      strncpy(g_gate_refuse_at, at, sizeof g_gate_refuse_at - 1);
+      g_gate_refuse_at[sizeof g_gate_refuse_at - 1] = '\0';
+    }
+    g_gate_calls = 0;
+    {
+      const char *re = host->config_get("fx", "reenter");
+      g_gate_reenter_on = re != 0 && strcmp(re, "1") == 0;
+      g_gate_reenter = -1;
+    }
+    /* The three checks posture.h asks for. The minor comes first: a later minor can
+     * append a table of the same size and shape, so struct_size alone cannot tell. */
+    if (host->abi_minor < TND_POSTURE_ABI_MINOR ||
+        host->struct_size < offsetof(tnd_host_api, posture) + sizeof(void *) || host->posture == 0 ||
+        host->posture->version != TND_POSTURE_VERSION) {
+      fx_say(why, why_len, "the engine offers no start-up report");
+      return TND_E_UNSUPPORTED;
+    }
+    g_gate_init_report_len = host->posture->report(0, 0);
+    if (host->posture->gate_ready(fx_gate) != TND_OK) {
+      fx_say(why, why_len, "gate_ready refused");
+      return TND_E_INTERNAL;
+    }
   }
 #endif
 #if defined(FX_INIT_FAIL)
@@ -146,18 +245,32 @@ static const tnd_comm_v1 fx_comm = {sizeof(tnd_comm_v1), 0u, 0, 0, 0, 0, 0, 0, 0
 static const tnd_routing_v1 fx_routing = {sizeof(tnd_routing_v1), 0u, 0, 0, 0, 0, 0, 0};
 static const tnd_fused_block_v1 fx_fused = {sizeof(tnd_fused_block_v1), 0u, 0, 0, 0, 0, 0};
 static const tnd_control_v0 fx_control = {sizeof(tnd_control_v0), 0u, 0, 0};
-static const tnd_admission_v1 fx_admission = {sizeof(tnd_admission_v1), TND_ADMIT_STAGE_IDENTITY, 0, 0, 0};
-static const tnd_admission_v1 fx_adm_bad_stage = {sizeof(tnd_admission_v1), 0u, 0, 0, 0};
-static const tnd_admission_v1 fx_adm_quota = {sizeof(tnd_admission_v1), TND_ADMIT_STAGE_QUOTA, 0, 0, 0};
+static const tnd_admission_v1 fx_admission = {sizeof(tnd_admission_v1), TND_ADMIT_STAGE_IDENTITY, 0, 0, 0, 0};
+static const tnd_admission_v1 fx_adm_bad_stage = {sizeof(tnd_admission_v1), 0u, 0, 0, 0, 0};
+static const tnd_admission_v1 fx_adm_quota = {sizeof(tnd_admission_v1), TND_ADMIT_STAGE_QUOTA, 0, 0, 0, 0};
+/* The work-budget table (work_budget.h): its calls stay NULL, the loader checks
+ * only struct_size and version. */
+static const tnd_work_budget_v0 fx_wb = {sizeof(tnd_work_budget_v0), TND_WORK_BUDGET_VERSION, 0, 0, 0, 0, 0, 0};
+static const tnd_work_budget_v0 fx_wb_bad_version = {sizeof(tnd_work_budget_v0), 1u, 0, 0, 0, 0, 0, 0};
+static const tnd_admission_v1 fx_adm_quota_wb = {sizeof(tnd_admission_v1), TND_ADMIT_STAGE_QUOTA, 0, 0, 0, &fx_wb};
+static const tnd_admission_v1 fx_adm_quota_wb_bad = {sizeof(tnd_admission_v1), TND_ADMIT_STAGE_QUOTA, 0, 0, 0,
+                                                     &fx_wb_bad_version};
+static const tnd_admission_v1 fx_adm_id_wb = {sizeof(tnd_admission_v1), TND_ADMIT_STAGE_IDENTITY, 0, 0, 0, &fx_wb};
+/* A quota table built against v1.0, before work_budget was appended: 32 bytes.
+ * Its last field is past the struct_size it states, and the host must not read it. */
+static const tnd_admission_v1 fx_adm_quota_v10 = {TND_ADMISSION_V1_MIN_SIZE, TND_ADMIT_STAGE_QUOTA, 0, 0, 0,
+                                                  &fx_wb_bad_version};
 static const tnd_events_v1 fx_events = {sizeof(tnd_events_v1), 0u, TND_EV_OVERFLOW_BLOCK, 1u, 0};
 static const tnd_events_v1 fx_events_no_period = {sizeof(tnd_events_v1), 0u, TND_EV_OVERFLOW_BLOCK, 0u, 0};
 
-#if defined(FX_EV_BLOCK) || defined(FX_EV_FAIL_CLOSED)
+#if defined(FX_EV_BLOCK) || defined(FX_EV_FAIL_CLOSED) || defined(FX_EV_POST)
 /* An EVENTS provider that keeps what drain hands it. It reads each record by the
  * host's stride (tnd_event_at), as events.h requires. */
 #define FX_EV_KEEP 4096u
 static uint32_t g_ev_kind[FX_EV_KEEP];
 static uint64_t g_ev_seq[FX_EV_KEEP];
+static uint64_t g_ev_tenant[FX_EV_KEEP];
+static uint8_t g_ev_byte0[FX_EV_KEEP];
 static unsigned long g_ev_n;
 static uint32_t g_ev_stride;
 static uint64_t g_ev_dropped[TND_EV_N_CLASSES];
@@ -171,6 +284,8 @@ static void fx_drain(void *ctx, const tnd_event *ev, size_t n, uint32_t stride,
     const tnd_event *e = tnd_event_at(ev, stride, i);
     g_ev_kind[g_ev_n] = e->kind;
     g_ev_seq[g_ev_n] = e->seq;
+    g_ev_tenant[g_ev_n] = e->tenant_id;
+    g_ev_byte0[g_ev_n] = e->payload[0];
     ++g_ev_n;
   }
   for (i = 0; i < n_classes && i < TND_EV_N_CLASSES; ++i) g_ev_dropped[i] = dropped_by_class[i];
@@ -178,6 +293,10 @@ static void fx_drain(void *ctx, const tnd_event *ev, size_t n, uint32_t stride,
 #define FX_EV_MASK (TND_EV_SUBSCRIBE(TND_EV_SECURITY) | TND_EV_SUBSCRIBE(TND_EV_ADMIN) | \
                     TND_EV_SUBSCRIBE(TND_EV_OPERATIONS) | TND_EV_SUBSCRIBE(TND_EV_USAGE) | \
                     TND_EV_SUBSCRIBE(TND_EV_FAULT))
+#if defined(FX_EV_POST)
+#undef FX_EV_MASK
+#define FX_EV_MASK (TND_EV_SUBSCRIBE(TND_EV_SECURITY) | TND_EV_SUBSCRIBE(TND_EV_ADMIN))
+#endif
 #if defined(FX_EV_BLOCK)
 #define FX_EV_OVERFLOW TND_EV_OVERFLOW_BLOCK
 #else
@@ -191,6 +310,32 @@ TND_PLUGIN_EXPORT uint32_t fx_ev_kind(unsigned long i) { return g_ev_kind[i]; }
 TND_PLUGIN_EXPORT uint64_t fx_ev_seq(unsigned long i) { return g_ev_seq[i]; }
 TND_PLUGIN_EXPORT uint32_t fx_ev_stride(void) { return g_ev_stride; }
 TND_PLUGIN_EXPORT uint64_t fx_ev_dropped(uint32_t cls) { return g_ev_dropped[cls]; }
+TND_PLUGIN_EXPORT uint64_t fx_ev_tenant(unsigned long i) { return g_ev_tenant[i]; }
+TND_PLUGIN_EXPORT uint8_t fx_ev_byte0(unsigned long i) { return g_ev_byte0[i]; }
+#endif
+#if defined(FX_EV_POST)
+/* A plugin that writes its own records reads the table only on a 1.2 host whose
+ * struct_size reaches it (tnd_plugin.h, tnd_events_host_v0). */
+static const tnd_events_host_v0 *fx_events_host(void) {
+  if (g_host == 0 || g_host->abi_minor < TND_EVENTS_HOST_ABI_MINOR ||
+      g_host->struct_size < offsetof(tnd_host_api, events) + sizeof(void *) || g_host->events == 0 ||
+      g_host->events->version != TND_EVENTS_HOST_VERSION)
+    return 0;
+  return g_host->events;
+}
+TND_PLUGIN_EXPORT uint32_t fx_events_host_size(void) {
+  const tnd_events_host_v0 *h = fx_events_host();
+  return h ? h->struct_size : 0u;
+}
+TND_PLUGIN_EXPORT uint32_t fx_post(uint32_t kind, uint64_t req_id, uint64_t tenant_id,
+                                   const void *payload, size_t n) {
+  const tnd_events_host_v0 *h = fx_events_host();
+  return h ? h->post(kind, req_id, tenant_id, payload, n) : 99u;
+}
+TND_PLUGIN_EXPORT uint32_t fx_subscribed(uint32_t cls) {
+  const tnd_events_host_v0 *h = fx_events_host();
+  return h ? h->subscribed(cls) : 99u;
+}
 #endif
 static const tnd_token_policy_v0 fx_token = {sizeof(tnd_token_policy_v0), 0u, 0, 0, 0, 0};
 static const tnd_stream_filter_v0 fx_stream = {sizeof(tnd_stream_filter_v0), 0u, 0};
@@ -282,7 +427,7 @@ static const fx_wide_provider fx_wide[] = {
 #define FX_N_PROVIDERS 2u
 #else
 static const tnd_provider fx_providers[] = {
-#if defined(FX_KERNELS) || defined(FX_ABI2) || defined(FX_WORKSPACE)
+#if defined(FX_KERNELS) || defined(FX_ABI2) || defined(FX_WORKSPACE) || defined(FX_GATE)
     P(TND_KIND_KERNELS, TND_KIND_KERNELS_VERSION, "fx.kernels", fx_kernels),
 #elif defined(FX_MS_OK) || defined(FX_MS_DENY) || defined(FX_INIT_FAIL)
     P(TND_KIND_MODEL_SOURCE, TND_KIND_MODEL_SOURCE_VERSION, "fx.source", fx_ms),
@@ -312,12 +457,22 @@ static const tnd_provider fx_providers[] = {
     P(TND_KIND_ADMISSION, TND_KIND_ADMISSION_VERSION, "fx.adm_quota_b", fx_adm_quota),
 #elif defined(FX_ADM_QUOTA)
     P(TND_KIND_ADMISSION, TND_KIND_ADMISSION_VERSION, "fx.adm_quota", fx_adm_quota),
+#elif defined(FX_ADM_QUOTA_WB)
+    P(TND_KIND_ADMISSION, TND_KIND_ADMISSION_VERSION, "fx.adm_quota_wb", fx_adm_quota_wb),
+#elif defined(FX_ADM_QUOTA_WB_BAD)
+    P(TND_KIND_ADMISSION, TND_KIND_ADMISSION_VERSION, "fx.adm_quota_wb_bad", fx_adm_quota_wb_bad),
+#elif defined(FX_ADM_ID_WB)
+    P(TND_KIND_ADMISSION, TND_KIND_ADMISSION_VERSION, "fx.adm_id_wb", fx_adm_id_wb),
+#elif defined(FX_ADM_QUOTA_V10)
+    P(TND_KIND_ADMISSION, TND_KIND_ADMISSION_VERSION, "fx.adm_quota_v10", fx_adm_quota_v10),
 #elif defined(FX_CHAN)
     P(TND_KIND_CHANNEL_SECURITY, TND_KIND_CHANNEL_SECURITY_VERSION, "fx.channel_security",
       fx_chan_counting),
 #elif defined(FX_EV_BLOCK) || defined(FX_EV_FAIL_CLOSED)
     P(TND_KIND_EVENTS, TND_KIND_EVENTS_VERSION, "fx.events", fx_events_drain),
     P(TND_KIND_MODEL_SOURCE, TND_KIND_MODEL_SOURCE_VERSION, "fx.source", fx_ms),
+#elif defined(FX_EV_POST)
+    P(TND_KIND_EVENTS, TND_KIND_EVENTS_VERSION, "fx.events", fx_events_drain),
 #elif defined(FX_EVERY_KIND)
     P(TND_KIND_TUNING, TND_KIND_TUNING_VERSION, "fx.tuning", fx_tuning),
     P(TND_KIND_KERNELS, TND_KIND_KERNELS_VERSION, "fx.kernels", fx_kernels),

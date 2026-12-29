@@ -88,6 +88,12 @@ def refuse_pickle(path: str, env: Optional[Mapping[str, str]] = None) -> None:
         f"(or set {ALLOW_PICKLE_ENV}=1) to read it.")
 
 
+def refusal_line(exc: BaseException) -> str:
+    """The one line a command prints for a refused file, in place of a traceback. Line
+    breaks in the message (an error text from another library) become spaces."""
+    return "error: " + " ".join(str(exc).split())
+
+
 #: The weight files this process's loaders opened, in order, as ``(path, format)``. The
 #: format is `file_format` of the name, or what the caller passed (the Hugging Face
 #: fallback opens the files itself, so it records the folder or repo id and which

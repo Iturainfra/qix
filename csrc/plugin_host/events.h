@@ -202,6 +202,10 @@ private:
   // `collected_ns`). `attach` and `pump` write it; `stats` reads it. It is the
   // last member so that no field `op` reads moves.
   std::atomic<uint64_t> collected_ns_[TND_EV_N_CLASSES] = {};
+  // The drop counts the provider was last handed (pump only, under pump_mu_).
+  // A pump with nothing queued still calls drain, with n == 0, when a count
+  // moved since (ABI events.h, TND_EV_DRAIN_ON_DROP).
+  uint64_t handed_dropped_[TND_EV_N_CLASSES] = {};
 };
 
 // The driver-side fault hand-off and the watchdog thread that empties it (ABI

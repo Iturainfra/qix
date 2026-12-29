@@ -8,6 +8,8 @@
 
 #ifdef TND_ENABLE_EP
 
+#include "csrc/distributed/nccl_init_config.h"
+
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -28,12 +30,56 @@ namespace tnd {
 
 namespace {
 
+// ncclConfig_t, ncclCommInitRankConfig and ncclInProgress exist from NCCL
+// 2.14.0. Before it no call returns in-progress, so -1 (no ncclResult_t value)
+// makes the in-progress branch of check_nccl_call dead.
+#if defined(NCCL_VERSION_CODE) && defined(NCCL_VERSION) &&                     \
+    NCCL_VERSION_CODE >= NCCL_VERSION(2, 14, 0)
+#define TND_EP_NCCL_HAS_NONBLOCKING 1
+constexpr int kNcclInProgress = static_cast<int>(ncclInProgress);
+#else
+constexpr int kNcclInProgress = -1;
+#endif
+#ifdef NCCL_VERSION_CODE
+constexpr int kNcclVersionCode = NCCL_VERSION_CODE;
+#else
+constexpr int kNcclVersionCode = 0;
+#endif
+
+std::string nccl_error_text(int code) {
+  return ncclGetErrorString(static_cast<ncclResult_t>(code));
+}
+
+// ncclCommGetAsyncError's state for `comm`: ncclSuccess, ncclInProgress or an
+// error. A failing query returns the query's own error.
+int nccl_comm_state(ncclComm_t comm) {
+  ncclResult_t state = ncclSuccess;
+  const ncclResult_t res = ncclCommGetAsyncError(comm, &state);
+  return static_cast<int>(res != ncclSuccess ? res : state);
+}
+
+// A call that takes no communicator (ncclGetUniqueId, ncclGroupStart) never
+// returns ncclInProgress.
 void nccl_check(ncclResult_t res, const char *what, int32_t rank) {
   if (res != ncclSuccess) {
     throw std::runtime_error(std::string("tnd_ep NCCL rank ") +
                              std::to_string(rank) + ": " + what +
-                             " failed: " + ncclGetErrorString(res));
+                             " failed: " + nccl_error_text(res));
   }
+}
+
+// A call on `comm`. A non-blocking communicator can return ncclInProgress from
+// any of them (nccl_init_config.h); this waits for the call to finish. The
+// bound is the rendezvous budget, UNMEASURED for this use: no run measured how
+// long a non-blocking call stays in progress. Blocking: one compare.
+void nccl_check(ncclComm_t comm, ncclResult_t res, const char *what,
+                int32_t rank) {
+  distributed::check_nccl_call(
+      static_cast<int>(res), static_cast<int>(ncclSuccess), kNcclInProgress,
+      "tnd_ep NCCL", what, rank, distributed::kRankIdRendezvousBudget,
+      [comm]() { return nccl_comm_state(comm); },
+      []() { std::this_thread::yield(); },
+      []() { return std::chrono::steady_clock::now(); }, nccl_error_text);
 }
 
 size_t nccl_elem_size(ncclDataType_t dtype) {
@@ -87,6 +133,45 @@ int32_t bootstrap_port() {
 const distributed::RankIdRendezvous kRendezvous{
     distributed::RankChannel::kEpNcclBoot, "tnd_ep", "tnd_ep NCCL bootstrap", "MASTER_ADDR/TND_EP_BOOTSTRAP_PORT"};
 
+// Builds the communicator in the mode nccl_nonblocking_decision chose.
+ncclComm_t init_ep_comm(int32_t world_size, int32_t rank, ncclUniqueId id,
+                        bool nonblocking) {
+  ncclComm_t comm = nullptr;
+  distributed::init_nccl_comm_with_mode(
+      nonblocking, "tnd_ep NCCL", rank,
+      [&]() -> int {
+        return static_cast<int>(ncclCommInitRank(&comm, world_size, id, rank));
+      },
+      [&]() -> int {
+#ifdef TND_EP_NCCL_HAS_NONBLOCKING
+        ncclConfig_t config = NCCL_CONFIG_INITIALIZER;
+        config.blocking = 0;
+        return static_cast<int>(
+            ncclCommInitRankConfig(&comm, world_size, id, rank, &config));
+#else
+        // nccl_nonblocking_decision refuses this case before init starts.
+        throw std::runtime_error(
+            "tnd_ep NCCL: non-blocking init needs NCCL >= 2.14.0");
+#endif
+      },
+      [&]() -> int {
+        return comm == nullptr ? static_cast<int>(ncclInternalError)
+                               : nccl_comm_state(comm);
+      },
+      [&]() {
+        if (comm != nullptr) {
+          (void)ncclCommAbort(comm);
+          comm = nullptr;
+        }
+      },
+      static_cast<int>(ncclSuccess), kNcclInProgress,
+      distributed::kRankIdRendezvousBudget,
+      distributed::kNcclAsyncInitPollInterval,
+      [](std::chrono::milliseconds d) { std::this_thread::sleep_for(d); },
+      []() { return std::chrono::steady_clock::now(); }, nccl_error_text);
+  return comm;
+}
+
 } // namespace
 
 ncclComm_t tnd_ep_nccl_init(int32_t world_size, int32_t rank) {
@@ -95,6 +180,17 @@ ncclComm_t tnd_ep_nccl_init(int32_t world_size, int32_t rank) {
         "tnd_ep_nccl_init: invalid (world_size=" + std::to_string(world_size) +
         ", rank=" + std::to_string(rank) + ")");
   }
+  // Decided once per communicator, before the rendezvous, so an override this
+  // NCCL cannot honour fails before any peer waits on it.
+  const distributed::NcclNonblockingDecision mode =
+      distributed::nccl_nonblocking_decision(std::getenv("TND_NCCL_NONBLOCKING"),
+                                             kNcclVersionCode,
+                                             /*tp_one_shot=*/false);
+  std::fprintf(stderr,
+               "[TND-ENGAGE][core] tnd_ep NCCL mode rank %d/%d: %s (%s)\n",
+               rank, world_size, mode.nonblocking ? "non-blocking" : "blocking",
+               mode.reason.c_str());
+  std::fflush(stderr);
   ncclUniqueId id;
   if (rank == 0) {
     nccl_check(ncclGetUniqueId(&id), "ncclGetUniqueId", rank);
@@ -116,13 +212,13 @@ ncclComm_t tnd_ep_nccl_init(int32_t world_size, int32_t rank) {
                                  host, port, rank);
     }
   }
-  ncclComm_t comm = nullptr;
-  nccl_check(ncclCommInitRank(&comm, world_size, id, rank), "ncclCommInitRank",
-             rank);
+  ncclComm_t comm = init_ep_comm(world_size, rank, id, mode.nonblocking);
   std::fprintf(stderr,
                "[TND-ENGAGE][core] tnd_ep NCCL communicator LIVE rank %d/%d "
-               "(ncclCommInitRank OK)\n",
-               rank, world_size);
+               "(%s OK)\n",
+               rank, world_size,
+               mode.nonblocking ? "ncclCommInitRankConfig blocking=0"
+                                : "ncclCommInitRank");
   std::fflush(stderr);
   return comm;
 }
@@ -143,7 +239,8 @@ void tnd_ep_counts_gather(ncclComm_t comm, const int32_t *gather_row,
   // Fixed row_len (= N+1) int32 per rank; recv row s = source s's
   // [M, send_counts...] row. world == 1: the gather degenerates to the local
   // copy gather_row -> gather_all[0..row_len).
-  nccl_check(ncclAllGather(gather_row, gather_all,
+  nccl_check(comm,
+             ncclAllGather(gather_row, gather_all,
                            static_cast<size_t>(row_len), ncclInt32, comm,
                            stream),
              "ncclAllGather(counts)", /*rank=*/-1);
@@ -163,15 +260,17 @@ void tnd_ep_all_to_all(ncclComm_t comm, int32_t world, int32_t rank,
           static_cast<size_t>(p) * item.count_per_peer * elt;
       void *recv_seg = static_cast<char *>(item.recv) +
                        static_cast<size_t>(p) * item.count_per_peer * elt;
-      nccl_check(ncclSend(send_seg, item.count_per_peer, item.dtype, p, comm,
+      nccl_check(comm,
+                 ncclSend(send_seg, item.count_per_peer, item.dtype, p, comm,
                           stream),
                  "ncclSend", rank);
-      nccl_check(ncclRecv(recv_seg, item.count_per_peer, item.dtype, p, comm,
+      nccl_check(comm,
+                 ncclRecv(recv_seg, item.count_per_peer, item.dtype, p, comm,
                           stream),
                  "ncclRecv", rank);
     }
   }
-  nccl_check(ncclGroupEnd(), "ncclGroupEnd", rank);
+  nccl_check(comm, ncclGroupEnd(), "ncclGroupEnd", rank);
   // Self segment (p == rank): stream-ordered D2D copy — the entire transfer
   // when world == 1 (the local permute copy; same code path, no branch).
   for (int32_t it = 0; it < n_items; ++it) {

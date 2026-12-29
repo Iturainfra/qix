@@ -19,7 +19,14 @@
 // cpp-httplib has one pre-routing handler per server. The server already used
 // it to give a POST without Content-Length an empty body
 // (csrc/server/http_empty_body.h), so the handler installed here does that
-// first, then the id.
+// first, then the id, then the optional gate (below).
+//
+// The gate is the one place a server may answer a request before cpp-httplib
+// reads its body: httplib runs the pre-routing handler after the headers and
+// before `read_content`. The static API key uses it (static_key.h) so an
+// unauthenticated client cannot make the server hold a large body in memory.
+// A gate that answers returns true; the response still gets its id and its log
+// line.
 //
 // cpp-httplib v0.18.3 percent-decodes every request header value before a
 // handler sees it (`detail::parse_header`). So an id sent as `a%2Fb` arrives as
@@ -125,17 +132,23 @@ inline std::string request_done_line(const httplib::Request &req, const httplib:
 // Where the log line goes. Called on the worker thread, after the response.
 using RequestLineSink = std::function<void(const std::string &)>;
 
+// Runs before the body is read (see the top of this file). True: the gate has
+// written the response and the request is not routed.
+using PreBodyGate = std::function<bool(const httplib::Request &, httplib::Response &)>;
+
 // Installs the handlers described at the top of this file. `done_line` null (the
 // default): no line is written and no logger is set.
 //
 // The pre-routing handler receives `const Request &`, but `Server::routing`
 // holds the request as a non-const `Request &` (a local of
 // `Server::process_request`), so writing through `const_cast` is defined
-// behaviour, as in http_empty_body.h. The handler never answers a request
-// itself: it always returns `Unhandled`.
-inline void install_request_id(httplib::Server &srv, RequestLineSink done_line = nullptr) {
+// behaviour, as in http_empty_body.h. The handler answers a request itself only
+// when `gate` (null by default) says so.
+inline void install_request_id(httplib::Server &srv, RequestLineSink done_line = nullptr,
+                               PreBodyGate gate = nullptr) {
   const bool log = static_cast<bool>(done_line);
-  srv.set_pre_routing_handler([log](const httplib::Request &creq, httplib::Response &) {
+  srv.set_pre_routing_handler([log, gate = std::move(gate)](const httplib::Request &creq,
+                                                            httplib::Response &res) {
     auto &req = const_cast<httplib::Request &>(creq);
     if (request_lacks_body_length(req))
       req.set_header("Content-Length", "0");
@@ -149,6 +162,7 @@ inline void install_request_id(httplib::Server &srv, RequestLineSink done_line =
       note.start = std::chrono::steady_clock::now();
       note.started = true;
     }
+    if (gate && gate(req, res)) return httplib::Server::HandlerResponse::Handled;
     return httplib::Server::HandlerResponse::Unhandled;
   });
   srv.set_post_routing_handler(

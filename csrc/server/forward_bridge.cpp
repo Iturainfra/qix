@@ -537,11 +537,13 @@ T oom_attr(py::error_already_set& e, const char* name, T fallback) {
 ForwardOutOfMemory oom_from_python(py::error_already_set& e, const std::string& what,
                                    bool lockstep) {
     const double fit = oom_attr<double>(e, "fit_fraction", 0.0);
-    if (!lockstep)
-        return ForwardOutOfMemory(what, fit);
-    return ForwardOutOfMemory(what, fit, oom_attr<bool>(e, "lockstep_kept", false),
-                              oom_attr<int32_t>(e, "drained_exchanges", 0),
-                              oom_attr<double>(e, "drain_ms", 0.0));
+    ForwardOutOfMemory out =
+        lockstep ? ForwardOutOfMemory(what, fit, oom_attr<bool>(e, "lockstep_kept", false),
+                                      oom_attr<int32_t>(e, "drained_exchanges", 0),
+                                      oom_attr<double>(e, "drain_ms", 0.0))
+                 : ForwardOutOfMemory(what, fit);
+    out.in_sampling = oom_attr<bool>(e, "in_sampling", false);
+    return out;
 }
 
 // The serve loop's speculative output buffers: accepted count per row, the

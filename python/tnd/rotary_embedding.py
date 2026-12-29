@@ -361,6 +361,75 @@ class YaRNScalingRotaryEmbedding(RotaryEmbedding):
         return cos * self.mscale, sin * self.mscale
 
 
+class PartialInterleavedRotaryEmbedding(RotaryEmbedding):
+    """GLM-4's rotation (`transformers` `modeling_glm.py`), as a table the Llama kernels read.
+
+    GLM-4 differs from Llama in two ways:
+
+    - it rotates the pairs ``(2i, 2i + 1)`` of a head ("interleaved"), where Llama rotates
+      the pairs ``(i, i + head_dim / 2)``;
+    - it rotates only the first ``rotary_dim = int(head_dim * partial_rotary_factor)``
+      dimensions, with frequencies ``base ** (-2i / rotary_dim)``, and leaves the rest of
+      the head as it is.
+
+    Neither needs a new kernel. A dot product does not change when q and k are reordered the
+    same way, so the model reorders the rows of its q and k projections once, after the
+    weights load (`interleaved_row_order`): GLM-4's pair ``(2i, 2i + 1)`` then sits at
+    ``(i, i + head_dim / 2)``, where every kernel that reads ``cos_cached`` / ``sin_cached``
+    rotates it. A dimension GLM-4 does not rotate gets frequency 0: its pair is rotated by
+    angle 0 at every position, which leaves it unchanged (cos 1, sin 0).
+    """
+
+    def __init__(self, head_dim: int, max_position: int, base: float, *, rotary_dim: int):
+        if head_dim % 2 or rotary_dim % 2 or not 0 < rotary_dim <= head_dim:
+            raise ValueError(
+                f"partial rotary: rotary_dim {rotary_dim} must be even, positive and at most "
+                f"head_dim {head_dim} (which must be even)")
+        self.rotary_dim = rotary_dim
+        super().__init__(head_dim, max_position, base)
+
+    def _compute_inv_freq(self) -> torch.Tensor:
+        rotated = 1.0 / (
+            self.base ** (
+                torch.arange(0, self.rotary_dim, 2, dtype=torch.float32) / self.rotary_dim
+            )
+        )
+        still = torch.zeros(self.head_dim // 2 - rotated.numel(), dtype=torch.float32)
+        return torch.cat([rotated, still])
+
+
+def interleaved_row_order(head_dim: int, rotary_dim: int) -> list[int]:
+    """``order`` such that ``new[..., i] = old[..., order[i]]`` puts GLM-4's rotation pairs
+    where `PartialInterleavedRotaryEmbedding`'s table expects them.
+
+    For ``i < rotary_dim / 2``: old ``2i`` goes to ``i`` and old ``2i + 1`` goes to
+    ``i + head_dim / 2``. The dimensions GLM-4 does not rotate (old ``rotary_dim ..
+    head_dim - 1``) fill the remaining places in order; their frequency is 0, so which
+    place each takes changes nothing.
+
+    A plain list: the model is built under ``torch.device("meta")``, where a tensor made
+    here would have no data.
+    """
+    half, rotated = head_dim // 2, rotary_dim // 2
+    rest = list(range(rotary_dim, head_dim))
+    first = [2 * i for i in range(rotated)] + rest[:half - rotated]
+    second = [2 * i + 1 for i in range(rotated)] + rest[half - rotated:]
+    return first + second
+
+
+def resolve_partial_rotary_factor(config, default: float = 1.0) -> float:
+    """``partial_rotary_factor`` of a config: the top-level attribute (transformers v4
+    configs), else ``rope_parameters["partial_rotary_factor"]`` (v5), else ``default``."""
+    value = getattr(config, "partial_rotary_factor", None)
+    if value is None:
+        rope_parameters = getattr(config, "rope_parameters", None)
+        if isinstance(rope_parameters, dict):
+            value = rope_parameters.get("partial_rotary_factor")
+        elif rope_parameters is not None:
+            value = getattr(rope_parameters, "partial_rotary_factor", None)
+    return float(default if value is None else value)
+
+
 def resolve_rope_theta(config) -> float:
     """RoPE base theta across transformers v4/v5 config layouts.
 
@@ -400,14 +469,26 @@ def _rope_scaling_key(rope_scaling):
     ))
 
 
-def get_rope(head_dim: int, max_position: int, base: float, rope_scaling=None):
+def get_rope(head_dim: int, max_position: int, base: float, rope_scaling=None,
+             *, interleaved_rotary_dim: int | None = None):
     """Build (memoized) the RoPE module for a model config.
+
+    ``interleaved_rotary_dim`` selects GLM-4's rotation
+    (`PartialInterleavedRotaryEmbedding`); it takes no ``rope_scaling``.
 
     Reads ``config.rope_scaling`` and dispatches to the right variant.
     Memoized on (head_dim, max_position, base, rope_scaling) so the
     (potentially large) cos/sin cache is built once per unique config.
     Fails OPEN to un-scaled RoPE for unknown ``rope_type``.
     """
+    if interleaved_rotary_dim is not None:
+        key = (head_dim, max_position, base, ("interleaved", interleaved_rotary_dim))
+        cached = _ROPE_CACHE.get(key)
+        if cached is None:
+            cached = _ROPE_CACHE[key] = PartialInterleavedRotaryEmbedding(
+                head_dim, max_position, base, rotary_dim=interleaved_rotary_dim)
+        return cached
+
     key = (head_dim, max_position, base, _rope_scaling_key(rope_scaling))
     cached = _ROPE_CACHE.get(key)
     if cached is not None:

@@ -1,4 +1,5 @@
 #include "csrc/core/block_manager.h"
+#include "csrc/core/kv_demand.h"
 
 #include <algorithm>
 #include <cmath>
@@ -54,6 +55,7 @@ bool BlockManager::grow(int32_t new_num_blocks) {
     // Side arrays indexed by block id. plane_of_ is sized only once window
     // planes are enabled (enable_window_planes); empty means off.
     block_hash_hi_.resize(new_num_blocks, 0);
+    if (!kv_announced_.empty()) kv_announced_.resize(new_num_blocks, 0);
     if (!plane_of_.empty()) plane_of_.resize(new_num_blocks, -1);
     resize_lrfu_arrays(new_num_blocks);
     resize_tree_arrays(new_num_blocks);
@@ -234,18 +236,60 @@ double BlockManager::block_eviction_key(int32_t block_id) const {
 }
 
 void BlockManager::lrfu_hit(int32_t block_id) {
-    // crf += 2^(t/H), in the log domain: L = max(a,b) + log2(1 + 2^-|a-b|).
-    // 2^(t/H) itself is never formed (it overflows a double after ~1,024
-    // half-lives); L grows like t/H.
+    // crf += 2^(phase), in the log domain: L = max(a,b) + log2(1 + 2^-|a-b|).
+    // 2^(phase) itself is never formed (it overflows a double after ~1,024
+    // half-lives); L grows monotonically with now_half_lives().
     const double a = crf_log2_[block_id];
-    const double b = static_cast<double>(clock_) / half_life_;
+    const double b = now_half_lives();
     crf_log2_[block_id] = std::max(a, b) + std::log2(1.0 + std::exp2(-std::fabs(a - b)));
 }
+
+// The adaptive warm-up half-life is KvDemand's shortest horizon: a block must
+// survive at least one horizon before the first returning turns are counted.
+static_assert(BlockManager::kAdaptiveColdHalfLife ==
+                  static_cast<double>(KvDemand::kMinHorizon),
+              "kAdaptiveColdHalfLife must equal KvDemand::kMinHorizon");
 
 void BlockManager::set_eviction_half_life(double steps) {
     if (!(steps > 0.0) || !std::isfinite(steps))
         throw std::invalid_argument("eviction half-life must be a finite number of steps > 0");
+    rebase_phase_();
     half_life_ = steps;
+    adaptive_half_life_ = false;
+}
+
+void BlockManager::set_eviction_adaptive_half_life(bool on) {
+    adaptive_half_life_ = on;
+    adaptive_warmed_ = false;
+}
+
+void BlockManager::update_adaptive_half_life(double gap_mean, int64_t gaps, double return_share) {
+    if (!adaptive_half_life_ || policy_ != EvictionPolicy::LRFU) return;
+    if (gaps < kAdaptiveMinGaps || !(gap_mean > 0.0) || !std::isfinite(gap_mean)) {
+        // Before returning conversations establish a turn period, hold at the
+        // warm-up half-life (matching KvDemand::kMinHorizon) so a step-0 cold
+        // burst does not discard turn-1 hot sessions before turn 2 arrives.
+        if (half_life_ != kAdaptiveColdHalfLife) {
+            rebase_phase_();
+            half_life_ = kAdaptiveColdHalfLife;
+        }
+        return;
+    }
+    const double share = std::clamp(std::isfinite(return_share) ? return_share : 1.0, 0.0, 1.0);
+    // Multi-turn workloads (return_share >= kAdaptiveReturnShareRef) track
+    // kAdaptiveGapFactor * gap_mean (<= 0.35 * gap_mean). Workloads dominated
+    // by one-shot / abandoned traffic scale linearly down toward the LRU floor.
+    const double share_scale = std::min(1.0, share / kAdaptiveReturnShareRef);
+    const double target = std::clamp(kAdaptiveGapFactor * gap_mean * share_scale,
+                                     kAdaptiveMinHalfLife, kAdaptiveMaxHalfLife);
+    rebase_phase_();
+    if (!adaptive_warmed_) {
+        half_life_ = target;
+        adaptive_warmed_ = true;
+    } else {
+        half_life_ += kAdaptiveEmaAlpha * (target - half_life_);
+        half_life_ = std::clamp(half_life_, kAdaptiveMinHalfLife, kAdaptiveMaxHalfLife);
+    }
 }
 
 void BlockManager::set_eviction_depth(bool on) { depth_term_ = on; }
@@ -396,7 +440,7 @@ void BlockManager::set_eviction_policy(EvictionPolicy p) {
     if (to_lrfu) {
         // Cached free blocks move from the list to the heap. Blocks cached
         // under LRU carry no hit history: they start with one hit now.
-        const double now = static_cast<double>(clock_) / half_life_;
+        const double now = now_half_lives();
         for (int32_t b = 0; b < n; ++b) {
             if (!free_list_.contains(b) || arena_[b].content_hash == 0 || !enable_caching_) continue;
             free_list_.remove(b);
@@ -416,10 +460,9 @@ EvictionPolicy BlockManager::parse_eviction_policy(const std::string& name) {
     if (name == "newest") return EvictionPolicy::NEWEST;
     if (name == "lru") return EvictionPolicy::LRU;
     if (name == "lrfu") return EvictionPolicy::LRFU;
-    // "priority" and "largest" are advertised by config but not yet implemented
-    // as free-pool orderings — fail open to LRU rather than rejecting, so a
-    // config requesting them still gets sane (shared-prefix-surviving) behavior.
-    // PRIORITY/LARGEST preemption is handled separately by SchedulerPolicy.
+    // Unknown or legacy preemption-policy strings ("priority", "largest") fail
+    // open to LRU so callers always get shared-prefix-surviving free-pool
+    // ordering. Preemption ordering is handled separately by SchedulerPolicy.
     return EvictionPolicy::LRU;
 }
 
@@ -427,10 +470,57 @@ int32_t BlockManager::drop_hash(int32_t block_id) {
     BlockMeta& meta = arena_[block_id];
     if (meta.content_hash == 0 || !enable_caching_) return -1;
     if (host_on_) host_spill_block(block_id);
-    hash_map_.remove(meta.content_hash, block_hash_hi_[block_id], block_id);
+    const uint64_t lo = meta.content_hash, hi = block_hash_hi_[block_id];
+    hash_map_.remove(lo, hi, block_id);
     meta.content_hash = 0;
     block_hash_hi_[block_id] = 0;
+    if (kv_events_ != nullptr) kv_note_hash_removed(block_id, lo, hi);
     return tree_unlink(block_id);
+}
+
+void BlockManager::set_kv_event_ring(KvEventRing* ring) {
+    kv_events_ = ring;
+    if (ring != nullptr)
+        kv_announced_.assign(static_cast<size_t>(arena_.size()), 0);
+    else
+        kv_announced_.clear();
+}
+
+void BlockManager::kv_note_hash_removed(int32_t block_id, uint64_t lo, uint64_t hi) {
+    if (!kv_announced_[block_id]) return;
+    kv_announced_[block_id] = 0;
+    // Another block can hold the same content (PrefixHashMap keeps a list per
+    // hash). The engine still serves the hash from it, so nothing was removed.
+    const int32_t other = hash_map_.find(lo, hi);
+    if (other >= 0) {
+        kv_announced_[other] = 1;
+        return;
+    }
+    kv_events_->push_removed(lo);
+}
+
+void BlockManager::publish_stored_blocks(int32_t req_idx, const uint64_t* hash_lo_chunk,
+                                         int32_t start_index, int32_t n, const int32_t* tokens,
+                                         bool has_parent, uint64_t parent_lo,
+                                         uint32_t session_tag) {
+    if (kv_events_ == nullptr) return;
+    if (req_idx < 0 || static_cast<size_t>(req_idx) >= req_entries_.size()) return;
+    const auto& entry = req_entries_[req_idx];
+    const int32_t held = static_cast<int32_t>(entry.blocks.size());
+    for (int32_t i = 0; i < n && start_index + i < held; ++i) {
+        const int32_t bid = entry.blocks[start_index + i];
+        const uint64_t lo = hash_lo_chunk[i];
+        // Announce only a block that is registered under this hash. A block
+        // cached earlier under another hash keeps that one (cache_full_blocks).
+        if (bid >= 0 && arena_[bid].content_hash == lo && !kv_announced_[bid]) {
+            const bool with_parent = i > 0 || has_parent;
+            const uint64_t parent = i > 0 ? hash_lo_chunk[i - 1] : parent_lo;
+            if (kv_events_->push_stored(lo, with_parent, parent,
+                                        tokens + static_cast<size_t>(i) * block_size_,
+                                        session_tag))
+                kv_announced_[bid] = 1;
+        }
+    }
 }
 
 void BlockManager::maybe_evict_hash(int32_t block_id) {
@@ -2064,7 +2154,7 @@ int32_t BlockManager::host_extend_hit(int32_t req_idx, int32_t num_computed, int
         }
     }
     const bool lrfu = policy_ == EvictionPolicy::LRFU;
-    const double now = lrfu ? static_cast<double>(clock_) / half_life_ : 0.0;
+    const double now = lrfu ? now_half_lives() : 0.0;
     for (int32_t k = 0; k < run; ++k) {
         const int32_t i = gpu_run + k;
         if (host_scratch_[k] >= 0) continue;
@@ -2428,7 +2518,7 @@ void BlockManager::commit_async_restore(int32_t req_idx, const uint64_t* hash_lo
     auto& entry = req_entries_[req_idx];
     const int32_t n = std::min(static_cast<int32_t>(entry.blocks.size()), num_hashes);
     const bool lrfu = policy_ == EvictionPolicy::LRFU;
-    const double now = lrfu ? static_cast<double>(clock_) / half_life_ : 0.0;
+    const double now = lrfu ? now_half_lives() : 0.0;
     for (int32_t i = 0; i < n; ++i) {
         const int32_t b = entry.blocks[i];
         if (b < 0) continue;
@@ -2722,7 +2812,7 @@ void BlockManager::cache_full_blocks(int32_t req_idx,
     const int32_t* blocks = entry.blocks.data();
 
     const bool lrfu = policy_ == EvictionPolicy::LRFU;
-    const double now = lrfu ? static_cast<double>(clock_) / half_life_ : 0.0;
+    const double now = lrfu ? now_half_lives() : 0.0;
     for (int32_t i = 0; i < n && (start_index + i) < static_cast<int32_t>(entry.blocks.size()); ++i) {
         const int32_t pos = start_index + i;
         int32_t bid = blocks[pos];
@@ -2763,9 +2853,11 @@ int32_t BlockManager::forget_request_hashes(int32_t req_idx, int32_t from_pos) {
         if (bid < 0) continue;
         BlockMeta& meta = arena_[bid];
         if (meta.content_hash == 0 || meta.ref_cnt > 1) continue;
-        hash_map_.remove(meta.content_hash, block_hash_hi_[bid], bid);
+        const uint64_t lo = meta.content_hash, hi = block_hash_hi_[bid];
+        hash_map_.remove(lo, hi, bid);
         meta.content_hash = 0;
         block_hash_hi_[bid] = 0;
+        if (kv_events_ != nullptr) kv_note_hash_removed(bid, lo, hi);
         const int32_t parent = tree_unlink(bid);
         if (parent >= 0) settle(parent);
         ++dropped;
@@ -2850,6 +2942,12 @@ int32_t BlockManager::num_common_prefix_blocks(int32_t ref_req_idx,
 
 void BlockManager::reset_prefix_cache() {
     hash_map_.clear();
+    // KV events: no hash is findable any more, so one cleared record replaces a
+    // removed record per block.
+    if (kv_events_ != nullptr) {
+        std::fill(kv_announced_.begin(), kv_announced_.end(), 0);
+        kv_events_->push_cleared();
+    }
     // Drop content hashes only for blocks not currently in use; live requests
     // (ref_cnt > 0) keep their hashes so their in-flight blocks stay valid.
     const int32_t n = arena_.size();
@@ -3135,6 +3233,12 @@ void BlockManager::apply_defrag(const std::vector<BlockMove>& moves) {
     // Phase 4: Rebuild prefix cache
     if (enable_caching_) {
         hash_map_.clear();
+        // KV events: free cached blocks leave the map here with no record each,
+        // and block ids moved. Subscribers start again from nothing.
+        if (kv_events_ != nullptr) {
+            std::fill(kv_announced_.begin(), kv_announced_.end(), 0);
+            kv_events_->push_cleared();
+        }
         for (int32_t i = 0; i < arena_.size(); ++i) {
             if (arena_[i].content_hash != 0 && arena_[i].ref_cnt > 0) {
                 hash_map_.insert(arena_[i].content_hash, block_hash_hi_[i], i);

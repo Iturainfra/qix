@@ -115,12 +115,20 @@ jobs:
           set -euo pipefail
           dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo
           for try in 1 2 3; do dnf install -y cuda-toolkit-12-9 gcc-toolset-12 && break; sleep 60; done
+          # TLS on the HTTP listener (--ssl-certfile) needs OpenSSL 3, and this image has 1.1.1, so
+          # find_package(OpenSSL 3.0) finds nothing and the wheel would ship with TLS off. EPEL 8 ships
+          # openssl3-devel: headers in /usr/include/openssl3, the link names in /usr/lib64/openssl3,
+          # the runtime libssl.so.3 in /usr/lib64, which auditwheel repair then bundles.
+          for try in 1 2 3; do dnf install -y epel-release && dnf install -y openssl3-devel && break; sleep 60; done
           dnf clean all
           export CC=/opt/rh/gcc-toolset-12/root/usr/bin/gcc CXX=/opt/rh/gcc-toolset-12/root/usr/bin/g++ \
                  CUDAHOSTCXX=/opt/rh/gcc-toolset-12/root/usr/bin/g++
           curl -sSf https://sh.rustup.rs | sh -s -- -y >/dev/null 2>&1
           git config --global --add safe.directory /src
           export CUDAARCHS="$WHEEL_CUDA_ARCHS" CMAKE_ARGS="$WHEEL_CMAKE_ARGS" CMAKE_BUILD_PARALLEL_LEVEL="$(nproc)"
+          # The TLS flags follow on their own line: their paths belong to this image. TND_REQUIRE_HTTP_TLS
+          # stops the configure when OpenSSL 3 is not found, so the wheel never ships with TLS off.
+          export CMAKE_ARGS="$CMAKE_ARGS -DTND_REQUIRE_HTTP_TLS=ON -DOPENSSL_INCLUDE_DIR=/usr/include/openssl3 -DOPENSSL_SSL_LIBRARY=/usr/lib64/openssl3/libssl.so -DOPENSSL_CRYPTO_LIBRARY=/usr/lib64/openssl3/libcrypto.so"
           mkdir -p /src/dist
           for TAG in $WHEEL_PY_TAGS; do
             PY=/opt/python/$TAG/bin/python
@@ -192,6 +200,10 @@ jobs:
                      exit 1 ;;
                 esac ;;
             esac
+            # TLS on the HTTP listener: libtnd_server links OpenSSL 3, so auditwheel repair bundles libssl.
+            # A wheel without it was built with TLS off, and --ssl-certfile would be refused at start.
+            grep -qE '(^|/)libssl([-.][^/]*)?[.]so([.][0-9]+)*$' <<<"$L" \
+              || { echo "::error::$W holds no libssl: it was built without TLS (look for HTTP TLS in the configure output)"; exit 1; }
             BYTES=$(stat -c %s "$W")
             [ "$BYTES" -le 100000000 ] || { echo "::error::$W is $BYTES bytes, over PyPI's 100 MB default limit"; exit 1; }
             echo "$W: $BYTES bytes"

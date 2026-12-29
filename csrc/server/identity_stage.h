@@ -66,10 +66,23 @@ inline std::string identity_error_body(const std::string &message, const std::st
 // hold_until_ns (CLOCK_MONOTONIC, the steady clock), in whole seconds rounded
 // up; a hold_until_ns already passed gives "Retry-After: 0". With both fields 0
 // the provider named no time and no header is sent.
-inline bool identity_stage_admits(const tnd_admission_v1 *prov, void *pctx, const IdentityRoute &r,
-                                  const httplib::Request &req, httplib::Response &res,
-                                  tnd_request_ctx *rctx, const std::string *model,
-                                  uint32_t *verdict_out, uint32_t *max_tokens_cap = nullptr) {
+//
+// The same call serves the quota stage (admission_stage_admits with
+// TND_ADMIT_STAGE_QUOTA): the log line names the stage, and a quota refusal
+// posts no security event (a team over its limit is not a security event).
+// For either stage a refusal answered 429 carries error type
+// "rate_limit_error".
+inline const char *admission_stage_name(uint32_t stage) {
+  return stage == TND_ADMIT_STAGE_QUOTA      ? "quota"
+         : stage == TND_ADMIT_STAGE_CAPACITY ? "capacity"
+                                             : "identity";
+}
+
+inline bool admission_stage_admits(uint32_t stage, const tnd_admission_v1 *prov, void *pctx,
+                                   const IdentityRoute &r, const httplib::Request &req,
+                                   httplib::Response &res, tnd_request_ctx *rctx,
+                                   const std::string *model, uint32_t *verdict_out,
+                                   uint32_t *max_tokens_cap = nullptr) {
   std::vector<tnd_http_header> hs;
   hs.reserve(req.headers.size());
   for (const auto &h : req.headers)
@@ -103,8 +116,9 @@ inline bool identity_stage_admits(const tnd_admission_v1 *prov, void *pctx, cons
     st = prov->admit(pctx, &hr, rctx, &v);
   }
   if (st != TND_OK) {
-    std::fprintf(stderr, "[TND-ADMISSION] identity provider returned status %d on %s; "
-                         "answered 500 (fail closed)\n", static_cast<int>(st), r.path);
+    std::fprintf(stderr, "[TND-ADMISSION] %s provider returned status %d on %s; "
+                         "answered 500 (fail closed)\n", admission_stage_name(stage),
+                 static_cast<int>(st), r.path);
     res.status = 500;
     res.set_content(identity_error_body("admission failed", "server_error"), "application/json");
     if (verdict_out) *verdict_out = TND_ADMIT_REJECT;
@@ -118,8 +132,9 @@ inline bool identity_stage_admits(const tnd_admission_v1 *prov, void *pctx, cons
   if (v.verdict <= TND_ADMIT_DEGRADE) return true;
   // A security event names the refused route. The response is a
   // refusal either way, so a full fail-closed queue changes nothing here.
-  (void)tnd_ph_event_post(TND_EV_SEC_ADMIT_REJECT, 0, rctx ? rctx->tenant_id : 0, r.path,
-                          std::strlen(r.path));
+  if (stage == TND_ADMIT_STAGE_IDENTITY)
+    (void)tnd_ph_event_post(TND_EV_SEC_ADMIT_REJECT, 0, rctx ? rctx->tenant_id : 0, r.path,
+                            std::strlen(r.path));
   v.reason[sizeof(v.reason) - 1] = '\0';
   res.status =
       v.http_status != 0 ? static_cast<int>(v.http_status) : identity_refusal_status(v.verdict);
@@ -149,11 +164,20 @@ inline bool identity_stage_admits(const tnd_admission_v1 *prov, void *pctx, cons
     }
     at = eol + 2;
   }
-  res.set_content(identity_error_body(v.reason[0] ? v.reason : "request refused",
-                                      v.verdict == TND_ADMIT_REJECT ? "permission_error"
-                                                                    : "service_unavailable"),
+  const char *type = v.verdict == TND_ADMIT_REJECT ? "permission_error"
+                     : res.status == 429           ? "rate_limit_error"
+                                                   : "service_unavailable";
+  res.set_content(identity_error_body(v.reason[0] ? v.reason : "request refused", type),
                   "application/json");
   return false;
+}
+
+inline bool identity_stage_admits(const tnd_admission_v1 *prov, void *pctx, const IdentityRoute &r,
+                                  const httplib::Request &req, httplib::Response &res,
+                                  tnd_request_ctx *rctx, const std::string *model,
+                                  uint32_t *verdict_out, uint32_t *max_tokens_cap = nullptr) {
+  return admission_stage_admits(TND_ADMIT_STAGE_IDENTITY, prov, pctx, r, req, res, rctx, model,
+                                verdict_out, max_tokens_cap);
 }
 
 } // namespace server

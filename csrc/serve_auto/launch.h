@@ -64,6 +64,11 @@ std::vector<std::string> trivial_layout_env(const std::function<const char *(con
 // argv without --host/--port (either form).
 std::vector<std::string> strip_bind_flags(const std::vector<std::string> &argv);
 
+// argv without --ssl-certfile/--ssl-keyfile (either form). TLS ends on the
+// public listener only: the router, or the one TP group's rank 0. Ranks behind
+// the router stay plain HTTP on 127.0.0.1.
+std::vector<std::string> strip_tls_flags(const std::vector<std::string> &argv);
+
 // An operator's `--tensor-parallel-size N` / `--tp N` (N > 1, or `auto` -> 0) on a launch that is
 // not already one rank of a group (no --tp-rank, --tp-master-port, TND_TP_RANK, TND_TP_WORLD_SIZE,
 // TND_DISTRIBUTED_MANIFEST or TND_AUTOCONFIG_CHILD). tnd-serve starts every rank of such a group
@@ -103,6 +108,10 @@ struct GroupSpec {
   std::vector<std::string> gpu_ids;
   std::map<std::string, std::string> env;  // the plan's env, on every rank
   std::string route_key = "session";       // session | load | pending
+  // --ssl-certfile / --ssl-keyfile: given to the public listener only (the
+  // router, or the one TP group's rank 0); both or neither.
+  std::string ssl_certfile;
+  std::string ssl_keyfile;
 };
 
 struct ProcCmd {
@@ -115,9 +124,100 @@ struct ProcCmd {
 };
 
 // Pure: the commands a GroupSpec starts, ranks first. Throws
-// std::invalid_argument on a malformed spec, too few GPUs, or an ep route key
-// other than session or load.
+// std::invalid_argument on a malformed spec, too few GPUs, a port outside 1 to
+// 65535 (port_range_error), or an ep route key other than session or load.
 std::vector<ProcCmd> rank_commands(const GroupSpec &spec);
+
+// ---- The ports of a group launch ----
+//
+// A group launch uses three sets of TCP ports:
+//   --port             the router's (one TP group: rank 0's), on the operator's --host
+//   rank ports         rank_port + i for process i, on 127.0.0.1
+//   rendezvous ports   one family per EP or TP group, or per replica copy. Family k starts
+//                      at master_port + 10 * k, and that number is the family's MASTER_PORT.
+// Nothing listens on MASTER_PORT itself. What listens is at an offset from it, and which
+// offsets depends on the layout (bound_rendezvous_offsets, the one place they are kept):
+//   +1  EP NCCL bootstrap   csrc/distributed/ep_nccl.cpp          (TND_EP_BOOTSTRAP_PORT)
+//   +2  EP convoy           csrc/distributed/convoy_coordinator.cpp (TND_EP_CONVOY_PORT)
+//   +3  EP all-to-all       python/tnd/_ep_runner.py              (TND_EP_A2A_PORT)
+//   +3  TP NCCL bootstrap   csrc/distributed/tp_nccl.cpp          (TND_TP_NCCL_PORT)
+//   +4  TP batch channel    csrc/distributed/tp_batch_channel.cpp (TND_TP_BATCH_PORT)
+// (csrc/distributed/rank_bind.h lists the four C++ listeners.) So an EP group binds +1 to
+// +3 and a TP group +3 and +4. A replica copy binds none: it runs with no EP or TP world
+// (rank_commands unsets TND_EP_WORLD_SIZE, and convoy_env_present needs it), so its family
+// is only a number on its command line.
+//
+// Two rules follow. Every number that reaches a command line or is bound must be a port
+// number, 1 to 65535. No two BOUND ports may be the same. Not every rank port is bound
+// either: under TP only rank 0 of each group serves HTTP, and with one TP group it binds
+// --port. --port counts only when --host is loopback, every interface or a name: the ranks
+// and the rendezvous bind 127.0.0.1. Before 2026-12-26 the rank port was `--port + 10000`
+// with no check, so `--port 56043` on two GPUs stopped with an error about a variable
+// nobody had set.
+constexpr int kMaxPort = 65535;
+constexpr int kRendezvousStride = 10;     // between two families
+constexpr int kRendezvousLastOffset = 4;  // the highest offset any layout binds
+
+// The offsets from its MASTER_PORT that one family of `layout` binds, first to last
+// inclusive; `first > last` when it binds none.
+struct RendezvousOffsets {
+  int first = 1, last = 0;
+  bool any() const { return first <= last; }
+};
+RendezvousOffsets bound_rendezvous_offsets(const std::string &layout);
+
+// A port number, 1 to 65535, read as strtol reads it (leading spaces and one `+` are
+// taken, as before 2026-12-26); nullopt for anything else ("", "0", "65536", "80 ", "8000x").
+std::optional<int> parse_port(const std::string &s);
+
+struct PortRange {
+  long long first = 0, last = 0;  // inclusive; wide enough for a value past 65535
+  bool holds(long long p) const { return p >= first && p <= last; }
+  bool overlaps(const PortRange &o) const { return first <= o.last && o.first <= last; }
+};
+// How many rank processes the spec starts, and how many rendezvous families they use.
+long long rank_process_count(const GroupSpec &spec);
+long long rendezvous_family_count(const GroupSpec &spec);
+// "" when the spec has a GPU for every rank process; else "the plan needs N GPU(s); M visible".
+std::string gpu_count_error(const GroupSpec &spec);
+// False only for a literal address that is neither loopback nor every interface. An
+// IPv4-mapped IPv6 address (::ffff:a.b.c.d) counts as loopback whatever a.b.c.d is: a
+// dual-stack socket on it can take the IPv4 port, and refusing is the safe answer.
+bool public_port_is_on_loopback(const std::string &host);
+// From the spec's rank_port and master_port. The two ranges are what must be in 1 to 65535:
+// the first rank port to the last one a process binds (a TP rank that serves no HTTP gets a
+// number capped at 65535), and the first family's MASTER_PORT to the last family's highest
+// bound port. The two lists are what must not be shared: the rank ports that serve HTTP,
+// and each family's bound ports (none for replicas).
+PortRange rank_port_range(const GroupSpec &spec);
+PortRange rendezvous_port_range(const GroupSpec &spec);
+std::vector<PortRange> bound_rank_ports(const GroupSpec &spec);
+std::vector<PortRange> rendezvous_families(const GroupSpec &spec);
+// "" when --port, every rank port and every rendezvous port is in 1 to 65535; else what is not.
+std::string port_range_error(const GroupSpec &spec);
+
+struct PortPlan {
+  int rank_port = 0;
+  int master_port = 0;
+  std::vector<std::string> notes;  // one line per port that is not the documented default
+  std::string error;               // not empty: nothing was chosen; names the flag or variable
+};
+// Choose the spec's rank_port and master_port. Reads spec.layout, group_size, groups, host and port.
+//   rank_env     TND_SERVE_RANK_PORT, "" when not set
+//   master_env   TND_SERVE_MASTER_PORT, else MASTER_PORT, "" when neither is set;
+//                master_env_name is the one that was read
+// A value the operator set is checked and never changed. It is refused only for what would
+// fail at run time: not a port number, a bound port past 65535, or a bound port that is
+// also --port or a bound port of the other variable. The error names the variable and what
+// fits. A value nobody set is chosen:
+//   rank ports   --port + 10000, else --port - 10000, else 18000, 28000, ... 58000
+//   rendezvous   29500, else 39500, 49500, 19500, 9500
+// taking the first whose whole range (every rank port; +0 to +4 of every family) is in 1024
+// to 65535 and that keeps the bound rank ports, --port and +1 to +4 of every family apart.
+// A chosen port is held to the wider rule (+1 to +4 for every layout) because it costs
+// nothing. The first of each list is what every launch got before 2026-12-26.
+PortPlan plan_ports(const GroupSpec &spec, const std::string &rank_env, const std::string &master_env,
+                    const std::string &master_env_name = "TND_SERVE_MASTER_PORT");
 // False only for one TP group, whose rank 0 binds the public address itself.
 bool needs_router(const GroupSpec &spec);
 // Indices into `ranks` of the processes that serve HTTP: every rank, or rank 0 of each TP group.

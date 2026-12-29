@@ -41,7 +41,7 @@ PIN(tnd_lifecycle_v0, release_gpu_memory, 16, 8);
 PIN(tnd_lifecycle_v0, restore, 24, 8);
 
 // tnd_plugin.h
-PIN_SIZE(tnd_host_api, 80);
+PIN_SIZE(tnd_host_api, 96);
 PIN(tnd_host_api, struct_size, 0, 4);
 PIN(tnd_host_api, abi_major, 4, 4);
 PIN(tnd_host_api, abi_minor, 8, 4);
@@ -55,6 +55,21 @@ PIN(tnd_host_api, cuda_runtime_version, 56, 4);
 PIN(tnd_host_api, cuda_driver_version, 60, 4);
 PIN(tnd_host_api, events_pump, 64, 8);
 PIN(tnd_host_api, lifecycle, 72, 8);
+
+// tnd_plugin.h. Slots appended to tnd_host_api after v1.0, one per ABI minor:
+// posture (1.1, the start-up report) at 80 and events (1.2) at 88. Every field
+// before them keeps its offset, so a plugin built against an older table reads
+// the same bytes, and reads a newer slot only when abi_minor and struct_size
+// reach it.
+PIN(tnd_host_api, posture, 80, 8);
+PIN(tnd_host_api, events, 88, 8);
+
+// tnd_plugin.h
+PIN_SIZE(tnd_events_host_v0, 24);
+PIN(tnd_events_host_v0, struct_size, 0, 4);
+PIN(tnd_events_host_v0, version, 4, 4);
+PIN(tnd_events_host_v0, post, 8, 8);
+PIN(tnd_events_host_v0, subscribed, 16, 8);
 
 // tnd_plugin.h
 PIN_SIZE(tnd_provider, 32);
@@ -174,12 +189,44 @@ PIN(tnd_usage, kv_block_seconds, 24, 8);
 PIN(tnd_usage, gpu_time_est_ns, 32, 8);
 
 // admission.h
-PIN_SIZE(tnd_admission_v1, 32);
+PIN_SIZE(tnd_admission_v1, 40);
 PIN(tnd_admission_v1, struct_size, 0, 4);
 PIN(tnd_admission_v1, stage, 4, 4);
 PIN(tnd_admission_v1, admit, 8, 8);
 PIN(tnd_admission_v1, admit_tokens, 16, 8);
 PIN(tnd_admission_v1, release, 24, 8);
+PIN(tnd_admission_v1, work_budget, 32, 8);
+static_assert(TND_ADMISSION_V1_MIN_SIZE == offsetof(tnd_admission_v1, work_budget),
+              "the v1.0 admission table ends where work_budget begins");
+// work_budget.h (version 0)
+PIN_SIZE(tnd_work_job, 104);
+PIN(tnd_work_job, job_id, 8, 8);
+PIN(tnd_work_job, key, 16, 16);
+PIN(tnd_work_job, source, 32, 4);
+PIN(tnd_work_job, est_cpu_ns, 56, 8);
+PIN(tnd_work_job, deadline_ns, 80, 8);
+PIN(tnd_work_job, n_http_workers, 100, 4);
+PIN_SIZE(tnd_work_grant, 64);
+PIN(tnd_work_grant, lane, 4, 4);
+PIN(tnd_work_grant, flags, 60, 4);
+PIN_SIZE(tnd_work_queue, 80);
+PIN(tnd_work_queue, job_id, 24, 8);
+PIN(tnd_work_queue, running_start_ns, 72, 8);
+PIN_SIZE(tnd_work_usage, 64);
+PIN(tnd_work_usage, queue_wait_ns, 24, 8);
+PIN(tnd_work_usage, result_bytes, 56, 8);
+PIN_SIZE(tnd_work_cache_event, 64);
+PIN(tnd_work_cache_event, key, 8, 16);
+PIN_SIZE(tnd_work_host_v0, 48);
+PIN(tnd_work_host_v0, cache_limit_bytes, 24, 8);
+PIN(tnd_work_host_v0, job_stop, 40, 8);
+PIN_SIZE(tnd_work_budget_v0, 56);
+PIN(tnd_work_budget_v0, attach, 8, 8);
+PIN(tnd_work_budget_v0, admit, 16, 8);
+PIN(tnd_work_budget_v0, select, 24, 8);
+PIN(tnd_work_budget_v0, tick, 32, 8);
+PIN(tnd_work_budget_v0, done, 40, 8);
+PIN(tnd_work_budget_v0, on_cache, 48, 8);
 
 // events.h
 PIN_SIZE(tnd_event, 96);
@@ -425,6 +472,13 @@ PIN(tnd_kv_tier_v0, attach, 8, 8);
 PIN(tnd_kv_tier_v0, copies, 16, 8);
 PIN(tnd_kv_tier_v0, seal, 24, 8);
 PIN(tnd_kv_tier_v0, unseal, 32, 8);
+
+// posture.h (version 0)
+PIN_SIZE(tnd_posture_v0, 24);
+PIN(tnd_posture_v0, struct_size, 0, 4);
+PIN(tnd_posture_v0, version, 4, 4);
+PIN(tnd_posture_v0, report, 8, 8);
+PIN(tnd_posture_v0, gate_ready, 16, 8);
 #undef PIN
 #undef PIN_SIZE
 
@@ -455,8 +509,20 @@ static_assert(TND_EV_OP_START == 0x03000001u && TND_EV_OP_FIRST_TOKEN == 0x03000
                   TND_EV_USAGE_RECORD == 0x04000001u && TND_EV_FAULT_REPORT == 0x06000001u &&
                   TND_EV_SEC_ADMIT_REJECT == 0x01000001u &&
                   TND_EV_ADMIN_CACHE_RESET == 0x02000001u &&
-                  TND_EV_ADMIN_MODEL_OPEN == 0x02000002u,
+                  TND_EV_ADMIN_MODEL_OPEN == 0x02000002u &&
+                  TND_EV_ADMIN_SLEEP == 0x02000003u && TND_EV_ADMIN_WAKE == 0x02000004u,
               "an event code changed");
+// Plugin codes start above every engine code and fit the 24-bit code field.
+static_assert(TND_EV_CODE_PROVIDER == 0x800000u, "the first plugin event code changed");
+// tnd_host_api.events came in ABI 1.2, after posture (1.1); this header offers both.
+static_assert(TND_EVENTS_HOST_ABI_MINOR == 2u, "tnd_host_api.events is the ABI 1.2 slot");
+static_assert(TND_PLUGIN_ABI_MINOR >= TND_EVENTS_HOST_ABI_MINOR, "the header predates its own events slot");
+// Each change in what the engine reads or calls takes its own minor: posture 1.1,
+// events 1.2, the quota stage and tnd_admission_v1.work_budget 1.3.
+static_assert(TND_POSTURE_ABI_MINOR == 1u, "tnd_host_api.posture is the ABI 1.1 slot");
+static_assert(TND_WORK_BUDGET_ABI_MINOR == 3u, "the quota stage and work_budget came in ABI 1.3");
+static_assert(TND_PLUGIN_ABI_MINOR >= TND_WORK_BUDGET_ABI_MINOR, "the header predates its own quota-stage minor");
+static_assert((TND_EV_ADMIN_WAKE & 0x00FFFFFFu) < TND_EV_CODE_PROVIDER, "an engine code is a plugin code");
 
 // ---- Argument lists of every frozen call ----------------------------------------
 // An offset pins where a call sits in its table, not what it takes. These pin
@@ -545,6 +611,8 @@ PIN_CALL(tnd_fused_block_v1, prepare, tnd_status (*)(void *, const tnd_block_que
 PIN_CALL(tnd_fused_block_v1, workspace_bytes, size_t (*)(void *, void *, int64_t));
 PIN_CALL(tnd_fused_block_v1, run, tnd_status (*)(void *, void *, const tnd_tensor *, int32_t, tnd_tensor *, int32_t, void *, size_t, void *));
 PIN_CALL(tnd_fused_block_v1, release, void (*)(void *, void *));
+PIN_CALL(tnd_posture_v0, report, size_t (*)(char *, size_t));
+PIN_CALL(tnd_posture_v0, gate_ready, tnd_status (*)(tnd_posture_gate_fn));
 #undef PIN_CALL
 
 // ---- Field types of every frozen struct -------------------------------------------
@@ -563,6 +631,10 @@ PIN_TYPE(tnd_host_api, reserved0, uint32_t);
 PIN_TYPE(tnd_host_api, cuda_runtime_version, int32_t);
 PIN_TYPE(tnd_host_api, cuda_driver_version, int32_t);
 PIN_TYPE(tnd_host_api, lifecycle, const tnd_lifecycle_v0 *);
+PIN_TYPE(tnd_host_api, posture, const tnd_posture_v0 *);
+
+// tnd_host_api, ABI 1.2
+PIN_TYPE(tnd_host_api, events, const tnd_events_host_v0 *);
 
 // tnd_provider
 PIN_TYPE(tnd_provider, struct_size, uint32_t);
@@ -802,6 +874,8 @@ PIN_TYPE(tnd_fused_block_v1, reserved0, uint32_t);
   static_assert(sizeof(((T *)0)->struct_size) == 4, #T ".struct_size is uint32_t")
 STARTS_WITH_SIZE(tnd_host_api);
 STARTS_WITH_SIZE(tnd_lifecycle_v0);
+STARTS_WITH_SIZE(tnd_events_host_v0);
+STARTS_WITH_SIZE(tnd_work_budget_v0);
 STARTS_WITH_SIZE(tnd_provider);
 STARTS_WITH_SIZE(tnd_plugin_desc);
 STARTS_WITH_SIZE(tnd_request_ctx);
@@ -839,6 +913,7 @@ STARTS_WITH_SIZE(tnd_sched_out);
 STARTS_WITH_SIZE(tnd_scheduling_v0);
 STARTS_WITH_SIZE(tnd_kv_tier_step);
 STARTS_WITH_SIZE(tnd_kv_tier_v0);
+STARTS_WITH_SIZE(tnd_posture_v0);
 #undef STARTS_WITH_SIZE
 
 // The flag halves: identity owns the low 16 bits, the engine the high.
@@ -890,7 +965,8 @@ TEST(PluginAbi, EachEventClassUsesOneQueueAndTheDriverWritesOperationsOnly) {
                         TND_EV_OP_PREEMPT})
     EXPECT_EQ(TND_EV_CLASS_QUEUE(TND_EV_CLASS(kind)), TND_EV_QUEUE_LOSSY);
   for (uint32_t kind : {TND_EV_USAGE_RECORD, TND_EV_FAULT_REPORT, TND_EV_SEC_ADMIT_REJECT,
-                        TND_EV_ADMIN_CACHE_RESET, TND_EV_ADMIN_MODEL_OPEN}) {
+                        TND_EV_ADMIN_CACHE_RESET, TND_EV_ADMIN_MODEL_OPEN, TND_EV_ADMIN_SLEEP,
+                        TND_EV_ADMIN_WAKE}) {
     EXPECT_EQ(TND_EV_CLASS_QUEUE(TND_EV_CLASS(kind)), TND_EV_QUEUE_NO_LOSS);
     EXPECT_FALSE(TND_EV_CLASS_ON_DRIVER_THREAD(TND_EV_CLASS(kind)));
   }

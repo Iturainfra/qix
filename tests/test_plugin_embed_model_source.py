@@ -28,6 +28,9 @@ class _AllowListHost:
         self.root = root
         self.opened = []  # every uri handed to the MODEL_SOURCE open
 
+    def tnd_ph_posture_fact(self, key, value):  # the start-up report's flag facts
+        return 1
+
     def tnd_ph_load(self, role, path, why, why_len):
         return _plugins.OK
 

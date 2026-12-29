@@ -686,6 +686,14 @@ int parse_priority(const json& j) {
 
 }  // namespace
 
+// vLLM's request `session_id`: a string, or absent / null for none.
+static std::string parse_session_id(const json& j) {
+    if (!j.contains("session_id") || j["session_id"].is_null()) return std::string();
+    const auto& v = j["session_id"];
+    if (v.is_string()) return v.get<std::string>();
+    throw std::invalid_argument("Parameter 'session_id' must be a string if provided.");
+}
+
 // vLLM's request `cache_salt`: a non-empty string, or absent / null for none.
 // Anything else is a client error, with vLLM's own message.
 static std::string parse_cache_salt(const json& j) {
@@ -778,6 +786,7 @@ ChatCompletionRequest ChatCompletionRequest::from_json(
     }
     r.priority = parse_priority(j);
     r.cache_salt = parse_cache_salt(j);
+    r.session_id = parse_session_id(j);
     return r;
 }
 
@@ -831,6 +840,7 @@ CompletionRequest CompletionRequest::from_json(
     r.grammar = parse_grammar(j);
     r.priority = parse_priority(j);
     r.cache_salt = parse_cache_salt(j);
+    r.session_id = parse_session_id(j);
     return r;
 }
 
@@ -910,6 +920,19 @@ json usage_chunk_json(const std::string& id, const std::string& model,
             {"model", model},
             {"choices", json::array()},
             {"usage", usage_json(prompt_tokens, completion_tokens, cached_tokens)}};
+}
+
+json text_completion_chunk_json(const std::string& id, const std::string& model,
+                                const std::string& text, const std::string& finish_reason,
+                                int index) {
+    json choice = {{"index", index}, {"text", text}, {"logprobs", nullptr}};
+    if (finish_reason.empty()) choice["finish_reason"] = nullptr;
+    else choice["finish_reason"] = finish_reason;
+    return {{"id", id},
+            {"object", "text_completion"},
+            {"created", static_cast<long>(std::time(nullptr))},
+            {"model", model},
+            {"choices", json::array({choice})}};
 }
 
 json error_json(const std::string& message, const std::string& type) {

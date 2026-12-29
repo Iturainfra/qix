@@ -136,6 +136,7 @@ struct SharedMemoryPlan {
     transac_bar_t bar_so_ready;   // S and O are ready
     transac_bar_t bar_o_write_back_done;
     transac_bar_t bar_o_write_back_done_waited; // Whether the barrier above has been waited for. Used to prevent double arrive
+    transac_bar_t bar_o_fp8_staged; // TND fp8 epilogue: WG0 staged bf16 O in qko_slots[o_slot_idx] for warps 10-11
     transac_bar_t bar_k_valid_ready[NUM_BUFS], bar_k_valid_free[NUM_BUFS];
     transac_bar_t bar_clc_full, bar_clc_empty;
     array_aligned<uint32_t, 1> tmem_start_addr;
@@ -159,6 +160,7 @@ enum NamedBarriers : int {
     wg0_sync = 0,
     wg0_warp02_sync = 1,
     wg0_warp13_sync = 2,
+    w10_11_sync = 3,
 };
 
 template<typename TmaParam>

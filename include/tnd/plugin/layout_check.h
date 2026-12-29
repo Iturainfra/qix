@@ -70,8 +70,12 @@
   TND_PLUGIN_LAYOUT_ASSERT(pointer_is_64_bit, sizeof(void *) == 8u); \
   TND_PLUGIN_LAYOUT_ASSERT(lifecycle_v0_size, sizeof(tnd_lifecycle_v0) == 32u); \
   TND_PLUGIN_LAYOUT_ASSERT(lifecycle_v0_struct_size_first, offsetof(tnd_lifecycle_v0, struct_size) == 0u); \
-  TND_PLUGIN_LAYOUT_ASSERT(host_api_size, sizeof(tnd_host_api) == 80u); \
+  TND_PLUGIN_LAYOUT_ASSERT(host_api_size, sizeof(tnd_host_api) == 96u); \
   TND_PLUGIN_LAYOUT_ASSERT(host_api_struct_size_first, offsetof(tnd_host_api, struct_size) == 0u); \
+  TND_PLUGIN_LAYOUT_ASSERT(host_api_posture_at_80, offsetof(tnd_host_api, posture) == 80u); \
+  TND_PLUGIN_LAYOUT_ASSERT(host_api_events_at_88, offsetof(tnd_host_api, events) == 88u); \
+  TND_PLUGIN_LAYOUT_ASSERT(events_host_v0_size, sizeof(tnd_events_host_v0) == 24u); \
+  TND_PLUGIN_LAYOUT_ASSERT(events_host_v0_struct_size_first, offsetof(tnd_events_host_v0, struct_size) == 0u); \
   TND_PLUGIN_LAYOUT_ASSERT(provider_size, sizeof(tnd_provider) == 32u); \
   TND_PLUGIN_LAYOUT_ASSERT(provider_struct_size_first, offsetof(tnd_provider, struct_size) == 0u); \
   TND_PLUGIN_LAYOUT_ASSERT(plugin_desc_size, sizeof(tnd_plugin_desc) == 72u); \
@@ -90,7 +94,8 @@
   TND_PLUGIN_LAYOUT_ASSERT(admit_verdict_struct_size_first, offsetof(tnd_admit_verdict, struct_size) == 0u); \
   TND_PLUGIN_LAYOUT_ASSERT(usage_size, sizeof(tnd_usage) == 40u); \
   TND_PLUGIN_LAYOUT_ASSERT(usage_struct_size_first, offsetof(tnd_usage, struct_size) == 0u); \
-  TND_PLUGIN_LAYOUT_ASSERT(admission_v1_size, sizeof(tnd_admission_v1) == 32u); \
+  TND_PLUGIN_LAYOUT_ASSERT(admission_v1_size, sizeof(tnd_admission_v1) == 40u); \
+  TND_PLUGIN_LAYOUT_ASSERT(admission_v1_work_budget, offsetof(tnd_admission_v1, work_budget) == 32u); \
   TND_PLUGIN_LAYOUT_ASSERT(admission_v1_struct_size_first, offsetof(tnd_admission_v1, struct_size) == 0u); \
   TND_PLUGIN_LAYOUT_ASSERT(event_size, sizeof(tnd_event) == 96u); \
   TND_PLUGIN_LAYOUT_ASSERT(events_v1_size, sizeof(tnd_events_v1) == 24u); \
@@ -140,7 +145,18 @@
   TND_PLUGIN_LAYOUT_ASSERT(scheduling_v0_size, sizeof(tnd_scheduling_v0) == 16u); \
   TND_PLUGIN_LAYOUT_ASSERT(scheduling_v0_struct_size_first, offsetof(tnd_scheduling_v0, struct_size) == 0u); \
   TND_PLUGIN_LAYOUT_ASSERT(kv_tier_v0_size, sizeof(tnd_kv_tier_v0) == 40u); \
-  TND_PLUGIN_LAYOUT_ASSERT(kv_tier_v0_struct_size_first, offsetof(tnd_kv_tier_v0, struct_size) == 0u)
+  TND_PLUGIN_LAYOUT_ASSERT(kv_tier_v0_struct_size_first, offsetof(tnd_kv_tier_v0, struct_size) == 0u); \
+  TND_PLUGIN_LAYOUT_ASSERT(posture_v0_size, sizeof(tnd_posture_v0) == 24u); \
+  TND_PLUGIN_LAYOUT_ASSERT(posture_v0_struct_size_first, offsetof(tnd_posture_v0, struct_size) == 0u); \
+  TND_PLUGIN_LAYOUT_ASSERT(work_job_size, sizeof(tnd_work_job) == 104u); \
+  TND_PLUGIN_LAYOUT_ASSERT(work_grant_size, sizeof(tnd_work_grant) == 64u); \
+  TND_PLUGIN_LAYOUT_ASSERT(work_queue_size, sizeof(tnd_work_queue) == 80u); \
+  TND_PLUGIN_LAYOUT_ASSERT(work_usage_size, sizeof(tnd_work_usage) == 64u); \
+  TND_PLUGIN_LAYOUT_ASSERT(work_cache_event_size, sizeof(tnd_work_cache_event) == 64u); \
+  TND_PLUGIN_LAYOUT_ASSERT(work_host_v0_size, sizeof(tnd_work_host_v0) == 48u); \
+  TND_PLUGIN_LAYOUT_ASSERT(work_budget_v0_size, sizeof(tnd_work_budget_v0) == 56u); \
+  TND_PLUGIN_LAYOUT_ASSERT(work_budget_v0_min_size_is_its_size, TND_WORK_BUDGET_V0_MIN_SIZE == sizeof(tnd_work_budget_v0)); \
+  TND_PLUGIN_LAYOUT_ASSERT(work_budget_v0_struct_size_first, offsetof(tnd_work_budget_v0, struct_size) == 0u)
 
 
 #endif /* TND_PLUGIN_LAYOUT_CHECK_H */

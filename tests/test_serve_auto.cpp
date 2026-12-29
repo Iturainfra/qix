@@ -792,6 +792,43 @@ TEST(ServeAutoArgv, BindFlagsMoveToTheRouter) {
   EXPECT_EQ(flag_value({"--port", "1", "--port=2"}, "--port"), std::optional<std::string>("2"));
 }
 
+// --ssl-certfile / --ssl-keyfile: TLS ends on the public listener only. Behind a
+// router the ranks get neither flag and the router gets both; one TP group has
+// no router, so its rank 0, which binds the operator's address, gets them.
+TEST(ServeAutoArgv, TlsFlagsGoToThePublicListenerOnly) {
+  EXPECT_EQ(strip_tls_flags({"--model", "m", "--ssl-certfile", "c.pem", "--ssl-keyfile=k.pem", "--x"}),
+            (std::vector<std::string>{"--model", "m", "--x"}));
+  GroupSpec s;
+  s.layout = "replicas";
+  s.group_size = 1;
+  s.groups = 2;
+  s.host = "0.0.0.0";
+  s.serve_args = {"--model", "m"};
+  s.rank_cmd = {"tnd-serve-launch", "--"};
+  s.router = "/x/tnd-node-router";
+  s.log_dir = "/tmp";
+  s.gpu_ids = {"0", "1"};
+  s.ssl_certfile = "/etc/qix/cert.pem";
+  s.ssl_keyfile = "/etc/qix/key.pem";
+  const auto ranks = rank_commands(s);
+  for (const auto &r : ranks) {
+    EXPECT_FALSE(flag_value(r.argv, "--ssl-certfile")) << "a rank behind the router stays plain";
+    EXPECT_FALSE(flag_value(r.argv, "--ssl-keyfile"));
+  }
+  const auto router = router_command(s, ranks);
+  EXPECT_EQ(flag_value(router.argv, "--ssl-certfile"), std::optional<std::string>("/etc/qix/cert.pem"));
+  EXPECT_EQ(flag_value(router.argv, "--ssl-keyfile"), std::optional<std::string>("/etc/qix/key.pem"));
+
+  s.layout = "tp";
+  s.group_size = 2;
+  s.groups = 1;
+  const auto tp = rank_commands(s);
+  ASSERT_EQ(tp.size(), 2u);
+  EXPECT_EQ(flag_value(tp[0].argv, "--ssl-certfile"), std::optional<std::string>("/etc/qix/cert.pem"))
+      << "the one TP group's rank 0 is the public listener";
+  EXPECT_FALSE(flag_value(tp[1].argv, "--ssl-certfile"));
+}
+
 TEST(ServeAutoArgv, RankCommandsForTwoEpGroups) {
   GroupSpec s;
   s.layout = "ep";
@@ -1016,6 +1053,329 @@ TEST(ServeAutoArgv, TooFewGpusIsRefused) {
   EXPECT_THROW(rank_commands(s), std::invalid_argument);
 }
 
+// ---- the ports of a group launch ---------------------------------
+//
+// On 2x A100-40 (2026-12-26) `tnd-serve --port 56043` planned two replica copies and stopped
+// with "TND_SERVE_RANK_PORT must be a positive integer (got '66043')". The rank port was
+// --port + 10000 with no check. plan_ports now chooses every port inside 1 to 65535.
+namespace {
+
+GroupSpec port_spec(const std::string &layout, int group_size, int groups, int port) {
+  GroupSpec s;
+  s.layout = layout;
+  s.group_size = group_size;
+  s.groups = groups;
+  s.port = port;
+  s.rank_cmd = {"r"};
+  s.router = "/x/tnd-node-router";
+  s.log_dir = "/tmp";
+  for (int i = 0; i < group_size * groups; ++i) s.gpu_ids.push_back(std::to_string(i));
+  return s;
+}
+
+// Every TCP port the launch would bind: --port, the port of each process that serves HTTP and
+// the ports each rendezvous family listens on (+lo to +hi of its MASTER_PORT), read back from
+// the commands. `bad` collects what is wrong with them, and any number on a command line that
+// is not a port number. The offsets are written out here, not read from the code under test.
+std::vector<int> launch_ports(const GroupSpec &s, std::vector<std::string> *bad, int lo, int hi) {
+  std::vector<int> ports = {s.port};
+  std::vector<int> families;
+  const auto ranks = rank_commands(s);
+  const auto served = served_ranks(s, ranks);
+  for (size_t i = 0; i < ranks.size(); ++i) {
+    const auto &c = ranks[i];
+    // One TP group has no router: its rank 0 binds --port itself. Nothing else may be on --port.
+    const bool public_rank0 = !needs_router(s) && i == 0;
+    if (public_rank0 != (c.port == s.port)) bad->push_back(c.name + ": wrong use of --port");
+    if (!public_rank0 && std::find(served.begin(), served.end(), i) != served.end()) ports.push_back(c.port);
+    if (c.port < 1 || c.port > 65535) bad->push_back(c.name + ": --port " + std::to_string(c.port));
+    if (flag_value(c.argv, "--port") != std::optional<std::string>(std::to_string(c.port)))
+      bad->push_back(c.name + ": --port is not its port");
+    const int family = std::stoi(c.env.at("MASTER_PORT"));
+    if (std::find(families.begin(), families.end(), family) == families.end()) families.push_back(family);
+  }
+  for (const int f : families) {
+    if (f < 1 || f > 65535) bad->push_back("MASTER_PORT " + std::to_string(f));
+    for (int k = lo; k <= hi; ++k) ports.push_back(f + k);
+  }
+  if (needs_router(s)) {
+    const ProcCmd router = router_command(s, ranks);
+    if (flag_value(router.argv, "--port") != std::optional<std::string>(std::to_string(s.port)))
+      bad->push_back("router: --port is not the operator's");
+  }
+  for (const int p : ports)
+    if (p < 1 || p > 65535) bad->push_back("port " + std::to_string(p) + " is not in 1 to 65535");
+  std::vector<int> sorted = ports;
+  std::sort(sorted.begin(), sorted.end());
+  for (size_t i = 1; i < sorted.size(); ++i)
+    if (sorted[i] == sorted[i - 1]) bad->push_back("port " + std::to_string(sorted[i]) + " is used twice");
+  return ports;
+}
+
+struct PortLayout {
+  const char *layout;
+  int group_size, groups;
+};
+// 2, 4 and 8 rank processes, in every layout that starts them.
+const PortLayout kPortLayouts[] = {
+    {"replicas", 2, 1}, {"replicas", 4, 1}, {"replicas", 8, 1}, {"ep", 2, 1}, {"ep", 4, 1}, {"ep", 8, 1},
+    {"ep", 2, 2},       {"ep", 4, 2},       {"tp", 2, 1},       {"tp", 4, 1}, {"tp", 8, 1}, {"tp", 2, 2},
+    {"tp", 4, 2},       {"tp", 2, 4},
+};
+
+}  // namespace
+
+TEST(ServeAutoPorts, AHighPortKeepsEveryPortInRangeWithTwoFourAndEightRanks) {
+  for (const int port : {55535, 55536, 56043, 60000, 65535}) {
+    for (const auto &l : kPortLayouts) {
+      GroupSpec s = port_spec(l.layout, l.group_size, l.groups, port);
+      const std::string what = std::string(l.layout) + " " + std::to_string(l.group_size) + "x" +
+                               std::to_string(l.groups) + " --port " + std::to_string(port);
+      const PortPlan p = plan_ports(s, "", "");
+      ASSERT_EQ(p.error, "") << what;
+      s.rank_port = p.rank_port;
+      s.master_port = p.master_port;
+      EXPECT_EQ(port_range_error(s), "") << what;
+      // A chosen port keeps clear of +1 to +4 of every family, whatever the layout binds.
+      std::vector<std::string> bad;
+      launch_ports(s, &bad, 1, 4);
+      EXPECT_TRUE(bad.empty()) << what << ": " << (bad.empty() ? "" : bad[0]);
+      // --port + 10000 while every rank port fits under it; --port - 10000 past that. 55535 with two
+      // ranks is the first that does not fit: 65535 and 65536.
+      const bool fits = port + 10000 + l.group_size * l.groups - 1 <= 65535;
+      EXPECT_EQ(p.rank_port, fits ? port + 10000 : port - 10000) << what;
+      EXPECT_EQ(p.master_port, 29500) << what;
+      EXPECT_EQ(p.notes.size(), fits ? 0u : 1u) << what;
+      if (!fits) {
+        EXPECT_NE(p.notes[0].find("--port " + std::to_string(port) + " + 10000"), std::string::npos) << p.notes[0];
+        EXPECT_NE(p.notes[0].find("TND_SERVE_RANK_PORT"), std::string::npos) << p.notes[0];
+      }
+    }
+  }
+}
+
+// A launch that worked before keeps its ports, and says nothing about them.
+TEST(ServeAutoPorts, TheDocumentedDefaultsAreUnchangedWhereTheyFit) {
+  for (const int port : {80, 8000, 8080, 30000, 55534}) {
+    const PortPlan p = plan_ports(port_spec("replicas", 2, 1, port), "", "");
+    EXPECT_EQ(p.error, "") << port;
+    EXPECT_EQ(p.rank_port, port + 10000) << port;
+    EXPECT_EQ(p.master_port, 29500) << port;
+    EXPECT_TRUE(p.notes.empty()) << port;
+  }
+}
+
+// No chosen range shares a port with another or with --port, for every --port. Three ports did
+// before: --port 19500 put the rank ports on the rendezvous family 29500 to 29504.
+TEST(ServeAutoPorts, NoChosenRangeSharesAPortForAnyPublicPort) {
+  for (const auto &l : kPortLayouts) {
+    for (int port = 1; port <= 65535; ++port) {
+      GroupSpec s = port_spec(l.layout, l.group_size, l.groups, port);
+      const PortPlan p = plan_ports(s, "", "");
+      ASSERT_EQ(p.error, "") << l.layout << " --port " << port;
+      s.rank_port = p.rank_port;
+      s.master_port = p.master_port;
+      const PortRange ranks = rank_port_range(s), families = rendezvous_port_range(s);
+      bool ok = ranks.first >= 1024 && ranks.last <= 65535 && families.first >= 1024 && families.last <= 65535;
+      for (const auto &r : bound_rank_ports(s)) {
+        ok = ok && !r.holds(port);
+        for (const auto &f : rendezvous_families(s)) ok = ok && !r.overlaps(f);
+      }
+      for (const auto &f : rendezvous_families(s)) ok = ok && !f.holds(port);
+      for (long long k = 0; k < rendezvous_family_count(s); ++k) {  // +1 to +4, for every layout
+        const PortRange wide{p.master_port + 10 * k + 1, p.master_port + 10 * k + 4};
+        ok = ok && !wide.holds(port) && wide.last <= 65535;
+        for (const auto &r : bound_rank_ports(s)) ok = ok && !r.overlaps(wide);
+      }
+      ASSERT_TRUE(ok) << l.layout << " " << l.group_size << "x" << l.groups << " --port " << port << ": rank ports "
+                      << ranks.first << "-" << ranks.last << ", rendezvous " << families.first << "-" << families.last;
+    }
+  }
+  GroupSpec s = port_spec("replicas", 2, 1, 19500);
+  PortPlan p = plan_ports(s, "", "");
+  EXPECT_EQ(p.rank_port, 29500);
+  EXPECT_EQ(p.master_port, 39500);
+  ASSERT_EQ(p.notes.size(), 1u);
+  EXPECT_EQ(p.notes[0], "rendezvous ports from 39500: the default 29500 would use port 29501, a rank port; set "
+                        "TND_SERVE_MASTER_PORT to choose them");
+  // The five ports between two families are free: 29505 and 29506 collide with nothing, and
+  // neither does a --port there. Nothing moves and nothing is said.
+  for (const int port : {19505, 29505, 29509}) {
+    p = plan_ports(port_spec("replicas", 2, 1, port), "", "");
+    EXPECT_EQ(p.rank_port, port + 10000) << port;
+    EXPECT_EQ(p.master_port, 29500) << port;
+    EXPECT_TRUE(p.notes.empty()) << port;
+  }
+  // The operator's rendezvous port is kept, so the rank ports move off it instead.
+  p = plan_ports(port_spec("replicas", 2, 1, 8000), "", "18000");
+  EXPECT_EQ(p.master_port, 18000);
+  EXPECT_EQ(p.rank_port, 28000);
+  ASSERT_EQ(p.notes.size(), 1u);
+  EXPECT_NE(p.notes[0].find("would use port 18001, a rendezvous port (TND_SERVE_MASTER_PORT=18000)"),
+            std::string::npos)
+      << p.notes[0];
+}
+
+// Only a port that a process binds can collide. One TP group has no router: rank 0 binds --port
+// and the other ranks bind no HTTP port, so its rank ports are only numbers on a command line.
+// A --host that is one address other than loopback keeps --port away from the ranks' 127.0.0.1.
+TEST(ServeAutoPorts, APortNobodyBindsCollidesWithNothing) {
+  PortPlan p = plan_ports(port_spec("tp", 2, 1, 18000), "18000", "");
+  EXPECT_EQ(p.error, "");
+  EXPECT_EQ(p.rank_port, 18000);
+  p = plan_ports(port_spec("tp", 2, 1, 19500), "", "");
+  EXPECT_EQ(p.rank_port, 29500);
+  EXPECT_EQ(p.master_port, 29500);
+  EXPECT_TRUE(p.notes.empty());
+  // Two TP groups of 2 from 29502: processes 0 and 2 serve HTTP on 29502 and 29504, and the TP
+  // family on 29500 listens on 29503 and 29504. From 29500 they serve on 29500 and 29502:
+  // process 3 has 29503 on its command line and binds nothing.
+  EXPECT_NE(plan_ports(port_spec("tp", 2, 2, 8000), "29502", "29500").error.find("both use port 29504"),
+            std::string::npos);
+  EXPECT_EQ(plan_ports(port_spec("tp", 2, 2, 8000), "29500", "29500").error, "");
+  // One TP group from 65535: rank 0 binds --port and rank 1 binds nothing, so the value is taken
+  // and rank 1's command line gets a port number, not 65536.
+  GroupSpec one = port_spec("tp", 2, 1, 8000);
+  p = plan_ports(one, "65535", "");
+  ASSERT_EQ(p.error, "");
+  one.rank_port = p.rank_port;
+  one.master_port = p.master_port;
+  const auto tp_ranks = rank_commands(one);
+  ASSERT_EQ(tp_ranks.size(), 2u);
+  EXPECT_EQ(flag_value(tp_ranks[0].argv, "--port"), std::optional<std::string>("8000"));
+  EXPECT_EQ(flag_value(tp_ranks[1].argv, "--port"), std::optional<std::string>("65535"));
+  GroupSpec s = port_spec("replicas", 2, 1, 8000);
+  EXPECT_NE(plan_ports(s, "8000", "").error, "");
+  for (const char *host : {"0.0.0.0", "127.0.0.1", "127.8.8.8", "::", "::1", "localhost", "node7"}) {
+    EXPECT_TRUE(public_port_is_on_loopback(host)) << host;
+    s.host = host;
+    EXPECT_NE(plan_ports(s, "8000", "").error, "") << host;
+  }
+  for (const char *host : {"10.0.0.5", "192.168.1.9", "fd00::5"}) {
+    EXPECT_FALSE(public_port_is_on_loopback(host)) << host;
+    s.host = host;
+    EXPECT_EQ(plan_ports(s, "8000", "").error, "") << host;
+  }
+}
+
+TEST(ServeAutoPorts, AnOperatorsValueIsKeptExactly) {
+  for (const auto &l : kPortLayouts) {
+    GroupSpec s = port_spec(l.layout, l.group_size, l.groups, 60000);
+    const PortPlan p = plan_ports(s, "18000", "29500");
+    EXPECT_EQ(p.error, "") << l.layout;
+    EXPECT_EQ(p.rank_port, 18000);
+    EXPECT_EQ(p.master_port, 29500);
+    EXPECT_TRUE(p.notes.empty());
+  }
+  // The last value that fits: 8 rank ports end at 65535; 8 replica families end at 65535.
+  PortPlan p = plan_ports(port_spec("replicas", 8, 1, 8000), "65528", "29500");
+  EXPECT_EQ(p.error, "");
+  EXPECT_EQ(p.rank_port, 65528);
+  p = plan_ports(port_spec("replicas", 8, 1, 8000), "18000", "65465");
+  EXPECT_EQ(p.error, "");
+  EXPECT_EQ(p.master_port, 65465);
+  // A leading `+` or space is read as strtol read it before.
+  p = plan_ports(port_spec("replicas", 2, 1, 8000), "+18000", " 29500");
+  EXPECT_EQ(p.error, "");
+  EXPECT_EQ(p.rank_port, 18000);
+  EXPECT_EQ(p.master_port, 29500);
+  // MASTER_PORT stands in for TND_SERVE_MASTER_PORT; the caller passes the name it read.
+  p = plan_ports(port_spec("ep", 2, 1, 8000), "", "40000", "MASTER_PORT");
+  EXPECT_EQ(p.error, "");
+  EXPECT_EQ(p.master_port, 40000);
+  EXPECT_EQ(p.rank_port, 18000);
+}
+
+TEST(ServeAutoPorts, ABadOperatorValueIsRefusedByNameWithTheValidRange) {
+  const GroupSpec two = port_spec("replicas", 2, 1, 8000), eight = port_spec("replicas", 8, 1, 8000);
+  for (const char *bad : {"66043", "0", "-1", "abc", "++18000", "+", "18000 ", "1e4", "99999999999999999999"}) {
+    PortPlan p = plan_ports(two, bad, "");
+    EXPECT_EQ(p.error, std::string("TND_SERVE_RANK_PORT must be a port number from 1 to 65535 (got '") + bad + "')");
+    p = plan_ports(two, "", bad);
+    EXPECT_EQ(p.error, std::string("TND_SERVE_MASTER_PORT must be a port number from 1 to 65535 (got '") + bad + "')");
+    p = plan_ports(two, "", bad, "MASTER_PORT");
+    EXPECT_EQ(p.error, std::string("MASTER_PORT must be a port number from 1 to 65535 (got '") + bad + "')");
+  }
+  // A port number whose range runs past 65535: the error gives the last value that fits.
+  PortPlan p = plan_ports(two, "65535", "");
+  EXPECT_EQ(p.error, "TND_SERVE_RANK_PORT=65535 leaves no room for 2 rank ports (65535 to 65536); the valid range "
+                     "is 1 to 65534");
+  EXPECT_EQ(plan_ports(two, "65534", "").error, "");
+  p = plan_ports(eight, "65529", "");
+  EXPECT_NE(p.error.find("8 rank ports (65529 to 65536); the valid range is 1 to 65528"), std::string::npos) << p.error;
+  // The last base whose bound ports fit. 8 replica copies bind nothing, so only the eighth
+  // family's own number must fit: 65465 + 70. An EP group listens up to +3, a TP group up to +4.
+  EXPECT_EQ(plan_ports(eight, "", "65465").error, "");
+  p = plan_ports(eight, "", "65466");
+  EXPECT_NE(p.error.find("TND_SERVE_MASTER_PORT=65466 leaves no room for 8 rendezvous families"), std::string::npos)
+      << p.error;
+  EXPECT_NE(p.error.find("the valid range is 1 to 65465"), std::string::npos) << p.error;
+  EXPECT_EQ(plan_ports(port_spec("ep", 8, 1, 8000), "", "65532").error, "");
+  p = plan_ports(port_spec("ep", 8, 1, 8000), "", "65533");
+  EXPECT_NE(p.error.find("each listening on +1 to +3) (65533 to 65536); the valid range is 1 to 65532"),
+            std::string::npos)
+      << p.error;
+  EXPECT_EQ(plan_ports(port_spec("tp", 2, 2, 8000), "", "65521").error, "");
+  EXPECT_NE(plan_ports(port_spec("tp", 2, 2, 8000), "", "65522").error.find("the valid range is 1 to 65521"),
+            std::string::npos);
+  // Two values that put two listeners on one port. Only a port that is bound counts.
+  p = plan_ports(two, "7999", "");
+  EXPECT_NE(p.error.find("TND_SERVE_RANK_PORT=7999 puts a rank on --port 8000 (the rank ports are 7999 to 8000)"),
+            std::string::npos)
+      << p.error;
+  const GroupSpec ep2 = port_spec("ep", 2, 1, 8000);
+  p = plan_ports(ep2, "", "7997");  // listens on 7998 to 8000
+  EXPECT_NE(p.error.find("TND_SERVE_MASTER_PORT=7997 puts a rendezvous port on --port 8000"), std::string::npos)
+      << p.error;
+  EXPECT_EQ(plan_ports(ep2, "", "7996").error, "");
+  EXPECT_EQ(plan_ports(ep2, "", "8000").error, "");  // nothing listens on MASTER_PORT itself
+  p = plan_ports(ep2, "29503", "29500");
+  EXPECT_NE(p.error.find("TND_SERVE_MASTER_PORT=29500 and TND_SERVE_RANK_PORT=29503 both use port 29503"),
+            std::string::npos)
+      << p.error;
+  EXPECT_EQ(plan_ports(ep2, "29504", "29500").error, "");  // an EP group does not listen on +4
+  EXPECT_EQ(plan_ports(ep2, "29499", "29500").error, "");  // 29499 and 29500; the family starts at 29501
+  // Three launches that ran before 2026-12-26 and must still be taken: a replica copy listens on
+  // no rendezvous port, and an EP group not on +4.
+  GroupSpec ran = port_spec("replicas", 2, 1, 11158);
+  EXPECT_EQ(plan_ports(ran, "", "11158").error, "");
+  EXPECT_EQ(plan_ports(two, "29208", "29209").error, "");
+  EXPECT_EQ(plan_ports(port_spec("ep", 2, 1, 4354), "", "4350").error, "");
+  // More processes than port numbers: the error does not offer a range that does not exist.
+  p = plan_ports(port_spec("replicas", 7000, 1, 8000), "", "29500");
+  EXPECT_NE(p.error.find("do not fit in the port numbers 1 to 65535"), std::string::npos) << p.error;
+  EXPECT_EQ(p.error.find("-"), p.error.find("--group-size")) << p.error;  // no negative number
+}
+
+TEST(ServeAutoPorts, ParsePortTakesDecimalDigitsOnly) {
+  EXPECT_EQ(parse_port("1"), std::optional<int>(1));
+  EXPECT_EQ(parse_port("65535"), std::optional<int>(65535));
+  EXPECT_EQ(parse_port("008000"), std::optional<int>(8000));
+  EXPECT_EQ(parse_port("+80"), std::optional<int>(80));
+  EXPECT_EQ(parse_port(" 80"), std::optional<int>(80));
+  for (const char *bad : {"", " ", "+", "0", "000", "65536", "66043", "++80", "-80", "80 ", "0x50", "8000x",
+                          "100000", "99999999999999999999"})
+    EXPECT_EQ(parse_port(bad), std::nullopt) << "'" << bad << "'";
+}
+
+// The last guard: a spec with a port past 65535 never becomes a command line, whoever built it.
+TEST(ServeAutoPorts, RankCommandsRefuseAPortOutsideTheRange) {
+  GroupSpec s = port_spec("replicas", 2, 1, 56043);
+  s.rank_port = 66043;  // what develop computed
+  EXPECT_NE(port_range_error(s).find("the rank ports 66043 to 66044"), std::string::npos) << port_range_error(s);
+  EXPECT_THROW(rank_commands(s), std::invalid_argument);
+  s.rank_port = 65535;  // the second copy would get 65536
+  EXPECT_THROW(rank_commands(s), std::invalid_argument);
+  s.rank_port = 65534;
+  EXPECT_EQ(rank_commands(s).size(), 2u);
+  s.master_port = 65530;  // the second copy's MASTER_PORT would be 65540
+  EXPECT_NE(port_range_error(s).find("the rendezvous ports 65530 to 65540"), std::string::npos) << port_range_error(s);
+  EXPECT_THROW(rank_commands(s), std::invalid_argument);
+  s.master_port = 29500;
+  s.port = 0;
+  EXPECT_THROW(rank_commands(s), std::invalid_argument);
+}
+
 // ---- the binary, against fake ranks and a fake router ----------------------
 
 class ServeAutoBinary : public ::testing::Test {
@@ -1075,7 +1435,13 @@ exec sleep 60
         // a fake repo id like "m" must not cost a 20 s fetch from the hub.
         {"HF_HUB_OFFLINE", "1"}};
     if (!route_key.empty()) env["TND_ROUTE_KEY"] = route_key;
+    for (const auto &[k, v] : env_set_) env[k] = v;
+    for (const auto &k : env_unset_) env.erase(k);
     auto e = merged_env(env);
+    for (const auto &drop : env_unset_)
+      e.erase(std::remove_if(e.begin(), e.end(),
+                             [&](const std::string &kv) { return kv.rfind(drop + "=", 0) == 0; }),
+              e.end());
     for (const char *drop : {"TND_AUTOCONFIG_CHILD", "TND_EP_WORLD_SIZE", "TND_EP_RANK", "TND_ROUTE_KEY"})
       if (env.count(drop) == 0)
       e.erase(std::remove_if(e.begin(), e.end(),
@@ -1135,6 +1501,9 @@ exec sleep 60
 
   fs::path dir_;
   pid_t pid_ = -1;
+  // Applied by start() on top of its own environment: set these, then remove those.
+  std::map<std::string, std::string> env_set_;
+  std::vector<std::string> env_unset_;
 };
 
 TEST_F(ServeAutoBinary, TwoEpGroupsGetTheirGpusFlagsAndRouter) {
@@ -1423,6 +1792,98 @@ TEST_F(ServeAutoBinary, ReplicasWithBothGroupSizeAndGroupsAboveOneIsRefused) {
   const std::string out = text("serve.out");
   EXPECT_NE(out.find("FATAL: --layout replicas starts one-GPU copies"), std::string::npos) << out;
   EXPECT_TRUE(launch_lines(out).procs.empty()) << out;
+}
+
+// The same through the binary. With neither port variable set, a dry run on an assumed 2-, 4-
+// and 8-GPU node prints, for --port 56043, 60000 and 65535, only ports in 1 to 65535, none twice.
+TEST_F(ServeAutoBinary, AHighPortDryRunPrintsOnlyValidPorts) {
+  const fs::path moe = dir_ / "qwen3_30b_a3b";
+  fs::create_directories(moe);
+  std::ofstream(moe / "config.json") << kQwen3_30B.dump();
+  env_unset_ = {"TND_SERVE_RANK_PORT", "TND_SERVE_MASTER_PORT", "MASTER_PORT"};
+  const auto number_after = [](const std::string &line, const std::string &key) -> long {
+    const size_t at = line.find(key);
+    return at == std::string::npos ? -1 : std::strtol(line.c_str() + at + key.size(), nullptr, 10);
+  };
+  for (const int gpus : {2, 4, 8}) {
+    for (const int port : {56043, 60000, 65535}) {
+      const std::string what = std::to_string(gpus) + " GPUs, --port " + std::to_string(port);
+      start({"--dry-run", "--assume-node", "b200x" + std::to_string(gpus), "--layout", "replicas", "--group-size",
+             std::to_string(gpus), "--", "--model", moe.string(), "--port", std::to_string(port)},
+            "");
+      EXPECT_EQ(wait_exit(30), kExitOk) << what;
+      const std::string out = text("serve.out");
+      const Launch l = launch_lines(out);
+      ASSERT_EQ(l.procs.size(), static_cast<size_t>(gpus)) << what << "\n" << out;
+      std::vector<long> ports = {port};
+      for (size_t i = 0; i < l.procs.size(); ++i) {
+        const long rank = number_after(l.procs[i], " --port "), family = number_after(l.procs[i], " MASTER_PORT=");
+        EXPECT_EQ(rank, port - 10000 + static_cast<long>(i)) << what << "\n" << l.procs[i];
+        EXPECT_EQ(family, 29500 + 10 * static_cast<long>(i)) << what << "\n" << l.procs[i];
+        EXPECT_EQ(number_after(l.procs[i], "--tp-master-port "), family) << what << "\n" << l.procs[i];
+        ports.push_back(rank);
+        for (int k = 1; k <= 4; ++k) ports.push_back(family + k);  // clear of these too, though a copy binds none
+      }
+      for (const long p : ports) EXPECT_TRUE(p >= 1 && p <= 65535) << what << ": port " << p;
+      std::sort(ports.begin(), ports.end());
+      EXPECT_EQ(std::adjacent_find(ports.begin(), ports.end()), ports.end()) << what << ": a port is used twice";
+      EXPECT_NE(l.router.find(" --port " + std::to_string(port) + " "), std::string::npos) << what << "\n" << l.router;
+      EXPECT_NE(l.router.find("http://127.0.0.1:" + std::to_string(port - 10000) + ","), std::string::npos)
+          << what << "\n" << l.router;
+      EXPECT_NE(out.find("auto-config: rank ports " + std::to_string(port - 10000) + " to "), std::string::npos)
+          << what << "\n" << out;
+      EXPECT_EQ(out.find("FATAL"), std::string::npos) << what << "\n" << out;
+    }
+  }
+}
+
+// The reported case, started for real against the fake ranks and router: two copies on
+// --port 60000 come up on 50000 and 50001 behind a router on 60000.
+TEST_F(ServeAutoBinary, AHighPortLaunchStartsTwoCopiesBehindTheRouter) {
+  env_unset_ = {"TND_SERVE_RANK_PORT", "TND_SERVE_MASTER_PORT", "MASTER_PORT"};
+  start({"--layout", "replicas", "--group-size", "2", "--", "--model", "m", "--port", "60000"}, "0,1");
+  wait_files(3);
+  EXPECT_EQ(text("rank_50000.env"), "gpu=0 child=1 master=29500 ep=unset\n");
+  EXPECT_EQ(text("rank_50001.env"), "gpu=1 child=1 master=29510 ep=unset\n");
+  const auto r = lines("router.args");
+  EXPECT_EQ(flag_value(r, "--port"), std::optional<std::string>("60000"));
+  EXPECT_EQ(flag_value(r, "--upstreams"),
+            std::optional<std::string>("http://127.0.0.1:50000,http://127.0.0.1:50001"));
+  ::kill(pid_, SIGTERM);
+  EXPECT_EQ(wait_exit(40), kExitOk);
+}
+
+// A variable the operator set to something that is not a port is refused by name, with the
+// range, before anything starts. So is --port.
+TEST_F(ServeAutoBinary, ABadPortVariableIsRefusedByNameWithTheRange) {
+  struct Case {
+    std::map<std::string, std::string> env;
+    std::vector<std::string> unset;
+    std::string port;
+    std::string want;
+  };
+  const Case cases[] = {
+      {{{"TND_SERVE_RANK_PORT", "66043"}}, {}, "8000",
+       "FATAL: TND_SERVE_RANK_PORT must be a port number from 1 to 65535 (got '66043')"},
+      {{{"TND_SERVE_RANK_PORT", "65535"}}, {}, "8000",
+       "FATAL: TND_SERVE_RANK_PORT=65535 leaves no room for 2 rank ports (65535 to 65536); the valid range is 1 "
+       "to 65534"},
+      {{{"TND_SERVE_MASTER_PORT", "0"}}, {}, "8000",
+       "FATAL: TND_SERVE_MASTER_PORT must be a port number from 1 to 65535 (got '0')"},
+      {{{"MASTER_PORT", "70000"}}, {"TND_SERVE_MASTER_PORT"}, "8000",
+       "FATAL: MASTER_PORT must be a port number from 1 to 65535 (got '70000')"},
+      {{}, {}, "65536", "FATAL: --port must be a port number from 1 to 65535 (got '65536')"},
+  };
+  for (const auto &c : cases) {
+    env_set_ = c.env;
+    env_unset_ = c.unset;
+    start({"--dry-run", "--layout", "replicas", "--group-size", "2", "--", "--model", "m", "--port", c.port}, "0,1");
+    EXPECT_EQ(wait_exit(30), kExitBadArgs) << c.want;
+    const std::string out = text("serve.out");
+    EXPECT_NE(out.find(c.want), std::string::npos) << c.want << "\n" << out;
+    EXPECT_EQ(out.find("positive integer"), std::string::npos) << out;
+    EXPECT_TRUE(launch_lines(out).procs.empty()) << out;
+  }
 }
 
 // The resolver half of replicas with --groups N is N copies, for a MoE and a dense model.
@@ -2493,6 +2954,56 @@ TEST(QixSettings, CacheDirDefaultIsXdgCacheHomeQix) {
   EXPECT_EQ(resolve_qix_settings({}, xdg.fn()).cache_dir, "/x/qix");
 }
 
+// --api-key / QIX_API_KEY (static_key_rules.h): taken off the argv, never printed, the flag wins.
+TEST(QixSettings, TheApiKeyLeavesTheArgvAndIsNeverPrinted) {
+  FakeEnv env{{{"QIX_API_KEY", "ENVSENTINEL"}, {"QIX_ARGS", "--api-key ARGSSENTINEL --max-num-seqs 4"}}};
+  const auto s = resolve_qix_settings({"--model", "m", "--api-key=FLAGSENTINEL"}, env.fn());
+  ASSERT_EQ(s.error, "");
+  EXPECT_EQ(s.api_key, "FLAGSENTINEL");
+  EXPECT_EQ(row(s, "api-key").source, "flag");
+  EXPECT_EQ(s.argv, (std::vector<std::string>{"--max-num-seqs", "4", "--model", "m"}));
+  for (const auto &line : qix_settings_lines(s, env.fn()))
+    EXPECT_EQ(line.find("SENTINEL"), std::string::npos) << line;
+  const auto a = resolve_qix_settings({"--model", "m"}, env.fn());
+  EXPECT_EQ(a.api_key, "ARGSSENTINEL");
+  EXPECT_EQ(row(a, "api-key").source, "env QIX_ARGS");
+  FakeEnv only{{{"QIX_API_KEY", "ENVSENTINEL"}}};
+  const auto e = resolve_qix_settings({}, only.fn());
+  EXPECT_EQ(e.api_key, "ENVSENTINEL");
+  EXPECT_EQ(row(e, "api-key").source, "env QIX_API_KEY");
+  EXPECT_EQ(row(e, "api-key").value, "set (value not printed)");
+  const auto none = resolve_qix_settings({}, FakeEnv{}.fn());
+  EXPECT_EQ(none.api_key, "");
+  EXPECT_EQ(row(none, "api-key").source, "default");
+  EXPECT_NE(resolve_qix_settings({"--api-key", ""}, FakeEnv{}.fn()).error.find("--api-key is empty"),
+            std::string::npos);
+  EXPECT_EQ(join_hiding_api_key({"--api-key", "K", "--x", "--api-key=K"}), "--api-key <set> --x --api-key=<set>");
+}
+
+// A shortened --api-key (argparse in tnd.serve would take `--api` as --api-key) is refused, so
+// a key never slips past the strippers onto a child's command line. A QIX_API_KEY that is set
+// but empty is refused too, rather than serving with every route open.
+TEST(QixSettings, AShortenedKeyFlagOrAnEmptyKeyVariableIsRefused) {
+  for (const std::vector<std::string> &argv :
+       {std::vector<std::string>{"--api", "SENTINEL"}, {"--api-ke=SENTINEL"}, {"--ap", "SENTINEL"}}) {
+    const auto s = resolve_qix_settings(argv, FakeEnv{}.fn());
+    EXPECT_NE(s.error.find("is short for --api-key"), std::string::npos) << argv[0];
+    EXPECT_EQ(s.error.find("SENTINEL"), std::string::npos) << "the value is never quoted";
+  }
+  FakeEnv args{{{"QIX_ARGS", "--api SENTINEL"}}};
+  EXPECT_NE(resolve_qix_settings({}, args.fn()).error.find("is short for --api-key"), std::string::npos);
+  // Not a prefix of --api-key, or too short to be read as one: left to tnd.serve.
+  EXPECT_EQ(resolve_qix_settings({"--a", "1", "--api-keys", "x", "--auto-config"}, FakeEnv{}.fn()).error, "");
+  for (const char *tls : {"--ssl-cert", "--ssl-key=k.pem", "--ssl-c"})
+    EXPECT_NE(resolve_qix_settings({tls, "x"}, FakeEnv{}.fn()).error.find("is short for --ssl-"),
+              std::string::npos)
+        << tls;
+  FakeEnv empty{{{"QIX_API_KEY", ""}}};
+  EXPECT_NE(resolve_qix_settings({}, empty.fn()).error.find("QIX_API_KEY is set but empty"),
+            std::string::npos);
+  EXPECT_EQ(resolve_qix_settings({"--api-key", "K"}, empty.fn()).error, "") << "the flag wins";
+}
+
 TEST(QixSettings, ArgsAreShellSplitAndComeBeforeTheCommandLine) {
   FakeEnv env{{{"QIX_ARGS", "--max-num-seqs 64 --served-model-name 'my model' --x \"a \\\"b\\\"\""}}};
   const auto s = resolve_qix_settings({"--model", "m", "--max-num-seqs", "8"}, env.fn());
@@ -2565,6 +3076,39 @@ exec sleep 60
   EXPECT_NE(out.find("settings: HF_TOKEN set (value not printed)"), std::string::npos) << out;
   EXPECT_EQ(out.find("hf_secret_test"), std::string::npos) << out;
   EXPECT_TRUE(fs::is_directory(dir_ / "cache"));
+}
+
+// --api-key: tnd-serve takes the flag off every child's command line and hands the key to
+// every rank and the router in QIX_API_KEY. No line tnd-serve prints holds it.
+TEST_F(ServeAutoBinary, TheApiKeyReachesEveryRankAndTheRouterOnlyThroughTheEnvironment) {
+  write_exec(dir_ / "rank.sh", R"(#!/bin/sh
+port=""; prev=""
+for a in "$@"; do [ "$prev" = "--port" ] && port="$a"; prev="$a"; done
+printf '%s\n' "$@" > "$FAKE_OUT/rank_$port.args"
+echo "key=$QIX_API_KEY" > "$FAKE_OUT/rank_$port.env"
+exec sleep 60
+)");
+  write_exec(dir_ / "router.sh", R"(#!/bin/sh
+echo "key=$QIX_API_KEY" > "$FAKE_OUT/router.key"
+printf '%s\n' "$@" > "$FAKE_OUT/router.args"
+exec sleep 60
+)");
+  start({"--layout", "replicas", "--group-size", "2", "--", "--model", "m", "--api-key", "SENTINELKEY"}, "0,1");
+  wait_files(3);
+  for (const char *port : {"18000", "18001"}) {
+    const auto args = lines(std::string("rank_") + port + ".args");
+    EXPECT_EQ(std::count(args.begin(), args.end(), "--api-key"), 0) << port;
+    EXPECT_EQ(std::count(args.begin(), args.end(), "SENTINELKEY"), 0) << port;
+    EXPECT_EQ(text(std::string("rank_") + port + ".env"), "key=SENTINELKEY\n") << port;
+  }
+  const auto router = lines("router.args");
+  EXPECT_EQ(std::count(router.begin(), router.end(), "SENTINELKEY"), 0);
+  for (int i = 0; i < 100 && !fs::exists(dir_ / "router.key"); ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  EXPECT_EQ(text("router.key"), "key=SENTINELKEY\n");
+  const std::string out = text("serve.out");
+  EXPECT_NE(out.find("settings: api-key = set (value not printed) (flag)"), std::string::npos) << out;
+  EXPECT_EQ(out.find("SENTINELKEY"), std::string::npos) << out;
 }
 
 // An operator's --tp 2 (audit AC-3): tnd-serve starts both ranks, rank 0 on the public port, every
@@ -2702,4 +3246,92 @@ TEST(ServeAutoSmallCards, EveryRowGetsItsLauncherVerdict) {
   }
   EXPECT_LE(findings, 1);  // Qwen3-14B on one RTX 5090. A new one is a decision: see the Python test.
   EXPECT_GE(refused, 10);  // 7B, 8B and 14B models on 12 and 16 GB; 14B on 24 GB
+}
+
+TEST(ServeAutoSmallCards, OversizedConfigDimensionsSaturateAndRefuseFit) {
+  const auto u64_max = std::numeric_limits<uint64_t>::max();
+  const GpuInfo h100 = assumed("h100x2").gpus[0];
+
+  const json huge_dense = {
+      {"model_type", "qwen2"},
+      {"architectures", {"Qwen2ForCausalLM"}},
+      {"num_hidden_layers", 10000000LL},
+      {"hidden_size", 10000000LL},
+      {"intermediate_size", 40000000LL},
+      {"vocab_size", 200000LL},
+      {"num_attention_heads", 3000000000LL},
+      {"head_dim", 1024LL},
+  };
+  const ModelFacts dense_facts = facts(huge_dense, "test/huge-dense");
+  EXPECT_GT(dense_facts.num_attention_heads, 0);
+  EXPECT_EQ(dense_facts.approx_weight_bytes, u64_max);
+  EXPECT_EQ(resident_weight_bytes(dense_facts), u64_max);
+  EXPECT_EQ(dense_facts.kv_bytes_per_token, u64_max);
+  const FitCheck dense_fit = check_fit(h100, dense_facts);
+  EXPECT_TRUE(dense_fit.known);
+  EXPECT_FALSE(dense_fit.fits);
+  EXPECT_EQ(dense_fit.need, u64_max);
+  const FitCheck dense_tp = check_tp_fit(h100, dense_facts, 2);
+  EXPECT_TRUE(dense_tp.known);
+  EXPECT_FALSE(dense_tp.fits);
+  EXPECT_GE(dense_tp.need, u64_max / 2);
+
+  const json huge_moe_hybrid = {
+      {"model_type", "qwen3_next"},
+      {"architectures", {"Qwen3NextForCausalLM"}},
+      {"num_hidden_layers", 10000000LL},
+      {"hidden_size", 10000000LL},
+      {"intermediate_size", 40000000LL},
+      {"moe_intermediate_size", 40000000LL},
+      {"num_local_experts", 3000000000LL},
+      {"vocab_size", 200000LL},
+      {"num_attention_heads", 64LL},
+      {"num_key_value_heads", 8LL},
+      {"head_dim", 128LL},
+      {"layer_types", {"linear_attention", "full_attention"}},
+      {"linear_num_key_heads", 1000000LL},
+      {"linear_num_value_heads", 1000000LL},
+      {"linear_key_head_dim", 10000000LL},
+      {"linear_value_head_dim", 1000000LL},
+      {"linear_conv_kernel_dim", 1000000LL},
+  };
+  const ModelFacts moe_facts = facts(huge_moe_hybrid, "test/huge-moe");
+  EXPECT_TRUE(moe_facts.n_routed_experts.has_value());
+  EXPECT_GT(*moe_facts.n_routed_experts, 0);
+  EXPECT_EQ(moe_facts.approx_weight_bytes, u64_max);
+  EXPECT_EQ(moe_facts.linear_state_bytes_per_request, u64_max);
+  const FitCheck moe_fit = check_fit(h100, moe_facts);
+  EXPECT_TRUE(moe_fit.known);
+  EXPECT_FALSE(moe_fit.fits);
+  EXPECT_EQ(moe_fit.need, u64_max);
+}
+
+TEST(ServeAutoV41, EightB300KeepsEp4DefaultAndSupportsOperatorEp8) {
+  const json v41_384 = {
+      {"model_type", "deepseek_v41"},
+      {"architectures", {"DeepseekV41ForCausalLM"}},
+      {"text_config", {{"n_routed_experts", 384}, {"compress_ratios", {0, 0, 2, 1}}}}};
+  const ModelFacts f = facts(v41_384, "deepseek-ai/DeepSeek-V4.1-Flash");
+  const NodeProbe b300x8 = assumed("b300x8");
+
+  // Default stays two EP4 groups until single-copy EP8 is measured on hardware.
+  const ServingPlan def = resolve_plan(profiles(), b300x8, f);
+  EXPECT_FALSE(def.refusal.has_value());
+  EXPECT_EQ(def.profile, "deepseek-v41-flash");
+  EXPECT_EQ(def.layout, "ep");
+  EXPECT_EQ(def.group_size, 4);
+  EXPECT_EQ(def.groups, 2);
+  ASSERT_TRUE(def.env.count("TND_V41_SERVE"));
+  EXPECT_EQ(def.env.at("TND_V41_SERVE"), "1");
+
+  // Operator opt-in: one EP8 group inherits TND_V41_SERVE=1 from the B300 EP rule.
+  const ServingPlan ep8 = resolve_operator_layout(profiles(), b300x8, f, "ep", 8, 1);
+  EXPECT_FALSE(ep8.refusal.has_value());
+  EXPECT_EQ(ep8.profile, "deepseek-v41-flash");
+  EXPECT_EQ(ep8.layout, "ep");
+  EXPECT_EQ(ep8.group_size, 8);
+  EXPECT_EQ(ep8.groups, 1);
+  EXPECT_EQ(ep8.gpus_used(), 8);
+  ASSERT_TRUE(ep8.env.count("TND_V41_SERVE"));
+  EXPECT_EQ(ep8.env.at("TND_V41_SERVE"), "1");
 }

@@ -122,16 +122,19 @@ it sees one (`openai_schema.cpp:201-211`). Use `structured_outputs` or `response
 
 A **tool format** is the text convention a model writes a tool call in. The server picks one at
 start from what the checkpoint declares, never from its name (`detect_tool_format`,
-`csrc/server/tool_calls.cpp:276-297`), and logs the choice.
+`csrc/server/tool_calls.cpp:398-425`), and logs the choice.
 
 | Format | Chosen when | A call looks like |
 |---|---|---|
 | Hermes | the chat template shows `<tool_call>` tags around a JSON body with the keys `name` and `arguments` | `<tool_call>{"name": ..., "arguments": {...}}</tool_call>` |
+| Qwen XML | the chat template shows `<tool_call>` tags around a `<function=...>` body, and no JSON body (Qwen3-Coder, Qwen3.5 and later). The value types come from the tool's `parameters` schema | `<tool_call><function=NAME><parameter=KEY>value</parameter></function></tool_call>` |
 | Harmony | the tokenizer is a Harmony tokenizer (gpt-oss) | a message on the `commentary` channel addressed to `functions.NAME` |
-| DeepSeek-V4 | the chat renderer is DeepSeek-V4's | a DSML `tool_calls` block |
-| none | anything else, including a template whose `<tool_call>` body is not JSON | no call is parsed |
+| DeepSeek-V4 | the chat renderer is DeepSeek-V4's, or the Jinja chat template shows the same block in the form the server parses: `<｜DSML｜tool_calls>`, a newline, `<｜DSML｜invoke name="`. The marker may come from a template variable such as `dsml_token` | a DSML `tool_calls` block |
+| none | anything else, including a template whose `<tool_call>` body is not JSON or whose DSML tags differ, for example `<｜DSML｜ invoke` with a space | no call is parsed |
 
-The Hermes rule is a text match on the template. It is not checked against a served checkpoint.
+The Hermes, Qwen XML and DSML rules are text matches on the template. The Qwen XML and Harmony formats
+were each checked with one served checkpoint, on the Mac engine (Qwen3.8-27B, gpt-oss-20b). The DSML rule was not. DeepSeek-V4.1's own chat template is untested: if its tags differ, a request with
+`tools` gets `400`.
 
 What the server reads (`parse_tools`, `csrc/server/openai_schema.cpp:315-382`):
 
@@ -153,7 +156,7 @@ What comes back:
   itself. A reply cut by the token limit keeps `"length"` (`csrc/server/http_server.cpp:1588-1589`,
   `:1702-1703`).
 
-A forced choice (`"required"` or a named function) is served on a Hermes-format model only. The
+A forced choice (`"required"` or a named function) is served on a Hermes-format or Qwen-XML-format model only. The
 server constrains the reply to a JSON schema built from `tools`
 (`csrc/server/http_server.cpp:1236-1249`). The schema replaces a `response_format` the same request
 sends. With a named function, `finish_reason` stays the engine's own reason. Harmony and
@@ -163,7 +166,7 @@ What is refused, all with `400` and `"type":"invalid_request_error"`:
 
 | Request | Why |
 |---|---|
-| Tools are active and the model's tool format is none | the server cannot parse a call from this model (`check_tool_request`, `csrc/server/tool_calls.cpp:299-320`). Omit `tools` or send `tool_choice: "none"`. |
+| Tools are active and the model's tool format is none | the server cannot parse a call from this model (`check_tool_request`, `csrc/server/tool_calls.cpp:427-449`). Omit `tools` or send `tool_choice: "none"`. |
 | A forced `tool_choice` on a Harmony model | the forced reply is bare JSON, and a Harmony reply must be channel markup |
 | A forced `tool_choice` on a DeepSeek-V4 model | the forced-choice grammar has not been run with this model's reply format, so the pair stays refused |
 | A forced `tool_choice` with `ignore_eos: true` | the tokens after the end of the call would not be constrained |
@@ -274,5 +277,60 @@ The queue cap and the drain on shutdown are described on [operations.md](operati
 - Several choices per request (`n` above 1).
 - Log probabilities in the response.
 - The legacy `functions` and `function_call` fields.
-- Tool calls for a model whose chat template declares none of the three formats above.
-- Authentication: every client that reaches the port is served ([trusted-network.md](trusted-network.md)).
+- Tool calls for a model whose chat template declares none of the formats above.
+- Per-user sign-in. The one check is a single static key: with `--api-key` (or `QIX_API_KEY`) set,
+  every route but `/health` needs `Authorization: Bearer <key>`, the header the OpenAI client
+  libraries send for their `api_key`. Without a key every client that reaches the port is served
+  ([trusted-network.md](trusted-network.md#the-api-key)). `--ssl-certfile` and `--ssl-keyfile` make
+  the port speak https ([trusted-network.md](trusted-network.md#tls)); client certificates are not
+  part of the open engine.
+
+## KV events for routers
+
+A KV-aware router (llm-d's precise prefix scorer, Dynamo's KV router) sends a request to the server copy that
+already caches its prompt prefix. It learns what a copy caches from KV events. qix publishes them in vLLM's
+format, with vLLM's flag:
+
+```bash
+qix-serve -- --model <model> \
+    --kv-events-config '{"enable_kv_cache_events": true, "publisher": "zmq", "endpoint": "tcp://*:5557", "topic": "kv@<pod-ip>@<model>"}'
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enable_kv_cache_events` | `false` | turn the publisher on |
+| `publisher` | `zmq` | `zmq` or `null` (off) |
+| `endpoint` | `tcp://127.0.0.1:5557` | the address the publisher binds. vLLM's default binds every interface; qix binds loopback unless you name another address |
+| `topic` | `kv@<model>` | the first frame of every message |
+| `hwm` | `100000` | messages kept for one subscriber that does not read |
+| `max_queue_bytes` | `67108864` | bytes kept for one subscriber that does not read (a qix key) |
+| `max_connections` | `16` | open connections to the publisher; one more is closed at once (a qix key) |
+
+Each message has three frames: the topic, an 8-byte big-endian sequence number that starts at 0, and a msgpack
+batch `[ts, events, data_parallel_rank]`. The third field is the copy's index on its host: 0 for the first or only
+copy, N for copy N (see "One port per copy" below). An event is `BlockStored` (block hashes, the parent hash, the
+blocks' token ids, the block size), `BlockRemoved` or `AllBlocksCleared`. A hash is the low 64 bits of qix's block
+hash. While no subscriber is connected, the publisher reads the records and sends nothing, as a ZeroMQ PUB socket
+drops a message nobody subscribes to.
+
+A request may name its session: the body field `session_id` (vLLM's field), or the header `x-session-id` when the
+body has none. Its `BlockStored` events then carry `session_id`. The id does not change caching: two sessions share
+cached blocks as before, and a block is announced once, by the request that stored it. An id longer than 256 bytes
+or one that is not valid UTF-8 is not carried. A `session_id` that is not a string is answered with 400.
+
+What to know before you turn it on:
+
+- **Events carry token ids.** Every subscriber reads the tokens of every announced block. The server refuses to
+  start with events on and an identity provider loaded. A request that carries a `cache_salt` is never announced.
+- **The socket has no authentication.** It is a separate TCP listener: no HTTP check, API key or proxy in front of
+  the HTTP port covers it. Keep it on loopback or on a network only the router reaches
+  ([trusted-network.md](trusted-network.md), "KV events socket").
+- **The router's block size must equal qix's.** Read it from `vllm:cache_config_info{block_size}` on `/metrics`
+  ([metrics.md](metrics.md)).
+- **One port per copy.** `qix-serve` gives every copy on a host the same `--kv-events-config`. Copy N binds the
+  endpoint's port + N (5557, 5558, ...), as vLLM does for a data-parallel rank; port 0 (any free port) stays 0. A
+  tensor-parallel group publishes from its first rank only. A router that reads one endpoint per pod sees copy 0
+  only. Expert-parallel groups are untested with events on.
+- A `replay_endpoint` is refused: there is no replay buffer. `ipc://` endpoints are refused.
+- llm-d's router has run against two qix copies, on one node and on Kubernetes. No Dynamo binary has subscribed.
+

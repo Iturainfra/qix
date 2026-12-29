@@ -1760,5 +1760,136 @@ TEST(KvEvictionSim, Rep4J120SupersededEndGroupsNoLongerTakeLiveEnds) {
     EXPECT_EQ(ends_on, 0u) << "with end groups no end plane is taken: the class holds live groups only";
 }
 
+// Zero-allocation fixed-stack DFS in ScoredHeap::count_below matches a linear
+// scan across a deep heap containing stale overwritten and erased entries.
+TEST(ScoredHeapTest, CountBelowMatchesReferenceOnDeepHeapWithStaleEntries) {
+    constexpr int32_t kN = 2048;
+    ScoredHeap h;
+    h.resize(kN);
+    std::vector<double> ref(kN, 0.0);
+    std::vector<bool> live(kN, false);
+    std::mt19937_64 rng(20261219);
+    std::uniform_real_distribution<double> dist(-100.0, 100.0);
+    for (int32_t i = 0; i < kN; ++i) {
+        const double k = dist(rng);
+        h.push(i, k, i % 17);
+        ref[i] = k;
+        live[i] = true;
+    }
+    // Overwrite and remove entries to populate stale heap nodes and deepen tree.
+    for (int step = 0; step < 3000; ++step) {
+        const int32_t id = static_cast<int32_t>(rng() % kN);
+        if (step % 3 == 0 && live[id]) {
+            h.remove(id);
+            live[id] = false;
+        } else {
+            const double k = dist(rng);
+            h.push(id, k, step % 19);
+            ref[id] = k;
+            live[id] = true;
+        }
+    }
+    for (double thresh : {-101.0, -50.0, -10.0, 0.0, 10.0, 50.0, 101.0}) {
+        int32_t expected = 0;
+        for (int32_t i = 0; i < kN; ++i)
+            if (live[i] && ref[i] < thresh) ++expected;
+        EXPECT_EQ(h.count_below(thresh), expected) << "threshold " << thresh;
+    }
+}
+
+// The LRFU clock (now_half_lives()) advances by 1/H_t on each tick(), and a
+// change of H_t rebases it, so changing H_t online preserves the relative
+// eviction order of all cached blocks in O(1) without rebuilding the heap.
+TEST(KvEvictionReplay, CumulativePhasePreservesOrderAcrossHalfLifeChanges) {
+    BlockManager bm(8, kBs, 4, true);
+    bm.set_eviction_depth(false);
+    bm.set_eviction_half_life(64.0);
+    bm.set_eviction_policy(EvictionPolicy::LRFU);
+    const Chain a = make_chain(101, 1);
+    const Chain b = make_chain(102, 1);
+    const Chain c = make_chain(103, 1);
+
+    run_turn(bm, 0, a, 1);
+    for (int i = 0; i < 32; ++i) bm.tick();  // +0.5 half-lives
+    EXPECT_NEAR(bm.now_half_lives(), 0.5, 1e-12);
+
+    bm.set_eviction_half_life(256.0);
+    run_turn(bm, 1, b, 1);
+    for (int i = 0; i < 128; ++i) bm.tick();  // +0.5 half-lives -> 1.0
+    EXPECT_NEAR(bm.now_half_lives(), 1.0, 1e-12);
+
+    bm.set_eviction_half_life(16.0);
+    run_turn(bm, 2, c, 1);
+    for (int i = 0; i < 8; ++i) bm.tick();  // +0.5 half-lives -> 1.5
+    EXPECT_NEAR(bm.now_half_lives(), 1.5, 1e-12);
+
+    int32_t ba = -1, bb = -1, bc = -1;
+    ASSERT_EQ(bm.find_longest_cache_hit(a.lo.data(), a.hi.data(), 1, &ba), 1);
+    ASSERT_EQ(bm.find_longest_cache_hit(b.lo.data(), b.hi.data(), 1, &bb), 1);
+    ASSERT_EQ(bm.find_longest_cache_hit(c.lo.data(), c.hi.data(), 1, &bc), 1);
+    EXPECT_NEAR(bm.block_log2_crf(ba), 0.0, 1e-12);
+    EXPECT_NEAR(bm.block_log2_crf(bb), 0.5, 1e-12);
+    EXPECT_NEAR(bm.block_log2_crf(bc), 1.0, 1e-12);
+    EXPECT_LT(bm.block_eviction_key(ba), bm.block_eviction_key(bb));
+    EXPECT_LT(bm.block_eviction_key(bb), bm.block_eviction_key(bc));
+
+    // Evicting 6 blocks takes the 5 uncached blocks plus lowest-key block a.
+    std::vector<int32_t> fresh(6);
+    ASSERT_TRUE(bm.allocate_slots(3, 0, 6 * kBs, nullptr, nullptr, 0, fresh.data()).success);
+    EXPECT_EQ(bm.find_longest_cache_hit(a.lo.data(), a.hi.data(), 1), 0);
+    EXPECT_EQ(bm.find_longest_cache_hit(b.lo.data(), b.hi.data(), 1), 1);
+    EXPECT_EQ(bm.find_longest_cache_hit(c.lo.data(), c.hi.data(), 1), 1);
+}
+
+// Adaptive half-life derives H_t online from KvDemand (targeting <= 0.35 *
+// gap_mean), scales down toward the LRU floor when return_share drops, and
+// yields to explicit set_eviction_half_life().
+TEST(KvEvictionReplay, AdaptiveHalfLifeTracksDemandAndRespectsPinning) {
+    BlockManager bm(32, kBs, 8, true);
+    bm.set_eviction_policy(EvictionPolicy::LRFU);
+    // Adaptive is opt-in: no GPU run has measured it (see the default test below).
+    EXPECT_FALSE(bm.eviction_adaptive_half_life());
+    bm.set_eviction_adaptive_half_life(true);
+    EXPECT_TRUE(bm.eviction_adaptive_half_life());
+
+    // Cold start (gaps < kAdaptiveMinGaps) holds at kAdaptiveColdHalfLife.
+    bm.update_adaptive_half_life(1000.0, 2, 1.0);
+    EXPECT_DOUBLE_EQ(bm.eviction_half_life(), BlockManager::kAdaptiveColdHalfLife);
+
+    // Steady multi-turn traffic (gap_mean = 800, return_share = 0.8) snaps to 0.35 * 800 = 280.
+    bm.update_adaptive_half_life(800.0, BlockManager::kAdaptiveMinGaps, 0.8);
+    EXPECT_NEAR(bm.eviction_half_life(), 280.0, 1e-9);
+    EXPECT_LE(bm.eviction_half_life(), 0.35 * 800.0 + 1e-9);
+
+    // Low return_share (mostly one-shot / abandoned traffic) pulls H_t down toward the LRU floor.
+    for (int i = 0; i < 32; ++i)
+        bm.update_adaptive_half_life(800.0, BlockManager::kAdaptiveMinGaps + i, 0.01);
+    EXPECT_LE(bm.eviction_half_life(), 20.0);
+    EXPECT_GE(bm.eviction_half_life(), BlockManager::kAdaptiveMinHalfLife);
+
+    // Pinning via set_eviction_half_life disables adaptation until re-enabled.
+    bm.set_eviction_half_life(4096.0);
+    EXPECT_FALSE(bm.eviction_adaptive_half_life());
+    bm.update_adaptive_half_life(400.0, 100, 1.0);
+    EXPECT_DOUBLE_EQ(bm.eviction_half_life(), 4096.0);
+
+    bm.set_eviction_adaptive_half_life(true);
+    EXPECT_TRUE(bm.eviction_adaptive_half_life());
+    bm.update_adaptive_half_life(400.0, 100, 1.0);
+    EXPECT_NEAR(bm.eviction_half_life(), 140.0, 1e-9);
+}
+
+// With nothing set, LRFU keeps the fixed half-life of 4096 steps: develop's
+// behaviour. Adaptive half-life has only CPU-replay evidence and stays opt-in.
+TEST(KvEvictionReplay, DefaultHalfLifeIsFixed4096NotAdaptive) {
+    BlockManager bm(32, kBs, 8, true);
+    bm.set_eviction_policy(EvictionPolicy::LRFU);
+    EXPECT_FALSE(bm.eviction_adaptive_half_life());
+    EXPECT_DOUBLE_EQ(bm.eviction_half_life(), 4096.0);
+    // Demand updates leave a fixed half-life alone.
+    bm.update_adaptive_half_life(800.0, BlockManager::kAdaptiveMinGaps + 10, 0.8);
+    EXPECT_DOUBLE_EQ(bm.eviction_half_life(), 4096.0);
+}
+
 }  // namespace
 }  // namespace tnd

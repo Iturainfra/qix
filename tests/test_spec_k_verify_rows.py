@@ -403,6 +403,91 @@ class VerifyGraphUniformKGateTest(unittest.TestCase):
         fake_vg.run.assert_not_called()
         warn_mock.assert_not_called()
 
+    def test_k_mismatch_replays_a_bucketed_verify_graph(self):
+        # VerifyCUDAGraphRunner keys its graphs by (B, K) (#1311), so a step at a K
+        # other than the first one replays its own bucket instead of running eager.
+        import tnd.model_runner as mr
+
+        ppa_flat = np.arange(10, 16, dtype=np.int32)
+        fake_vg = types.SimpleNamespace(K=4, supports_bucketed_k=True,
+                                        run=mock.Mock(return_value=ppa_flat))
+        r = self._stub_runner_for_verify_graph(fake_vg)
+        batch = self._pure_verify_batch([2, 2])  # uniform _vg_k=2 != first K=4
+        with mock.patch.object(mr.logger, "warning") as warn_mock:
+            out = r._forward_impl(batch, sampling_params=self._greedy_sp(), output_token_ids=None)
+        fake_vg.run.assert_called_once()
+        warn_mock.assert_not_called()
+        self.assertEqual([list(x) for x in out["per_position_argmax"]], [[10, 11, 12], [13, 14, 15]])
+
+    def test_a_new_verify_key_is_recorded_only_with_room_and_its_bytes_reach_the_kv_budget(self):
+        # review: every (B, K) key holds its own buffers, so a new key is priced
+        # against the room a recording may take; a refused key verifies eagerly and stays
+        # refused, a recorded key replays, and a recording's measured bytes reach the grower.
+        import tnd.model_runner as mr
+
+        recorded = set()
+        ppa_flat = np.arange(10, 16, dtype=np.int32)
+
+        def run(**kw):
+            recorded.add((kw["num_verify"], 2))
+            return ppa_flat
+
+        fake_vg = types.SimpleNamespace(
+            K=4, supports_bucketed_k=True, max_blocks_per_seq=4,
+            has_bucket=lambda b, k: (b, k) in recorded, run=mock.Mock(side_effect=run))
+        fake_vg.captured_buckets = recorded
+        r = self._stub_runner_for_verify_graph(fake_vg)
+        r._kv_grower = types.SimpleNamespace(note_capture=mock.Mock())
+        need = mr.verify_graph_key_bytes(2, 2, 4)
+        self.assertEqual(need, 2 * 4 * 16 + 6 * 28 + 3 * 37)
+        batch = self._pure_verify_batch([2, 2])
+
+        r._graph_room_bytes = lambda: need - 1
+        with mock.patch.object(mr.logger, "warning") as warn_mock:
+            for _ in range(2):
+                with self.assertRaises(_ReachedEagerVerify):
+                    r._forward_impl(batch, sampling_params=self._greedy_sp(), output_token_ids=None)
+        fake_vg.run.assert_not_called()
+        self.assertEqual(warn_mock.call_count, 1)
+        self.assertIn("no room to record (B=2, K=2)", warn_mock.call_args[0][0] % warn_mock.call_args[0][1:])
+
+        r._verify_graph_refused = set()
+        r._graph_room_bytes = lambda: need
+        with mock.patch.object(mr, "_device_free_bytes", side_effect=[10_000, 9_000]):
+            out = r._forward_impl(batch, sampling_params=self._greedy_sp(), output_token_ids=None)
+        r._kv_grower.note_capture.assert_called_once_with(1_000)
+        self.assertEqual(r._verify_graph_bytes, 1_000)
+        self.assertEqual([list(x) for x in out["per_position_argmax"]], [[10, 11, 12], [13, 14, 15]])
+
+        r._graph_room_bytes = mock.Mock(side_effect=AssertionError("a recorded key is not priced"))
+        r._forward_impl(batch, sampling_params=self._greedy_sp(), output_token_ids=None)
+        self.assertEqual(fake_vg.run.call_count, 2)
+        r._kv_grower.note_capture.assert_called_once()
+        # Scale: 256 rows at K=4 with 8,192 blocks a row hold about 32 MiB of buffers per key.
+        self.assertEqual(mr.verify_graph_key_bytes(256, 4, 8192), 33_599_781)
+
+    def test_a_failed_recording_is_refused_and_not_tried_again(self):
+        # PR #1390 review: a verify graph that fails to record was retried on every later
+        # step. The key is refused after the first failure, so the next steps verify eagerly.
+        import tnd.model_runner as mr
+
+        fake_vg = types.SimpleNamespace(
+            K=4, supports_bucketed_k=True, max_blocks_per_seq=4,
+            has_bucket=lambda b, k: False,
+            run=mock.Mock(side_effect=RuntimeError("capture failed")))
+        fake_vg.captured_buckets = ()
+        r = self._stub_runner_for_verify_graph(fake_vg)
+        r._graph_room_bytes = lambda: 1 << 30
+        batch = self._pure_verify_batch([2, 2])
+        with mock.patch.object(mr.logger, "warning") as warn_mock:
+            for _ in range(3):
+                with self.assertRaises(_ReachedEagerVerify):
+                    r._forward_impl(batch, sampling_params=self._greedy_sp(), output_token_ids=None)
+        fake_vg.run.assert_called_once()
+        self.assertEqual(r._verify_graph_refused, {(2, 2)})
+        self.assertEqual(warn_mock.call_count, 1)
+        self.assertIn("failed to record (B=2, K=2)", warn_mock.call_args[0][0] % warn_mock.call_args[0][1:])
+
     def test_unequal_qsl_cleanly_skips_verify_graph_without_warning_or_error(self):
         import tnd.model_runner as mr
 

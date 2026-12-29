@@ -1,7 +1,9 @@
 """Token sampling from logits."""
 
+import functools
 import logging
 import os
+import types
 
 import numpy as np
 import torch
@@ -253,6 +255,14 @@ class RowSampling:
         self.min_p = min_p
         self.all_greedy = all_greedy
 
+    def rows_slice(self, start: int, stop: int) -> "RowSampling":
+        """Rows ``start:stop`` (views, no copy), for a step sampled in row chunks
+        (`Sampler.chunk_rows`). ``all_greedy`` carries over: it holds for every part of an
+        all-greedy step, and a greedy row of a mixed step takes its argmax per row."""
+        return RowSampling(self.temperature[start:stop], self.top_p[start:stop],
+                           self.top_k[start:stop], self.min_p[start:stop],
+                           all_greedy=self.all_greedy)
+
     @classmethod
     def from_host(cls, rows: dict, n: int, device) -> "RowSampling":
         """Build from the host arrays ``row_sampling_inputs`` returns."""
@@ -343,12 +353,88 @@ def sample_rows_tokens(
     return torch.where(temperature == 0, logits_fp32.argmax(dim=-1), drawn)
 
 
-class Sampler:
-    """Stateless token sampler."""
+def _rows_part(t, start: int, stop: int):
+    """Rows ``start:stop`` of a per-row tensor or list, or None for None."""
+    return None if t is None else t[start:stop]
 
-    @staticmethod
+
+def _penalty_part(penalty, start: int, stop: int):
+    """``penalty`` (`Sampler.sample`'s ``(state, step)``) for rows ``start:stop`` of the
+    step, or None when no row there is penalised and the step carries no grammar mask:
+    the draw then reads the same values without the penalised copy."""
+    if penalty is None:
+        return None
+    step = penalty[1].rows_slice(start, stop)
+    if step.grammar_mask is None and int(step.slots.shape[0]) == 0:
+        return None
+    return penalty[0], step
+
+
+class _SamplerEntry:
+    """A `Sampler` entry point (`sample`, `sample_rows`, `compute_logprobs`) that runs with
+    the row-chunk settings of the object it is called on.
+
+    ``runner.sampler.sample(...)`` uses that sampler's own `chunk_rows` and
+    `penalised_step_kept`, so two model runners in one process (a target and its draft, two
+    `tnd.LLM` objects) each keep what their own start-up measured. ``Sampler.sample(...)``
+    on the class (tests, tools, and the row-chunk parts themselves) runs on
+    `Sampler.UNCHUNKED`, which draws every row at once. The binding costs what any method
+    call costs: one bound-method object."""
+
+    def __init__(self, fn):
+        self._fn = fn
+        functools.update_wrapper(self, fn)
+
+    def __get__(self, inst, owner=None):
+        return types.MethodType(self._fn, owner.UNCHUNKED if inst is None else inst)
+
+
+class Sampler:
+    """Token sampler. Holds no state between steps: only the two row-chunk settings start-up
+    measured for its runner (`chunk_rows`, `penalised_step_kept`)."""
+
+    def __init__(self, chunk_rows: int = 0, penalised_step_kept: bool = False):
+        self.chunk_rows = int(chunk_rows)
+        self.penalised_step_kept = bool(penalised_step_kept)
+
+    @property
+    def penalty_chunk_rows(self) -> int:
+        """Rows `PenaltyState.apply` penalises at once when a caller outside the sampler
+        hands it a whole step (the repick after a decode graph, a grammar row's pick): 0
+        (every row at once) when start-up kept the penalised step's peak, else
+        `chunk_rows`."""
+        return 0 if self.penalised_step_kept else self.chunk_rows
+
+    #: The most rows one filtered draw takes at once; 0 = every row at once (the default,
+    #: and every step whose rows fit). A draw that filters (top-k, top-p or min-p, and every
+    #: per-row draw) sorts ``[rows, vocab]`` and holds several times the buffers of a draw
+    #: that does not; start-up measured and kept free the memory of the unfiltered draw at
+    #: the row cap only. The model runner measures the filtered draw at start and sets this
+    #: to the rows that fit that memory (`GenerationModelRunner._measure_sampler`,
+    #: `memory_probe.sampler_chunk_rows`). A step with more rows is then drawn in
+    #: row chunks: rows are independent, so each row's distribution is the same, and a
+    #: seeded row draws the same token. The sampler's peak no longer grows with the step's
+    #: rows; the price is one pass of the same kernels per chunk.
+    #:
+    #: The same bound holds for the rest of the sampling step, whose buffers are also
+    #: ``[rows, vocab]``: a step with penalties or a grammar mask (the fp32 copy, the
+    #: NaN guard, `PenaltyState.apply`, the temperature divide and the draw all run per
+    #: chunk, so no all-row fp32 copy exists), and `compute_logprobs`.
+    #:
+    #: One value per `Sampler` object, set by its runner's start-up (`__init__`).
+    chunk_rows: int
+
+    #: True when start-up measured a penalised step at the row cap and kept its peak free
+    #: (the server's default penalties, `GenerationModelRunner._measure_sampler`,
+    #:). A penalised step whose draw does not filter then runs whole, as it did
+    #: before `chunk_rows`. False (a server whose penalties only come per request): nothing
+    #: was kept for that step, and it goes in row chunks like a filtered draw.
+    penalised_step_kept: bool
+
+    @_SamplerEntry
     @torch.inference_mode()
     def sample(
+        self,
         logits: torch.Tensor,
         params: SamplingParams,
         output_token_ids: list[list[int]] | None = None,
@@ -387,6 +473,28 @@ class Sampler:
             token_ids: [batch] sampled token IDs.
             finished: [batch] bool tensor (True if stop token sampled).
         """
+        # Row chunks (`chunk_rows`): a step with more rows than start-up kept memory for
+        # is sampled in parts, the whole chain per part: the fp32 cast, the NaN guard, the
+        # penalties, the grammar mask, the temperature and the draw. Three kinds of step
+        # hold more than the default draw: a draw that filters, a step with host-history
+        # penalties, and a step with served penalties whose peak start-up did not keep.
+        chunk = self.chunk_rows
+        if chunk > 0 and logits.size(0) > chunk:
+            host_pen = params.penalties_active and output_token_ids is not None
+            filtered = params.temperature != 0 and (
+                params.top_k > 0 or params.top_p < 1.0 or params.min_p > 0.0)
+            if filtered or host_pen or (
+                    penalty is not None and not self.penalised_step_kept):
+                parts = [Sampler.sample(logits[a:a + chunk], params,
+                                        _rows_part(output_token_ids, a, a + chunk),
+                                        seeds=_rows_part(seeds, a, a + chunk),
+                                        positions=_rows_part(positions, a, a + chunk),
+                                        seed_mask=_rows_part(seed_mask, a, a + chunk),
+                                        penalty=_penalty_part(penalty, a, a + chunk))
+                         for a in range(0, logits.size(0), chunk)]
+                return (torch.cat([t for t, _ in parts]),
+                        torch.cat([f for _, f in parts]))
+
         # Dtype policy
         # ------------
         # Greedy (T=0) is dtype-safe: argmax only compares values and is
@@ -478,54 +586,7 @@ class Sampler:
             # Greedy: torch.argmax's result, split over many CTAs on a GPU (`argmax_rows`)
             token_ids = argmax_rows(logits)
         else:
-            probs = F.softmax(logits, dim=-1)
-
-            # Top-k filtering
-            if params.top_k > 0:
-                topk_vals, _ = torch.topk(probs, min(params.top_k, probs.shape[-1]))
-                threshold = topk_vals[:, -1].unsqueeze(-1)
-                probs = probs.masked_fill(probs < threshold, 0.0)
-
-            # Top-p (nucleus) filtering
-            if params.top_p < 1.0:
-                sorted_probs, sorted_idx = torch.sort(probs, descending=True)
-                cumsum = torch.cumsum(sorted_probs, dim=-1)
-                mask = cumsum - sorted_probs > params.top_p
-                sorted_probs[mask] = 0.0
-                probs.scatter_(1, sorted_idx, sorted_probs)
-
-            # Min-p (relative) filtering (A2): keep tokens with
-            # prob >= peak * min_p, measured against the post top-k/top-p
-            # peak. Scalar min_p — the cohort batcher guarantees one value
-            # per call. Argmax-invariant, so greedy (above) is untouched.
-            # The row peak always survives (peak >= peak*min_p for min_p<=1),
-            # so the renormalize below can never divide by zero.
-            if params.min_p > 0.0:
-                threshold = probs.amax(dim=-1, keepdim=True) * params.min_p
-                probs = probs.masked_fill(probs < threshold, 0.0)
-
-            # Re-normalize and sample
-            probs = probs / probs.sum(dim=-1, keepdim=True)
-            if seeds is not None and positions is not None:
-                # Reproducible Gumbel-argmax on the filtered log-probs (B2).
-                # Filtered tokens are log(0) = -inf and can never win.
-                token_ids = _gumbel_argmax_seeded(
-                    torch.log(probs), seeds, positions
-                )
-                if seed_mask is not None:
-                    # A MIXED batch: some rows asked for a seed and some did
-                    # not. Seeding an unseeded row is not a harmless extra
-                    # guarantee -- _murmur_hash32 takes no row identifier, so
-                    # every unseeded row handed the same stand-in seed draws a
-                    # byte-identical Gumbel vector, and independent requests
-                    # stop being independent. Those rows must come from the
-                    # unseeded generator, so both are drawn and selected per
-                    # row. Only mixed batches pay for the second draw; a
-                    # fully-seeded batch reaches here with seed_mask None.
-                    unseeded = torch.multinomial(probs, num_samples=1).squeeze(-1)
-                    token_ids = torch.where(seed_mask, token_ids, unseeded)
-            else:
-                token_ids = torch.multinomial(probs, num_samples=1).squeeze(-1)
+            token_ids = Sampler._draw(logits, params, seeds, positions, seed_mask)
 
         if penalty is not None:
             penalty[0].update(penalty[1], token_ids)
@@ -539,8 +600,64 @@ class Sampler:
         return token_ids, finished
 
     @staticmethod
+    def _draw(logits, params, seeds, positions, seed_mask) -> torch.Tensor:
+        """One token per row from temperature-scaled fp32 ``logits``: softmax, the
+        filters ``params`` asks for, renormalise, draw. `sample` calls it on every row
+        of the step or of one row chunk (`chunk_rows`)."""
+        probs = F.softmax(logits, dim=-1)
+
+        # Top-k filtering
+        if params.top_k > 0:
+            topk_vals, _ = torch.topk(probs, min(params.top_k, probs.shape[-1]))
+            threshold = topk_vals[:, -1].unsqueeze(-1)
+            probs = probs.masked_fill(probs < threshold, 0.0)
+
+        # Top-p (nucleus) filtering
+        if params.top_p < 1.0:
+            sorted_probs, sorted_idx = torch.sort(probs, descending=True)
+            cumsum = torch.cumsum(sorted_probs, dim=-1)
+            mask = cumsum - sorted_probs > params.top_p
+            sorted_probs[mask] = 0.0
+            probs.scatter_(1, sorted_idx, sorted_probs)
+
+        # Min-p (relative) filtering (A2): keep tokens with
+        # prob >= peak * min_p, measured against the post top-k/top-p
+        # peak. Scalar min_p — the cohort batcher guarantees one value
+        # per call. Argmax-invariant, so greedy (above) is untouched.
+        # The row peak always survives (peak >= peak*min_p for min_p<=1),
+        # so the renormalize below can never divide by zero.
+        if params.min_p > 0.0:
+            threshold = probs.amax(dim=-1, keepdim=True) * params.min_p
+            probs = probs.masked_fill(probs < threshold, 0.0)
+
+        # Re-normalize and sample
+        probs = probs / probs.sum(dim=-1, keepdim=True)
+        if seeds is not None and positions is not None:
+            # Reproducible Gumbel-argmax on the filtered log-probs (B2).
+            # Filtered tokens are log(0) = -inf and can never win.
+            token_ids = _gumbel_argmax_seeded(
+                torch.log(probs), seeds, positions
+            )
+            if seed_mask is not None:
+                # A MIXED batch: some rows asked for a seed and some did
+                # not. Seeding an unseeded row is not a harmless extra
+                # guarantee -- _murmur_hash32 takes no row identifier, so
+                # every unseeded row handed the same stand-in seed draws a
+                # byte-identical Gumbel vector, and independent requests
+                # stop being independent. Those rows must come from the
+                # unseeded generator, so both are drawn and selected per
+                # row. Only mixed batches pay for the second draw; a
+                # fully-seeded batch reaches here with seed_mask None.
+                unseeded = torch.multinomial(probs, num_samples=1).squeeze(-1)
+                token_ids = torch.where(seed_mask, token_ids, unseeded)
+        else:
+            token_ids = torch.multinomial(probs, num_samples=1).squeeze(-1)
+        return token_ids
+
+    @_SamplerEntry
     @torch.inference_mode()
     def sample_rows(
+        self,
         logits: torch.Tensor,
         rows: RowSampling,
         output_token_ids: list[list[int]] | None = None,
@@ -567,29 +684,26 @@ class Sampler:
                 "per-row sampling with penalty history: the serve path never "
                 "sends output_token_ids; a caller that does must use the "
                 "scalar Sampler.sample path")
+        # Row chunks, as in `sample`: the per-row draw always sorts, and a penalised step
+        # holds an fp32 copy of every row unless start-up kept its peak.
+        chunk = self.chunk_rows
+        if chunk > 0 and logits.size(0) > chunk and (
+                not rows.all_greedy
+                or (penalty is not None and not self.penalised_step_kept)):
+            parts = [Sampler.sample_rows(logits[a:a + chunk], rows.rows_slice(a, a + chunk),
+                                         None,
+                                         seeds=_rows_part(seeds, a, a + chunk),
+                                         positions=_rows_part(positions, a, a + chunk),
+                                         seed_mask=_rows_part(seed_mask, a, a + chunk),
+                                         penalty=_penalty_part(penalty, a, a + chunk))
+                     for a in range(0, logits.size(0), chunk)]
+            return (torch.cat([t for t, _ in parts]), torch.cat([f for _, f in parts]))
         if penalty is not None:
             logits = penalty[0].apply(logits, penalty[1])
         if rows.all_greedy:
             token_ids = argmax_rows(logits)
         else:
-            logits_fp32 = torch.nan_to_num(
-                logits.float(), nan=0.0, posinf=1e4, neginf=-1e4)
-            if seeds is not None and positions is not None:
-                probs = row_filtered_probs(
-                    logits_fp32, rows.temperature, rows.top_p, rows.top_k,
-                    rows.min_p)
-                drawn = _gumbel_argmax_seeded(torch.log(probs), seeds, positions)
-                if seed_mask is not None:
-                    # Unseeded rows of a mixed batch keep their own noise
-                    # stream; see the same branch in ``sample``.
-                    unseeded = torch.multinomial(probs, num_samples=1).squeeze(-1)
-                    drawn = torch.where(seed_mask, drawn, unseeded)
-                token_ids = torch.where(
-                    rows.temperature == 0, logits_fp32.argmax(dim=-1), drawn)
-            else:
-                token_ids = sample_rows_tokens(
-                    logits_fp32, rows.temperature, rows.top_p, rows.top_k,
-                    rows.min_p)
+            token_ids = Sampler._draw_rows(logits, rows, seeds, positions, seed_mask)
         if penalty is not None:
             penalty[0].update(penalty[1], token_ids)
         finished = torch.zeros(
@@ -597,8 +711,32 @@ class Sampler:
         return token_ids, finished
 
     @staticmethod
+    def _draw_rows(logits, rows: RowSampling, seeds, positions, seed_mask) -> torch.Tensor:
+        """One token per row, each with its own settings, from ``logits`` in any float
+        dtype. `sample_rows` calls it on every row of the step or of one row chunk
+        (`chunk_rows`)."""
+        logits_fp32 = torch.nan_to_num(
+            logits.float(), nan=0.0, posinf=1e4, neginf=-1e4)
+        if seeds is not None and positions is not None:
+            probs = row_filtered_probs(
+                logits_fp32, rows.temperature, rows.top_p, rows.top_k,
+                rows.min_p)
+            drawn = _gumbel_argmax_seeded(torch.log(probs), seeds, positions)
+            if seed_mask is not None:
+                # Unseeded rows of a mixed batch keep their own noise
+                # stream; see the same branch in ``sample``.
+                unseeded = torch.multinomial(probs, num_samples=1).squeeze(-1)
+                drawn = torch.where(seed_mask, drawn, unseeded)
+            return torch.where(
+                rows.temperature == 0, logits_fp32.argmax(dim=-1), drawn)
+        return sample_rows_tokens(
+            logits_fp32, rows.temperature, rows.top_p, rows.top_k,
+            rows.min_p)
+
+    @_SamplerEntry
     @torch.inference_mode()
     def compute_logprobs(
+        self,
         raw_logits: torch.Tensor,
         sampled_ids: torch.Tensor,
         k: int | None,
@@ -631,6 +769,16 @@ class Sampler:
             ranks:  [B] int32 — 1-indexed rank of the sampled token
                     (rank==1 means it was the argmax).
         """
+        # Row chunks (`chunk_rows`): the fp32 log-softmax and the rank compare
+        # are [rows, vocab] each, so a step with more rows than the sampler takes at once
+        # is read in the same parts. Rows are independent: the values are the same.
+        chunk = self.chunk_rows
+        if chunk > 0 and raw_logits.size(0) > chunk:
+            ids_all = sampled_ids.view(-1)
+            parts = [Sampler.compute_logprobs(raw_logits[a:a + chunk], ids_all[a:a + chunk], k)
+                     for a in range(0, raw_logits.size(0), chunk)]
+            return (torch.cat([p[0] for p in parts]), torch.cat([p[1] for p in parts]),
+                    torch.cat([p[2] for p in parts]))
         logprobs = raw_logits.log_softmax(dim=-1, dtype=torch.float32)
         sampled = sampled_ids.view(-1, 1).long()
         sampled_lp = logprobs.gather(-1, sampled)                  # [B,1]
@@ -644,6 +792,11 @@ class Sampler:
             ids = sampled.int()
             lps = sampled_lp
         return ids, lps, ranks
+
+
+#: The sampler a class-level call (``Sampler.sample(...)``) runs on: no row chunks, every row
+#: drawn at once. A model runner's own `Sampler` carries what its start-up measured.
+Sampler.UNCHUNKED = Sampler()
 
 
 class TokenHistory(list):
@@ -836,6 +989,30 @@ class PenaltyStep(NamedTuple):
     use_freq: bool
     use_pres: bool
     grammar_mask: torch.Tensor | None = None
+    #: ``rows`` on the host (ascending), so `rows_slice` needs no device read. None when
+    #: ``rows`` is None, or for a step built without it.
+    host_rows: np.ndarray | None = None
+
+    def rows_slice(self, start: int, stop: int) -> "PenaltyStep":
+        """The step for batch rows ``start:stop`` (views where possible), for a step
+        sampled in row chunks (`Sampler.chunk_rows`): its penalised rows there, renumbered
+        from ``start``, and its grammar mask rows. The ``use_*`` flags stay the whole
+        step's: a penalty no row of the part uses is then a no-op on it."""
+        mask = None if self.grammar_mask is None else self.grammar_mask[start:stop]
+        if self.rows is None:
+            part = slice(start, stop)
+            rows, host = None, None
+        elif self.host_rows is not None:
+            i, j = (int(x) for x in np.searchsorted(self.host_rows, (start, stop)))
+            part = slice(i, j)
+            rows, host = self.rows[part] - start, self.host_rows[part] - start
+        else:
+            # Built without the host copy: read the device rows (one synchronisation).
+            part = ((self.rows >= start) & (self.rows < stop)).nonzero().view(-1)
+            rows, host = self.rows[part] - start, None
+        return self._replace(rows=rows, slots=self.slots[part], rep=self.rep[part],
+                             freq=self.freq[part], pres=self.pres[part],
+                             grammar_mask=mask, host_rows=host)
 
 
 def _to_device(arr: np.ndarray, device) -> torch.Tensor:
@@ -884,6 +1061,7 @@ def penalty_step(batch, num_reqs: int, device) -> PenaltyStep | None:
         use_rep=bool((rep != 1.0).any()),
         use_freq=bool((freq != 0.0).any()),
         use_pres=bool((pres != 0.0).any()),
+        host_rows=None if every else sel.astype(np.int64),
     )
 
 
@@ -964,7 +1142,8 @@ class PenaltyState:
         if p_key.size:
             self.prompt_seen.view(-1).index_fill_(0, p_t, True)
 
-    def apply(self, logits: torch.Tensor, step: PenaltyStep) -> torch.Tensor:
+    def apply(self, logits: torch.Tensor, step: PenaltyStep,
+              chunk_rows: int = 0) -> torch.Tensor:
         """``logits`` (``[B, vocab]``, any float dtype) with the step's penalties applied,
         as a new fp32 tensor. Rows without a penalty come out as ``logits.float()``, bit
         for bit (no NaN guard: the pick that reads them guards as it did before). The
@@ -977,7 +1156,11 @@ class PenaltyState:
         every value a penalty the server accepts can give (at most 1e30 times the logit).
 
         One ``[B, vocab]`` fp32 copy; everything else is ``[P, vocab]`` over the penalised
-        rows, in place where possible."""
+        rows, in place where possible.
+
+        ``chunk_rows``: penalise at most that many rows at once (0 = all at once). A caller
+        outside the sampler passes its runner's `Sampler.penalty_chunk_rows`; the sampler's
+        own call needs none, because it already split the step into parts of that size."""
         out = logits.float()
         if out is logits:
             out = out.clone()
@@ -985,28 +1168,51 @@ class PenaltyState:
         # layer padded past the tokenizer) or narrower; a column past either never holds a
         # history token, so only the common width is penalised.
         w = min(int(out.shape[1]), self.vocab)
-        # sub: the penalised rows. With every row penalised it is ``out`` itself, and the
-        # in-place ops below write ``out`` directly; otherwise an owned [P, vocab] copy.
-        sub = out if step.rows is None else out.index_select(0, step.rows)
-        torch.nan_to_num_(sub, nan=0.0, posinf=1e4, neginf=-1e4)
-        head = sub[:, :w]
-        cnt = self.count.index_select(0, step.slots)[:, :w]
-        in_out = cnt > 0
-        if step.use_rep:
-            seen = self.prompt_seen.index_select(0, step.slots)[:, :w]
-            seen |= in_out
-            scaled = torch.where(head > 0, head / step.rep, head * step.rep)
-            head.copy_(torch.where(seen, scaled, head))
-            del scaled, seen
-        if step.use_freq:
-            head.sub_(step.freq * cnt)
-        if step.use_pres:
-            head.sub_(step.pres * in_out)
-        if step.rows is not None:
-            out.index_copy_(0, step.rows, sub)
+        # Row chunks: the buffers below are [P, vocab] several times over. A
+        # caller that hands over every row of a step at once (the repick after a decode
+        # graph, `greedy_pick`'s grammar rows) passes ``chunk_rows`` and gets them that many
+        # penalised rows at a time (0 when start-up kept the whole penalised step's peak).
+        n = int(step.slots.shape[0])
+        chunk = int(chunk_rows)
+        if chunk > 0 and n > chunk:
+            for a in range(0, n, chunk):
+                self._penalise(out, step, w, slice(a, a + chunk))
+        else:
+            self._penalise(out, step, w, None)
         if step.grammar_mask is not None:
             _cops.apply_grammar_penalty(out, step.grammar_mask)
         return out
+
+    def _penalise(self, out: torch.Tensor, step: PenaltyStep, w: int, part) -> None:
+        """Write the penalties of the step's penalised rows into ``out`` (fp32): all of
+        them (``part`` None) or the slice ``part`` of them."""
+        rows, slots, rep, freq, pres = step.rows, step.slots, step.rep, step.freq, step.pres
+        if part is not None:
+            slots, rep, freq, pres = slots[part], rep[part], freq[part], pres[part]
+            rows = None if rows is None else rows[part]
+        # sub: the penalised rows. With every row penalised it is ``out`` itself (or a view
+        # of its part), and the in-place ops below write ``out`` directly; otherwise an
+        # owned [P, vocab] copy.
+        if rows is not None:
+            sub = out.index_select(0, rows)
+        else:
+            sub = out if part is None else out[part]
+        torch.nan_to_num_(sub, nan=0.0, posinf=1e4, neginf=-1e4)
+        head = sub[:, :w]
+        cnt = self.count.index_select(0, slots)[:, :w]
+        in_out = cnt > 0
+        if step.use_rep:
+            seen = self.prompt_seen.index_select(0, slots)[:, :w]
+            seen |= in_out
+            scaled = torch.where(head > 0, head / rep, head * rep)
+            head.copy_(torch.where(seen, scaled, head))
+            del scaled, seen
+        if step.use_freq:
+            head.sub_(freq * cnt)
+        if step.use_pres:
+            head.sub_(pres * in_out)
+        if rows is not None:
+            out.index_copy_(0, rows, sub)
 
     def update(self, step: PenaltyStep, tokens: torch.Tensor) -> None:
         """Add each penalised row's sampled token (``tokens``: ``[B]``, the whole step) to

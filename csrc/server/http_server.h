@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "csrc/server/desktop_routes.h"
 #include "csrc/server/engine_metrics_page.h"
 #include "csrc/server/openai_schema.h"
 #include "csrc/server/tool_calls.h"
@@ -24,6 +25,7 @@ class Server;
 
 // The ADMISSION call table (include/tnd/plugin/admission.h).
 struct tnd_admission_v1;
+struct tnd_request_ctx;
 
 // Gateway routing seam (Part B step 4). FORWARD DECLARATION ONLY, and the
 // pointer member below is UNCONDITIONAL — never behind #ifdef
@@ -54,6 +56,22 @@ class GrammarCompilerService;
 struct AdmissionDeadline;
 // The count of in-flight inference requests and the drain flag (http_server.cpp).
 struct DrainGate;
+// The kv_map cache and the open event streams (http_server.cpp).
+struct DesktopState;
+
+// What one request may cost this server before and while it is read
+// (HttpServer::set_request_limits). A 0 field is no limit.
+struct RequestLimits {
+  // The request line and headers together, in bytes. Over it: 431 (no answer
+  // when the request line alone is over) and the connection closes.
+  size_t header_bytes = 0;
+  // The body, in bytes. A Content-Length over it is answered 413 before the
+  // body is read. A chunked body is counted as it arrives, framing included.
+  uint64_t body_bytes = 0;
+  // The request line and headers must arrive within this, and then the body
+  // within it again. A new connection that sends nothing for this long closes.
+  std::chrono::seconds arrival_time{0};
+};
 
 #ifdef TND_TESTING
 // Test-only fault injection. The failure paths that matter here are all
@@ -143,6 +161,29 @@ public:
   // the reopen, with drain_mu_ held. Set before traffic; never set in serving.
   void set_reopen_window_hook_for_test(std::function<void()> hook);
 
+  // The desktop app's read-only routes (desktop_routes.h). Each is registered,
+  // behind the API key, only when its source is set; with none set the server
+  // registers what it did before. `events` outlives this server; its owner
+  // closes it before stop(). Call before prepare_and_bind(): a later call
+  // throws std::logic_error.
+  void set_desktop_routes(DesktopRoutes r);
+  // Refuse what a web page could send, with 403, on every path, before the key
+  // check and before a body is read. `check_host`: Host must be 127.0.0.1,
+  // localhost or [::1] with the bound port. A request with an Origin passes only
+  // when it equals an entry of `allowed_origins` ("scheme://host[:port]").
+  // Never installed: no check. Throws std::invalid_argument for "*", an empty
+  // entry or one that is not a bare origin, and std::logic_error after
+  // prepare_and_bind().
+  // With the guard and an API key, /health without the key answers only its
+  // `status` field and its status code.
+  void set_browser_guard(bool check_host, std::vector<std::string> allowed_origins);
+  // Bound what one request may hold (RequestLimits). With an API key, a request
+  // without it also closes its connection. Never called: cpp-httplib's own
+  // behaviour, with no header or body cap. Plain HTTP only: throws
+  // std::invalid_argument with TLS on, and set_tls refuses after it. Throws
+  // std::logic_error after prepare_and_bind().
+  void set_request_limits(RequestLimits limits);
+
   // Install the gateway router (Part B step 4). Non-owning: Server owns the
   // router and MUST clear this to nullptr before destroying it (Server::stop()
   // does). nullptr — the default, and the only value in any build without
@@ -152,9 +193,11 @@ public:
     gateway_router_ = r;
   }
 
-  // The route table (R-16): every route this server registers, with its
+  // The route table (R-16): every route every server registers, with its
   // method (TND_HTTP_*) and route class (TND_ROUTE_*). The identity stage of
   // ADMISSION runs on every row; quota and capacity only on inference rows.
+  // The desktop routes (set_desktop_routes) are not counted here; they go
+  // through the same identity stage and key check.
   struct RouteDecl {
     const char *path;
     uint32_t method;
@@ -168,6 +211,33 @@ public:
   void set_identity_provider(const tnd_admission_v1 *p, void *ctx) {
     identity_ = p;
     identity_ctx_ = ctx;
+  }
+  // The open engine's one static API key (static_key.h): every route
+  // but /health then needs `Authorization: Bearer <key>`. Empty (the default)
+  // leaves every route open. Checked only while no identity provider is
+  // installed. Call before prepare_and_bind(): the worker threads read the key
+  // with no lock, so a call after it is refused. Returns "" or why the key is
+  // refused; the reason never quotes the key.
+  std::string set_api_key(std::string key);
+  // TLS on this listener (--ssl-certfile, --ssl-keyfile): the plain server is
+  // replaced by ClientSocketTlsServer (client_socket.h) with this certificate
+  // chain and PEM key. Call before prepare_and_bind(). Returns "" or the
+  // reason: a file that does not load (OpenSSL's words), only one of the two
+  // paths, or a build without OpenSSL. Never falls back to plain HTTP.
+  std::string set_tls(const std::string &cert_path, const std::string &key_path);
+  bool tls_enabled() const { return tls_; }
+  // True when this build can serve TLS (client_socket.h kHttpTlsBuilt: CMake
+  // TND_HTTP_TLS found OpenSSL 3). The pybind module exports it as
+  // HTTP_TLS_BUILT, so tnd.serve refuses --ssl-certfile before the model loads.
+  static bool tls_built();
+  bool api_key_enabled() const { return !api_key_.empty(); }
+  // The quota-stage provider (admission.h), read the same way. It is asked once
+  // per inference request, after the identity stage's second call and before
+  // any grammar compile, and told once when the request ends. Null: the
+  // builtin, no call.
+  void set_quota_provider(const tnd_admission_v1 *p, void *ctx) {
+    quota_ = p;
+    quota_ctx_ = ctx;
   }
   // Install the structured-output compiler. Non-owning: the owner
   // outlives this server's accept loop. nullptr (the default) answers every
@@ -183,10 +253,12 @@ private:
   // min_tokens > 0, or a grammar XGrammar rejects). Throws
   // GrammarCompileTimeout when the compile missed the request's stated
   // deadline, and its subclass GrammarCompileBusy when the compile queue is
-  // full: the handler answers 503. `tenant_id` is the request context's (0:
-  // none). Called only for an active spec.
+  // full: the handler answers 503. `rctx` is the request's context after the
+  // admission stages (all zero with no provider); its tenant id orders the
+  // compile queue, and the compile gate sees its id and the context. Called
+  // only for an active spec.
   bool resolve_grammar(const GrammarSpec &spec, const ServerSamplingParams &sp,
-                       const AdmissionDeadline &deadline, uint64_t tenant_id,
+                       const AdmissionDeadline &deadline, const tnd_request_ctx &rctx,
                        std::shared_ptr<tnd::GrammarState> *out, std::string *why);
   std::string next_id(const char *prefix);
   // Record a pre-submit terminal. Only ever called for a request that has no
@@ -254,11 +326,30 @@ private:
   tnd::distributed::GatewayRouter *gateway_router_ = nullptr;
   const tnd_admission_v1 *identity_ = nullptr;
   void *identity_ctx_ = nullptr;
+  // --api-key / QIX_API_KEY (static_key.h), empty when none. Read only while
+  // identity_ is null. A plain string here keeps cpp-httplib out of this header.
+  std::string api_key_;
+  bool tls_ = false; // set_tls installed the TLS server
+  const tnd_admission_v1 *quota_ = nullptr;
+  void *quota_ctx_ = nullptr;
   // True when an EVENTS provider subscribes to USAGE: each inference request then
   // takes one place in the USAGE share at admission (prepare_and_bind sets it).
   bool usage_events_ = false;
   // Structured output. UNCONDITIONAL member, as above. Non-owning.
   GrammarCompilerService *grammar_compiler_ = nullptr;
+  // set_desktop_routes and set_browser_guard. Read with no lock by the HTTP
+  // workers, which start after both are set.
+  DesktopRoutes desktop_;
+  // Shared with the handlers and stream providers, as gate_ is.
+  std::shared_ptr<DesktopState> desktop_state_;
+  bool browser_guard_ = false;
+  bool guard_check_host_ = false;
+  std::vector<std::string> allowed_origins_;
+  // set_request_limits; all 0 when never called.
+  RequestLimits limits_;
+  bool limited_() const {
+    return limits_.header_bytes != 0 || limits_.body_bytes != 0 || limits_.arrival_time.count() > 0;
+  }
 };
 
 } // namespace server

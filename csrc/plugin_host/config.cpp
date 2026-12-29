@@ -83,7 +83,7 @@ bool read_config(const std::string &path, PluginConfig *out, std::string *why) {
       *why = where + " is not an object";
       return false;
     }
-    if (!only_keys(p, {"name", "path", "enabled", "kinds", "config"}, where, why)) return false;
+    if (!only_keys(p, {"name", "path", "enabled", "required", "kinds", "config"}, where, why)) return false;
     PluginEntry e;
     if (!p.contains("name") || !p["name"].is_string() || p["name"].get<std::string>().empty()) {
       *why = where + ".name must be a non-empty string";
@@ -101,6 +101,13 @@ bool read_config(const std::string &path, PluginConfig *out, std::string *why) {
         return false;
       }
       e.enabled = p["enabled"];
+    }
+    if (p.contains("required")) {
+      if (!p["required"].is_boolean()) {
+        *why = where + ".required must be true or false";
+        return false;
+      }
+      e.required = p["required"];
     }
     if (!p.contains("kinds") || !p["kinds"].is_array() || p["kinds"].empty()) {
       *why = where + ".kinds is required: the kinds this plugin provides, e.g. [\"model_source\"]";

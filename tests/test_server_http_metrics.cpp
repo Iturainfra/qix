@@ -47,10 +47,13 @@
 #include "csrc/server/forward_bridge.h"
 #include "csrc/server/http_server.h"
 #include "csrc/server/serve_loop.h"
+#include "csrc/server/static_key_rules.h"
 #include "tnd/plugin/admission.h"
 #include "csrc/tokenize/tokenizer.h"
 #include "fd_fill.h"
 #include "raw_http.h"
+#include "server_kv_events_test_client.h"
+#include "tls_test_cert.h"
 #include "csrc/serve_auto/stop_deadlines.h"
 
 using namespace tnd::server;
@@ -206,12 +209,14 @@ protected:
   void start_server(bool open_acceptance = true,
                     ServerSamplingParams sampling_defaults = {},
                     const tnd_admission_v1 *identity = nullptr, void *identity_ctx = nullptr,
-                    const std::string &host = "127.0.0.1") {
+                    const std::string &host = "127.0.0.1", const std::string &api_key = "") {
     if (open_acceptance) loop_->start();
     server_.reset(new HttpServer(*loop_, *tmpl_, *tok_, "test-model",
                                  host, 0, page_.get(),
                                  sampling_defaults));
     if (identity != nullptr) server_->set_identity_provider(identity, identity_ctx);
+    if (!api_key.empty()) ASSERT_EQ(server_->set_api_key(api_key), "");
+    if (quota_ != nullptr) server_->set_quota_provider(quota_, quota_ctx_);
     port_ = server_->prepare_and_bind();
     ASSERT_GT(port_, 0);
     serve_thread_ = std::thread([this] { server_->listen_after_bind(); });
@@ -257,6 +262,9 @@ protected:
   }
 
   StubForward fwd_;
+  // Set before start_server: a quota-stage provider and its ctx.
+  const tnd_admission_v1 *quota_ = nullptr;
+  void *quota_ctx_ = nullptr;
   std::unique_ptr<EngineMetricsPage> page_;
   std::unique_ptr<tnd::tokenize::Tokenizer> tok_;
   std::unique_ptr<ChatTemplate> tmpl_;
@@ -412,6 +420,359 @@ TEST_F(HttpMetricsTest, ARejectingIdentityProviderIsCalledOnEveryRoute) {
   EXPECT_EQ(probe.bad_ctx, 0) << "struct_size, req_id and header_stride as admission.h says";
   EXPECT_TRUE(probe.released.empty()) << "a rejecting stage gets no release";
   EXPECT_EQ(total_terminals(), 0u) << "nothing reached the engine";
+}
+
+// --api-key (static_key.h). What can be a key, and how a client's
+// Authorization value is matched. The compare walks the whole key whatever the
+// token is; this checks the answers, not the time.
+TEST(StaticApiKey, OnlyPrintableAsciiWithNoSpaceCanBeAKey) {
+  EXPECT_EQ(static_key_problem("k-1_A.b~"), "");
+  EXPECT_NE(static_key_problem(""), "");
+  EXPECT_NE(static_key_problem("two words"), "");
+  EXPECT_NE(static_key_problem("tab\tkey"), "");
+  EXPECT_NE(static_key_problem("line\n"), "");
+  EXPECT_NE(static_key_problem("caf\xc3\xa9"), "");
+  EXPECT_NE(static_key_problem(std::string(kApiKeyMaxBytes + 1, 'k')), "");
+  EXPECT_EQ(static_key_problem(std::string(kApiKeyMaxBytes, 'k')), "");
+  // cpp-httplib percent-decodes header values, so a key with '%' could never
+  // match what a client sends: refused at start, not a lockout at run time.
+  EXPECT_NE(static_key_problem("abc%41def").find("'%'"), std::string::npos);
+  EXPECT_NE(static_key_problem("abc%zz"), "");
+  EXPECT_EQ(static_key_problem("SENTINEL-not-a-key with space").find("SENTINEL"),
+            std::string::npos)
+      << "a reason never quotes the key";
+}
+
+TEST(StaticApiKey, OnlyBearerWithTheWholeKeyMatches) {
+  const std::string key = "s3cret-key";
+  EXPECT_TRUE(static_key_bearer_matches(key, "Bearer s3cret-key"));
+  EXPECT_TRUE(static_key_bearer_matches(key, "bearer s3cret-key")) << "the scheme is case-blind";
+  EXPECT_TRUE(static_key_bearer_matches(key, "Bearer   s3cret-key"));
+  EXPECT_FALSE(static_key_bearer_matches(key, "Bearer s3cret-ke")) << "a prefix of the key";
+  EXPECT_FALSE(static_key_bearer_matches(key, "Bearer s3cret-key2")) << "a longer token";
+  EXPECT_FALSE(static_key_bearer_matches(key, "Bearer S3cret-key"));
+  EXPECT_FALSE(static_key_bearer_matches(key, "Bearer "));
+  EXPECT_FALSE(static_key_bearer_matches(key, "Bearer"));
+  EXPECT_FALSE(static_key_bearer_matches(key, ""));
+  EXPECT_FALSE(static_key_bearer_matches(key, "Basic czNjcmV0LWtleQ=="));
+  EXPECT_FALSE(static_key_bearer_matches(key, "Bearers3cret-key"));
+  EXPECT_FALSE(static_key_bearer_matches(key, "s3cret-key"));
+}
+
+// The start-up line: a key set next to a loaded identity provider is a
+// warning, because the provider replaces the key and the key is not checked.
+TEST(StaticApiKey, AKeyNextToAnIdentityProviderIsAWarningAtStart) {
+  const std::string both = static_key_start_line(true, true);
+  EXPECT_EQ(both.rfind("WARNING:", 0), 0u) << both;
+  EXPECT_NE(both.find("NOT checked"), std::string::npos) << both;
+  EXPECT_EQ(static_key_start_line(true, false).find("WARNING"), std::string::npos)
+      << "a key on its own is not a warning";
+  EXPECT_EQ(static_key_start_line(false, true), "") << "a provider with no key says nothing here";
+  EXPECT_EQ(static_key_start_line(false, false), "");
+}
+
+namespace {
+std::string with_header(const std::string &request, const std::string &line) {
+  const size_t at = request.find("\r\n") + 2;
+  return request.substr(0, at) + line + "\r\n" + request.substr(at);
+}
+} // namespace
+
+// The gate of the static key: with a key set, every row of the route table but
+// /health answers 401 with WWW-Authenticate: Bearer and runs no handler; with
+// the key every row answers as it would with no key set. A route added later
+// to the table is covered by this walk.
+TEST_F(HttpMetricsTest, AnApiKeyGuardsEveryRouteButHealth) {
+  start_server(true, {}, nullptr, nullptr, "127.0.0.1", "test-key-1");
+  ASSERT_TRUE(server_->api_key_enabled());
+  size_t n = 0;
+  const HttpServer::RouteDecl *routes = HttpServer::route_table(&n);
+  for (size_t i = 0; i < n; ++i) {
+    const std::string bare = route_request(routes[i], chat_body(false));
+    for (const std::string &cred :
+         {std::string(), std::string("Authorization: Bearer wrong-key"),
+          std::string("Authorization: Bearer test-key-"), std::string("Authorization: Basic dGVzdC1rZXktMQ==")}) {
+      const auto r = tnd_test::raw_http(port_, cred.empty() ? bare : with_header(bare, cred), 5000);
+      ASSERT_TRUE(r.complete) << routes[i].path;
+      if (routes[i].route_class == TND_ROUTE_HEALTH) {
+        EXPECT_EQ(r.status, 200) << "/health stays open: " << cred;
+        continue;
+      }
+      EXPECT_EQ(r.status, 401) << routes[i].path << " " << cred;
+      EXPECT_NE(r.head.find("WWW-Authenticate: Bearer"), std::string::npos) << routes[i].path;
+      EXPECT_NE(r.body.find("authentication_error"), std::string::npos) << r.body;
+      EXPECT_EQ(r.body.find("test-key-1"), std::string::npos) << "the key is never in a reply";
+    }
+    const auto ok = tnd_test::raw_http(port_, with_header(bare, "Authorization: Bearer test-key-1"),
+                                       5000);
+    ASSERT_TRUE(ok.complete) << routes[i].path;
+    EXPECT_NE(ok.status, 401) << routes[i].path << " is refused with the right key";
+  }
+  EXPECT_EQ(total_terminals(), 2u)
+      << "only the two inference requests that carried the key reached the engine";
+}
+
+// A POST without the key that declares a large body, or sends one chunked, is
+// answered 401 before the body is read, and the connection is closed: the
+// server never holds an unauthenticated body. The request below declares 1 GB
+// and sends none of it, so a server that read the body first would wait, and
+// raw_http would time out with no answer.
+TEST_F(HttpMetricsTest, AnApiKeyRefusesALargeBodyBeforeReadingIt) {
+  start_server(true, {}, nullptr, nullptr, "127.0.0.1", "test-key-1");
+  const std::string declared = "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n"
+                               "Content-Type: application/json\r\n"
+                               "Content-Length: 1000000000\r\n\r\n{\"model\":";
+  const std::string chunked = "POST /v1/completions HTTP/1.1\r\nHost: x\r\n"
+                              "Content-Type: application/json\r\n"
+                              "Transfer-Encoding: chunked\r\n\r\n4\r\n{\"m\"\r\n";
+  for (const std::string &req : {declared, chunked, with_header(declared, "Authorization: Bearer wrong")}) {
+    const auto r = tnd_test::raw_http(port_, req, 5000, /*wait_close=*/true);
+    ASSERT_TRUE(r.complete) << "no answer before the body: " << req.substr(0, 40);
+    EXPECT_EQ(r.status, 401);
+    EXPECT_NE(r.head.find("WWW-Authenticate: Bearer"), std::string::npos);
+    EXPECT_TRUE(r.closed) << "the connection must close: its unread body is not a next request";
+  }
+  EXPECT_EQ(total_terminals(), 0u);
+  // A small body without the key is read and refused by the route, on a connection that stays
+  // in step: the answer is the same 401.
+  const auto small = tnd_test::raw_http(port_, route_request(HttpServer::RouteDecl{"/v1/completions", TND_HTTP_POST, TND_ROUTE_INFERENCE},
+                    chat_body(false)), 5000);
+  ASSERT_TRUE(small.complete);
+  EXPECT_EQ(small.status, 401);
+}
+
+// A refused /tnd/reset_prefix_cache never runs its handler: the answer is the
+// 401, not the policy body the handler writes.
+TEST_F(HttpMetricsTest, AnApiKeyKeepsTheControlPagesShut) {
+  start_server(true, {}, nullptr, nullptr, "127.0.0.1", "test-key-1");
+  auto c = client();
+  auto refused = c.Post("/tnd/reset_prefix_cache", "", "application/json");
+  ASSERT_TRUE(refused);
+  EXPECT_EQ(refused->status, 401);
+  EXPECT_EQ(refused->body.find("policy"), std::string::npos) << refused->body;
+  auto stats = c.Get("/tnd/window_stats");
+  ASSERT_TRUE(stats);
+  EXPECT_EQ(stats->status, 401);
+  c.set_bearer_token_auth("test-key-1");
+  auto reset = c.Post("/tnd/reset_prefix_cache", "", "application/json");
+  ASSERT_TRUE(reset);
+  EXPECT_EQ(reset->status, 200) << reset->body;
+  auto stats2 = c.Get("/tnd/window_stats");
+  ASSERT_TRUE(stats2);
+  EXPECT_EQ(stats2->status, 200);
+}
+
+// A loaded identity provider decides, and the key is not checked: a request
+// with no bearer that the provider admits is served.
+TEST_F(HttpMetricsTest, ALoadedIdentityProviderReplacesTheApiKey) {
+  IdentityProbe probe;
+  start_server(true, {}, &probe.table, &probe, "127.0.0.1", "test-key-1");
+  auto c = client();
+  auto res = c.Post("/v1/chat/completions", chat_body(false), "application/json");
+  ASSERT_TRUE(res);
+  EXPECT_EQ(res->status, 200) << res->body;
+  auto m = c.Get("/v1/models");
+  ASSERT_TRUE(m);
+  EXPECT_EQ(m->status, 200);
+}
+
+// A refused inference request takes no request id and owes no release: with
+// no provider there is no release at all, and the engine sees nothing.
+TEST_F(HttpMetricsTest, ARequestTheApiKeyRefusesNeverReachesTheEngine) {
+  start_server(true, {}, nullptr, nullptr, "127.0.0.1", "test-key-1");
+  auto c = client();
+  for (int k = 0; k < 3; ++k) {
+    auto r = c.Post("/v1/completions", completion_body(false), "application/json");
+    ASSERT_TRUE(r);
+    EXPECT_EQ(r->status, 401);
+  }
+  EXPECT_EQ(total_terminals(), 0u);
+  {
+    std::lock_guard<std::mutex> fl(fwd_.mu);
+    EXPECT_TRUE(fwd_.produced.empty());
+  }
+  c.set_bearer_token_auth("test-key-1");
+  auto ok = c.Post("/v1/completions", completion_body(false), "application/json");
+  ASSERT_TRUE(ok);
+  EXPECT_EQ(ok->status, 200) << ok->body;
+}
+
+TEST_F(HttpMetricsTest, AKeyThatCannotBeOneIsRefusedAtStart) {
+  loop_->start();
+  HttpServer s(*loop_, *tmpl_, *tok_, "test-model", "127.0.0.1", 0, page_.get(), {});
+  EXPECT_NE(s.set_api_key("has space"), "");
+  EXPECT_FALSE(s.api_key_enabled()) << "a refused key leaves the check off, and the start fails";
+  EXPECT_EQ(s.set_api_key("ok-key"), "");
+  EXPECT_TRUE(s.api_key_enabled());
+  // The worker threads read the key with no lock, so it is fixed once bound.
+  ASSERT_GT(s.prepare_and_bind(), 0);
+  EXPECT_NE(s.set_api_key("other-key"), "");
+  EXPECT_NE(s.set_api_key(""), "") << "nor can it be cleared once bound";
+  EXPECT_TRUE(s.api_key_enabled());
+}
+
+#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
+// --ssl-certfile / --ssl-keyfile on a rank that is itself public: the listener
+// speaks https only, a streamed chat answer arrives whole over TLS, the key
+// check still applies, and plain HTTP on the port gets no answer.
+TEST_F(HttpMetricsTest, TlsServesHttpsOnlyAndStreamsWhole) {
+  tnd::test::TestCert tc;
+  if (tc.cert.empty()) GTEST_SKIP() << "no openssl command to make a test certificate";
+  loop_->start();
+  server_.reset(new HttpServer(*loop_, *tmpl_, *tok_, "test-model", "127.0.0.1", 0, page_.get(), {}));
+  ASSERT_EQ(server_->set_tls(tc.cert, tc.key), "");
+  ASSERT_TRUE(server_->tls_enabled());
+  ASSERT_EQ(server_->set_api_key("rank-key"), "");
+  port_ = server_->prepare_and_bind();
+  ASSERT_GT(port_, 0);
+  serve_thread_ = std::thread([this] { server_->listen_after_bind(); });
+
+  httplib::SSLClient cli("127.0.0.1", port_);
+  cli.set_ca_cert_path(tc.cert.c_str());
+  cli.enable_server_certificate_verification(true);
+  cli.set_read_timeout(10, 0);
+  auto h = cli.Get("/health");
+  ASSERT_TRUE(h);
+  EXPECT_EQ(h->status, 200);
+  auto refused = cli.Post("/v1/chat/completions", chat_body(true), "application/json");
+  ASSERT_TRUE(refused);
+  EXPECT_EQ(refused->status, 401);
+  auto r = cli.Post("/v1/chat/completions", {{"Authorization", "Bearer rank-key"}}, chat_body(true),
+                    "application/json");
+  ASSERT_TRUE(r);
+  EXPECT_EQ(r->status, 200);
+  EXPECT_NE(r->body.find("data: [DONE]"), std::string::npos) << "every SSE chunk crosses TLS";
+
+  httplib::Client plain("127.0.0.1", port_);
+  plain.set_read_timeout(3, 0);
+  auto p = plain.Get("/health");
+  EXPECT_TRUE(!p || p->status != 200) << "plain HTTP on the TLS port must not be served";
+  auto again = cli.Get("/health");
+  ASSERT_TRUE(again) << "the worker still serves after the plain-HTTP client";
+}
+
+// A client that connects to the TLS port and never starts the handshake holds a
+// worker for the keep-alive time (here 1 s), not for the 300 s read timeout,
+// and stop() does not wait for such a client at all.
+TEST_F(HttpMetricsTest, ASilentTlsClientIsDroppedAtTheKeepAliveTimeAndNeverHoldsStop) {
+  tnd::test::TestCert tc;
+  if (tc.cert.empty()) GTEST_SKIP() << "no openssl command to make a test certificate";
+  loop_->start();
+  server_.reset(new HttpServer(*loop_, *tmpl_, *tok_, "test-model", "127.0.0.1", 0, page_.get(), {}));
+  ASSERT_EQ(server_->set_tls(tc.cert, tc.key), "");
+  ::setenv("TND_SERVER_KEEPALIVE_S", "1", 1);
+  port_ = server_->prepare_and_bind();
+  ::unsetenv("TND_SERVER_KEEPALIVE_S");
+  ASSERT_GT(port_, 0);
+  serve_thread_ = std::thread([this] { server_->listen_after_bind(); });
+
+  const auto connect_silent = [this]() {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(port_));
+    addr.sin_addr.s_addr = ::inet_addr("127.0.0.1");
+    if (fd >= 0 && ::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
+      ::close(fd);
+      return -1;
+    }
+    return fd;
+  };
+  // The server closes a silent connection once the keep-alive time has passed.
+  const int quiet = connect_silent();
+  ASSERT_GE(quiet, 0);
+  const auto t0 = std::chrono::steady_clock::now();
+  pollfd p{quiet, POLLIN, 0};
+  ASSERT_EQ(::poll(&p, 1, 10000), 1) << "the server still holds a client that sent nothing";
+  char b;
+  EXPECT_LE(::recv(quiet, &b, 1, 0), 0) << "the server sent bytes to a client that never said hello";
+  const auto held = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t0).count();
+  EXPECT_LT(held, 5000) << "a silent client held its worker " << held << " ms";
+  ::close(quiet);
+
+  // stop() closes the listener, and a worker still waiting for a hello lets go.
+  const int stuck = connect_silent();
+  ASSERT_GE(stuck, 0);
+  std::this_thread::sleep_for(std::chrono::milliseconds(100)); // a worker takes it
+  const auto t1 = std::chrono::steady_clock::now();
+  server_->stop();
+  serve_thread_.join();
+  const auto stopping = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t1).count();
+  EXPECT_LT(stopping, 500) << "stop() waited " << stopping << " ms for a client that sent nothing";
+  ::close(stuck);
+}
+
+// A TLS client that sends close_notify and then its FIN while its stream waits
+// for the first token is let go at the next client check, not at the first
+// token. The sink's is_writable() peeks one byte, and the unread close_notify
+// alert is such a byte, so it alone calls the client alive. The stream wait
+// also asks client_connected(), which sees the FIN behind the byte
+// (tls_client_alive, POLLRDHUP). The client half-closes (shutdown SHUT_WR), so
+// its kernel sends a FIN and never a reset, whatever it left unread.
+TEST_F(HttpMetricsTest, ATlsStreamWhoseClientSentCloseNotifyEndsBeforeItsFirstToken) {
+#ifndef POLLRDHUP
+  GTEST_SKIP() << "no POLLRDHUP here: the FIN behind unread TLS bytes is seen on Linux only";
+#endif
+  tnd::test::TestCert tc;
+  if (tc.cert.empty()) GTEST_SKIP() << "no openssl command to make a test certificate";
+  fwd_.finish_after = 1000;
+  fwd_.step_delay_ms.store(2500); // the first token comes 2.5 s after the request
+  loop_->start();
+  server_.reset(new HttpServer(*loop_, *tmpl_, *tok_, "test-model", "127.0.0.1", 0, page_.get(), {}));
+  ASSERT_EQ(server_->set_tls(tc.cert, tc.key), "");
+  port_ = server_->prepare_and_bind();
+  ASSERT_GT(port_, 0);
+  serve_thread_ = std::thread([this] { server_->listen_after_bind(); });
+
+  SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+  ASSERT_NE(ctx, nullptr);
+  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(fd, 0);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(static_cast<uint16_t>(port_));
+  addr.sin_addr.s_addr = ::inet_addr("127.0.0.1");
+  ASSERT_EQ(::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)), 0);
+  SSL *ssl = SSL_new(ctx);
+  ASSERT_NE(ssl, nullptr);
+  SSL_set_fd(ssl, fd);
+  ASSERT_EQ(SSL_connect(ssl), 1);
+  const std::string body = chat_body(true, 1000);
+  const std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                          "Content-Type: application/json\r\nContent-Length: " +
+                          std::to_string(body.size()) + "\r\n\r\n" + body;
+  ASSERT_EQ(SSL_write(ssl, req.data(), static_cast<int>(req.size())), static_cast<int>(req.size()));
+  for (int i = 0; i < 200 && server_->in_flight() == 0; ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  ASSERT_EQ(server_->in_flight(), 1) << "the stream never reached its handler";
+
+  const auto left = std::chrono::steady_clock::now();
+  SSL_shutdown(ssl);       // close_notify
+  ::shutdown(fd, SHUT_WR); // then the FIN
+  for (int i = 0; i < 150 && server_->in_flight() != 0; ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - left).count();
+  EXPECT_EQ(server_->in_flight(), 0)
+      << "the stream still waits for its first token " << waited << " ms after its client left";
+  EXPECT_LT(waited, 1500) << "the gone client was found at the first token, not at a client check";
+  SSL_free(ssl);
+  ::close(fd);
+  SSL_CTX_free(ctx);
+}
+#endif
+
+// set_tls refuses a pair that cannot serve, with a reason, and never turns TLS
+// on halfway. In a build without OpenSSL every pair is refused.
+TEST_F(HttpMetricsTest, ATlsPairThatCannotLoadIsRefusedAtStart) {
+  loop_->start();
+  HttpServer s(*loop_, *tmpl_, *tok_, "test-model", "127.0.0.1", 0, page_.get(), {});
+  EXPECT_EQ(s.set_tls("", ""), "") << "no flags: no TLS, no error";
+  EXPECT_NE(s.set_tls("/nonexistent/cert.pem", ""), "") << "one of the two alone";
+  EXPECT_NE(s.set_tls("/nonexistent/cert.pem", "/nonexistent/key.pem"), "");
+  EXPECT_FALSE(s.tls_enabled());
 }
 
 // An admitting provider changes no byte of the answer, sees the model on the
@@ -570,6 +931,134 @@ TEST_F(HttpMetricsTest, AUsageSubscriberGetsOneRecordPerQueuedRequestFromTheHttp
   EXPECT_EQ(full->get_header_value("Retry-After"), "1");
   EXPECT_EQ(total_terminals(), terminals) << "nothing reached the engine";
   EXPECT_EQ(EventBus::get().dropped(TND_EV_USAGE), 0u) << "a refused admission loses no record";
+}
+
+// POST /sleep and POST /wake_up are admin actions, so each writes one ADMIN
+// record before it acts ( subtask), as the cache reset does, and one
+// result record after it with the HTTP status it answered: the first means
+// "attempted", the second how it ended (review of #1395: a failed sleep must
+// not read like a done one). A 403 refusal writes a SECURITY record. With the
+// ADMIN share at 0 and a provider that fails closed, /sleep answers 503 and the
+// engine stays awake: a refused admin record fails its action.
+TEST_F(HttpMetricsTest, SleepAndWakeEachWriteOneAdminRecordBeforeTheyAct) {
+  using tnd::plugin_host::EventBus;
+  struct AdminCollect {
+    std::mutex mu;
+    std::vector<tnd_event> got;
+    tnd_events_v1 table{};
+  } col;
+  col.table.struct_size = sizeof(col.table);
+  col.table.subscribe_mask = TND_EV_SUBSCRIBE(TND_EV_ADMIN) | TND_EV_SUBSCRIBE(TND_EV_SECURITY);
+  col.table.no_loss_overflow = TND_EV_OVERFLOW_FAIL_CLOSED;
+  col.table.drain_period_steps = 1;
+  col.table.drain = [](void *c, const tnd_event *ev, size_t n, uint32_t stride, const uint64_t *,
+                       size_t) {
+    auto *self = static_cast<AdminCollect *>(c);
+    std::lock_guard<std::mutex> lk(self->mu);
+    for (size_t i = 0; i < n; ++i) self->got.push_back(*tnd_event_at(ev, stride, i));
+  };
+  struct Detach {
+    ~Detach() { EventBus::get().attach(nullptr, nullptr); }
+  } detach;
+  EventBus::get().attach(&col.table, &col);
+  start_server();
+  server_->set_sleep_hooks([](int) { return std::string(); }, [](int) { return std::string(); });
+  auto c = client();
+  auto status_of = [](const tnd_event &e, size_t at) { return e.payload[at] | (e.payload[at + 1] << 8); };
+
+  auto s = c.Post("/sleep?level=2", "", "application/json");
+  ASSERT_TRUE(s);
+  EXPECT_EQ(s->status, 200) << s->body;
+  auto w = c.Post("/wake_up", "", "application/json");
+  ASSERT_TRUE(w);
+  EXPECT_EQ(w->status, 200) << w->body;
+  auto again = c.Post("/wake_up", "", "application/json");  // already awake
+  ASSERT_TRUE(again);
+  auto bad = c.Post("/sleep?level=9", "", "application/json");
+  ASSERT_TRUE(bad);
+  EXPECT_EQ(bad->status, 400) << "a level the call refuses writes only its result";
+  httplib::Headers proxied = {{"X-Forwarded-For", "203.0.113.9"}};
+  auto probe = c.Post("/sleep?level=1", proxied, "", "application/json");
+  ASSERT_TRUE(probe);
+  EXPECT_EQ(probe->status, 403) << probe->body;
+  EXPECT_EQ(EventBus::get().pump(0), 8u);
+  {
+    std::lock_guard<std::mutex> lk(col.mu);
+    ASSERT_EQ(col.got.size(), 8u);
+    std::vector<tnd_event> admin, sec;
+    for (const tnd_event &e : col.got) (TND_EV_CLASS(e.kind) == TND_EV_ADMIN ? admin : sec).push_back(e);
+    ASSERT_EQ(admin.size(), 7u);
+    EXPECT_EQ(admin[0].kind, static_cast<uint32_t>(TND_EV_ADMIN_SLEEP));
+    EXPECT_EQ(admin[0].payload[0], 2u) << "the sleep level";
+    EXPECT_EQ(admin[0].seq, 0u);
+    EXPECT_EQ(admin[1].kind, static_cast<uint32_t>(TND_EV_ADMIN_SLEEP_RESULT));
+    EXPECT_EQ(admin[1].payload[0], 2u);
+    EXPECT_EQ(status_of(admin[1], 1), 200);
+    EXPECT_EQ(admin[2].kind, static_cast<uint32_t>(TND_EV_ADMIN_WAKE));
+    EXPECT_EQ(admin[3].kind, static_cast<uint32_t>(TND_EV_ADMIN_WAKE_RESULT));
+    EXPECT_EQ(status_of(admin[3], 0), 200);
+    EXPECT_EQ(admin[4].kind, static_cast<uint32_t>(TND_EV_ADMIN_WAKE));
+    EXPECT_EQ(admin[5].kind, static_cast<uint32_t>(TND_EV_ADMIN_WAKE_RESULT));
+    EXPECT_EQ(status_of(admin[5], 0), again->status) << "an already-awake wake says what it answered";
+    EXPECT_EQ(admin[6].kind, static_cast<uint32_t>(TND_EV_ADMIN_SLEEP_RESULT));
+    EXPECT_EQ(admin[6].payload[0], 0u) << "a bad level is level 0";
+    EXPECT_EQ(status_of(admin[6], 1), 400);
+    EXPECT_EQ(admin[6].seq, 6u);
+    ASSERT_EQ(sec.size(), 1u) << "the 403 probe is recorded";
+    EXPECT_EQ(sec[0].kind, static_cast<uint32_t>(TND_EV_SEC_ADMIN_REFUSED));
+    EXPECT_EQ(sec[0].payload[0], TND_EV_ADMIN_ROUTE_SLEEP);
+    EXPECT_EQ(sec[0].payload[1], 2u) << "refused for its proxy header";
+  }
+
+  // A sleep that fails after it was attempted: the result says so.
+  server_->set_sleep_hooks([](int) { return std::string("the release failed"); },
+                           [](int) { return std::string(); });
+  auto failed = c.Post("/sleep?level=1", "", "application/json");
+  ASSERT_TRUE(failed);
+  ASSERT_NE(failed->status, 200) << failed->body;
+  EXPECT_EQ(EventBus::get().pump(0), 2u);
+  {
+    std::lock_guard<std::mutex> lk(col.mu);
+    ASSERT_EQ(col.got.size(), 10u);
+    EXPECT_EQ(col.got[8].kind, static_cast<uint32_t>(TND_EV_ADMIN_SLEEP));
+    EXPECT_EQ(col.got[9].kind, static_cast<uint32_t>(TND_EV_ADMIN_SLEEP_RESULT));
+    EXPECT_EQ(status_of(col.got[9], 1), failed->status);
+  }
+  server_->set_sleep_hooks([](int) { return std::string(); }, [](int) { return std::string(); });
+  if (c.Get("/is_sleeping")->body.find("\"is_sleeping\":true") != std::string::npos) {
+    c.Post("/wake_up", "", "application/json");
+    EventBus::get().pump(0);
+  }
+
+  EventBus::get().set_share_capacity(TND_EV_ADMIN, 0);
+  auto refused = c.Post("/sleep?level=1", "", "application/json");
+  ASSERT_TRUE(refused);
+  EXPECT_EQ(refused->status, 503) << refused->body;
+  auto st = c.Get("/is_sleeping");
+  ASSERT_TRUE(st);
+  EXPECT_NE(st->body.find("\"is_sleeping\":false"), std::string::npos) << st->body;
+  EXPECT_NE(st->body.find("\"state\":\"awake\""), std::string::npos) << st->body;
+  auto wrefused = c.Post("/wake_up", "", "application/json");
+  ASSERT_TRUE(wrefused);
+  EXPECT_EQ(wrefused->status, 503) << wrefused->body;
+  EXPECT_EQ(EventBus::get().dropped(TND_EV_ADMIN), 2u) << "each refused record counts as lost";
+}
+
+// With no EVENTS provider, /sleep and /wake_up answer as before and write nothing.
+TEST_F(HttpMetricsTest, SleepAndWakeWithNoProviderWriteNoEvent) {
+  using tnd::plugin_host::EventBus;
+  EventBus::get().attach(nullptr, nullptr);
+  const uint64_t writes0 = EventBus::get().writes();
+  start_server();
+  server_->set_sleep_hooks([](int) { return std::string(); }, [](int) { return std::string(); });
+  auto c = client();
+  auto s = c.Post("/sleep?level=1", "", "application/json");
+  ASSERT_TRUE(s);
+  EXPECT_EQ(s->status, 200) << s->body;
+  auto w = c.Post("/wake_up", "", "application/json");
+  ASSERT_TRUE(w);
+  EXPECT_EQ(w->status, 200) << w->body;
+  EXPECT_EQ(EventBus::get().writes(), writes0);
 }
 
 // D46 step 2 of the EVENTS plan: the driver writes OPERATIONS records into its
@@ -1194,6 +1683,120 @@ TEST_F(HttpMetricsTest, ADegradeVerdictLowersMaxTokensToTheCap) {
   EXPECT_EQ(probe.usages[0].completion_tokens, 1u);
 }
 
+// ---- The quota stage on the paths where a team limit could leak ----------
+// (tenant-limits review, 2026-12-27). The quota provider is an IdentityProbe
+// whose table names the quota stage: it records the same calls.
+
+// A client that resets the connection mid-stream ends the request by abort.
+// The quota stage admitted it, so it gets exactly one release, with the id its
+// admit saw and TND_FINISH_ABORT. A paid limit that counts requests in flight
+// would otherwise keep the team's count raised until restart.
+TEST_F(HttpMetricsTest, AStreamTheClientAbortsReleasesTheQuotaStageOnce) {
+  fwd_.finish_after = 1000;
+  fwd_.step_delay_ms.store(200);
+  IdentityProbe quota;
+  quota.table.stage = TND_ADMIT_STAGE_QUOTA;
+  quota_ = &quota.table;
+  quota_ctx_ = &quota;
+  start_server(true, {});
+  const std::string body = chat_body(true, 100);
+  const std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                          "Content-Type: application/json\r\nContent-Length: " +
+                          std::to_string(body.size()) + "\r\n\r\n" + body;
+  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(fd, 0);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(static_cast<uint16_t>(port_));
+  addr.sin_addr.s_addr = ::inet_addr("127.0.0.1");
+  ASSERT_EQ(::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)), 0);
+  ASSERT_EQ(::send(fd, req.data(), req.size(), 0), static_cast<ssize_t>(req.size()));
+  timeval tv{};
+  tv.tv_sec = 5; // a test wait, UNMEASURED
+  ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  std::string got;
+  char buf[4096];
+  while (got.find("\"content\":\"x") == std::string::npos) {
+    const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+    ASSERT_GT(n, 0) << "the stream ended or stalled before a token: " << got;
+    got.append(buf, static_cast<size_t>(n));
+  }
+  struct linger lg;
+  lg.l_onoff = 1;
+  lg.l_linger = 0; // close() sends RST, so the next stream write fails
+  ::setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+  ::close(fd);
+  ASSERT_TRUE(wait_releases(quota, 1));
+  std::this_thread::sleep_for(std::chrono::milliseconds(200)); // a second release would land here
+  std::lock_guard<std::mutex> lk(quota.mu);
+  EXPECT_EQ(quota.bad_ctx, 0);
+  ASSERT_EQ(quota.ids.size(), 1u) << "one quota call per request";
+  ASSERT_EQ(quota.released.size(), 1u) << "an aborted stream releases the quota stage exactly once";
+  EXPECT_EQ(quota.released[0], quota.ids[0]);
+  EXPECT_EQ(quota.usages[0].finish_reason, TND_FINISH_ABORT);
+  EXPECT_LT(quota.usages[0].completion_tokens, 100u) << "the abort ended it, not max_tokens";
+}
+
+// A quota DEGRADE with TND_DEGRADE_MAX_TOKENS lowers max_tokens to its cap,
+// as the identity stage's does: 1 token and "length", in the response and in
+// the quota release.
+TEST_F(HttpMetricsTest, AQuotaDegradeLowersMaxTokensToTheCap) {
+  fwd_.finish_after = 1000;
+  IdentityProbe quota;
+  quota.table.stage = TND_ADMIT_STAGE_QUOTA;
+  quota.verdict = TND_ADMIT_DEGRADE;
+  quota.max_tokens_cap = 1;
+  quota_ = &quota.table;
+  quota_ctx_ = &quota;
+  start_server(true, {});
+  auto c = client();
+  for (const char *path : {"/v1/chat/completions", "/v1/completions"}) {
+    const bool chat_route = std::string(path) == "/v1/chat/completions";
+    auto res = c.Post(path, chat_route ? chat_body(false) : completion_body(false), "application/json");
+    ASSERT_TRUE(res);
+    ASSERT_EQ(res->status, 200) << res->body;
+    const auto j = nlohmann::json::parse(res->body);
+    EXPECT_EQ(j["usage"]["completion_tokens"].get<int>(), 1) << path << ": max_tokens 4 in the body, cap 1";
+    EXPECT_EQ(j["choices"][0]["finish_reason"].get<std::string>(), "length") << path;
+  }
+  ASSERT_TRUE(wait_releases(quota, 2));
+  std::lock_guard<std::mutex> lk(quota.mu);
+  for (const tnd_usage &u : quota.usages) {
+    EXPECT_EQ(u.finish_reason, TND_FINISH_LENGTH);
+    EXPECT_EQ(u.completion_tokens, 1u);
+  }
+}
+
+// The identity stage's second call (the one with the model) rejects: the
+// request ends there. The quota stage is never asked and owes no release, and
+// the identity stage gets none either (its last call rejected).
+TEST_F(HttpMetricsTest, AnIdentityRejectOnTheSecondCallNeverAsksTheQuotaStage) {
+  IdentityProbe identity;
+  identity.model_rejects = true;
+  IdentityProbe quota;
+  quota.table.stage = TND_ADMIT_STAGE_QUOTA;
+  quota_ = &quota.table;
+  quota_ctx_ = &quota;
+  start_server(true, {}, &identity.table, &identity);
+  auto c = client();
+  for (const char *path : {"/v1/chat/completions", "/v1/completions"}) {
+    const bool chat_route = std::string(path) == "/v1/chat/completions";
+    auto res = c.Post(path, chat_route ? chat_body(false) : completion_body(false), "application/json");
+    ASSERT_TRUE(res);
+    EXPECT_EQ(res->status, 403) << path << ": " << res->body;
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(200)); // a release would land here, UNMEASURED
+  {
+    std::lock_guard<std::mutex> lk(identity.mu);
+    EXPECT_EQ(identity.paths.size(), 4u) << "two identity calls per request";
+    EXPECT_TRUE(identity.released.empty()) << "the identity stage's last call rejected";
+  }
+  std::lock_guard<std::mutex> lk(quota.mu);
+  EXPECT_TRUE(quota.paths.empty()) << "a request the identity stage refused never reaches the quota stage";
+  EXPECT_TRUE(quota.released.empty());
+  EXPECT_EQ(total_terminals(), 0u) << "nothing reached the engine";
+}
+
 // A body that does not parse ends the request between the two identity calls.
 // The first call is then the last one, and it admitted, so the stage gets one
 // release, with the id that call saw (admission.h). It never gets req_id 0.
@@ -1320,6 +1923,66 @@ TEST_F(HttpMetricsTest, ChunkedPostBodyIsStillRead) {
       5000);
   ASSERT_TRUE(r.complete) << r.head;
   EXPECT_EQ(r.status, 200) << r.body;
+}
+
+// each SSE frame of a streamed /v1/completions reply is a
+// text_completion chunk with choices[0].text; the chat stream keeps its
+// chat.completion.chunk delta frames.
+TEST_F(HttpMetricsTest, StreamedCompletionsUseTextCompletionChunks) {
+  start_server();
+  auto c = client();
+  // Every JSON frame of an SSE body, [DONE] excluded.
+  auto frames = [](const std::string &body) {
+    std::vector<nlohmann::json> out;
+    size_t pos = 0;
+    while ((pos = body.find("data: ", pos)) != std::string::npos) {
+      pos += 6;
+      const size_t end = body.find("\n\n", pos);
+      const std::string payload = body.substr(pos, end - pos);
+      if (payload != "[DONE]") out.push_back(nlohmann::json::parse(payload));
+      if (end == std::string::npos) break;
+      pos = end;
+    }
+    return out;
+  };
+
+  auto comp = c.Post("/v1/completions",
+                     "{\"model\":\"m\",\"prompt\":\"hi\",\"max_tokens\":4,"
+                     "\"stream\":true,\"stream_options\":{\"include_usage\":true}}",
+                     "application/json");
+  ASSERT_TRUE(comp);
+  ASSERT_EQ(comp->status, 200) << comp->body;
+  const auto cf = frames(comp->body);
+  ASSERT_GE(cf.size(), 3u) << comp->body;  // >= 1 text frame, the final, usage
+  for (size_t i = 0; i < cf.size(); ++i) {
+    const auto &f = cf[i];
+    EXPECT_EQ(f["object"], "text_completion") << f.dump();
+    if (f["choices"].empty()) {
+      EXPECT_EQ(i, cf.size() - 1) << "only the usage chunk has no choices";
+      EXPECT_TRUE(f.contains("usage"));
+      continue;
+    }
+    const auto &ch = f["choices"][0];
+    EXPECT_FALSE(ch.contains("delta")) << f.dump();
+    EXPECT_TRUE(ch["text"].is_string()) << f.dump();
+    EXPECT_TRUE(ch["logprobs"].is_null()) << f.dump();
+  }
+  const auto &last = cf[cf.size() - 2]["choices"][0];
+  EXPECT_TRUE(last["finish_reason"].is_string()) << cf[cf.size() - 2].dump();
+  EXPECT_TRUE(cf[0]["choices"][0]["finish_reason"].is_null());
+
+  auto chat = c.Post("/v1/chat/completions", chat_body(true), "application/json");
+  ASSERT_TRUE(chat);
+  ASSERT_EQ(chat->status, 200) << chat->body;
+  const auto hf = frames(chat->body);
+  ASSERT_GE(hf.size(), 2u) << chat->body;
+  for (const auto &f : hf) {
+    EXPECT_EQ(f["object"], "chat.completion.chunk") << f.dump();
+    ASSERT_FALSE(f["choices"].empty()) << f.dump();
+    EXPECT_TRUE(f["choices"][0].contains("delta")) << f.dump();
+    EXPECT_FALSE(f["choices"][0].contains("text")) << f.dump();
+  }
+  EXPECT_TRUE(hf.back()["choices"][0]["finish_reason"].is_string());
 }
 
 TEST_F(HttpMetricsTest, AllFourSubmitSitesProduceExactlyOneSuccessEach) {
@@ -3389,6 +4052,318 @@ TEST_F(HttpMetricsTest, AFinishedStreamKeepsTheConnectionOpen) {
     EXPECT_EQ(second.rfind("HTTP/1.1 200", 0), 0u) << s.first << "\n" << second;
     ::close(fd);
   }
+}
+
+// ---- KV events over the served routes (csrc/server/kv_events.h) ------------
+
+namespace {
+// Every event of every message that arrives within `ms`.
+std::vector<nlohmann::json> kv_events_within(int fd, int ms) {
+  timeval tv{ms / 1000, (ms % 1000) * 1000};
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  std::vector<nlohmann::json> out;
+  tnd_test_kv::Message m;
+  while (tnd_test_kv::read_message(fd, m))
+    out.insert(out.end(), m.batch[1].begin(), m.batch[1].end());
+  return out;
+}
+std::string ids_prompt_body(int first_id, int n, const std::string &extra) {
+  std::string ids;
+  for (int i = 0; i < n; ++i) ids += (i ? "," : "") + std::to_string(first_id + i);
+  return "{\"model\":\"test-model\",\"prompt\":[" + ids + "],\"max_tokens\":2" + extra + "}";
+}
+} // namespace
+
+// A request stores its full blocks; a subscriber on loopback gets them as
+// BlockStored with the request's own token ids. The same prompt under a
+// cache_salt is cached under another key and is announced to nobody.
+TEST_F(HttpMetricsTest, KvEventsCarryAServedRequestsBlocksAndNoSaltedOnes) {
+  KvEventsConfig kv;
+  kv.enabled = true;
+  kv.port = 0;
+  loop_->enable_kv_events(kv, "test-model");
+  ASSERT_TRUE(loop_->kv_events_on());
+  start_server();
+  const int fd = tnd_test_kv::connect_to(loop_->kv_event_publisher()->port());
+  ASSERT_GE(fd, 0);
+  ASSERT_TRUE(tnd_test_kv::subscribe(fd, "kv@test-model"));
+  tnd_test_kv::wait_subscribers(*loop_->kv_event_publisher(), 1);
+
+  auto c = client();
+  // 40 token ids, 16 per block: blocks 0 and 1 fill; 2 generated tokens do not fill block 2.
+  auto r = c.Post("/v1/completions", ids_prompt_body(100, 40, ""), "application/json");
+  ASSERT_TRUE(r != nullptr);
+  ASSERT_EQ(r->status, 200) << r->body;
+  std::vector<nlohmann::json> ev = kv_events_within(fd, 500);
+  std::vector<int> tokens;
+  std::vector<uint64_t> hashes;
+  for (const auto &e : ev) {
+    ASSERT_EQ(e["type"], "BlockStored") << e.dump();
+    EXPECT_EQ(e["block_size"], 16);
+    EXPECT_EQ(e["medium"], "GPU");
+    for (const auto &t : e["token_ids"]) tokens.push_back(t.get<int>());
+    for (const auto &h : e["block_hashes"]) hashes.push_back(h.get<uint64_t>());
+  }
+  ASSERT_EQ(hashes.size(), 2u);
+  ASSERT_EQ(tokens.size(), 32u);
+  for (int i = 0; i < 32; ++i) EXPECT_EQ(tokens[i], 100 + i);
+  EXPECT_TRUE(ev[0]["parent_block_hash"].is_null());
+  EXPECT_NE(hashes[0], hashes[1]);
+
+  // The same prompt again: a cache hit stores nothing new, so nothing is announced.
+  r = c.Post("/v1/completions", ids_prompt_body(100, 40, ""), "application/json");
+  ASSERT_EQ(r->status, 200);
+  EXPECT_TRUE(kv_events_within(fd, 300).empty());
+
+  // The same prompt under a salt: two new blocks are cached, under the salted key, and not announced.
+  r = c.Post("/v1/completions", ids_prompt_body(100, 40, ",\"cache_salt\":\"tenant-a\""),
+             "application/json");
+  ASSERT_EQ(r->status, 200) << r->body;
+  EXPECT_TRUE(kv_events_within(fd, 300).empty());
+
+  // Another prompt without a salt is announced again.
+  r = c.Post("/v1/completions", ids_prompt_body(500, 16, ""), "application/json");
+  ASSERT_EQ(r->status, 200);
+  ev = kv_events_within(fd, 500);
+  ASSERT_EQ(ev.size(), 1u);
+  EXPECT_EQ(ev[0]["token_ids"][0], 500);
+
+  // POST /tnd/reset_prefix_cache runs on an HTTP thread and gives AllBlocksCleared.
+  r = c.Post("/tnd/reset_prefix_cache", "", "application/json");
+  ASSERT_TRUE(r != nullptr);
+  ev = kv_events_within(fd, 500);
+  ASSERT_EQ(ev.size(), 1u) << r->status;
+  EXPECT_EQ(ev[0]["type"], "AllBlocksCleared");
+
+  const auto m = c.Get("/metrics");
+  ASSERT_TRUE(m != nullptr);
+  EXPECT_NE(m->body.find("tnd_kv_events_subscribers{model_name=\"test-model\"} 1\n"), std::string::npos)
+      << m->body;
+  EXPECT_NE(m->body.find("tnd_kv_events_ring_dropped_total{model_name=\"test-model\"} 0\n"),
+            std::string::npos);
+  ::close(fd);
+}
+
+// With events off (the default) GET /metrics has no tnd_kv_events family.
+TEST_F(HttpMetricsTest, KvEventsOffAddNoMetricFamily) {
+  start_server();
+  auto c = client();
+  const auto m = c.Get("/metrics");
+  ASSERT_TRUE(m != nullptr);
+  EXPECT_EQ(m->body.find("tnd_kv_events"), std::string::npos);
+  EXPECT_FALSE(loop_->kv_events_on());
+}
+
+// Plain events carry token ids, so they do not start beside an identity provider.
+TEST_F(HttpMetricsTest, KvEventsWithAnIdentityProviderRefuseToStart) {
+  KvEventsConfig kv;
+  kv.enabled = true;
+  kv.port = 0;
+  loop_->enable_kv_events(kv, "test-model");
+  IdentityProbe probe;
+  loop_->start();
+  server_.reset(new HttpServer(*loop_, *tmpl_, *tok_, "test-model", "127.0.0.1", 0, page_.get(),
+                               ServerSamplingParams{}));
+  server_->set_identity_provider(&probe.table, &probe);
+  EXPECT_THROW(server_->prepare_and_bind(), std::runtime_error);
+}
+
+// The body's session_id (vLLM's field), or the x-session-id header without one,
+// names the session in the request's stored events. A request without either
+// carries none. A session_id that is not a string is a 400.
+TEST_F(HttpMetricsTest, KvEventsCarryTheRequestsSessionId) {
+  KvEventsConfig kv;
+  kv.enabled = true;
+  kv.port = 0;
+  loop_->enable_kv_events(kv, "test-model");
+  start_server();
+  const int fd = tnd_test_kv::connect_to(loop_->kv_event_publisher()->port());
+  ASSERT_GE(fd, 0);
+  ASSERT_TRUE(tnd_test_kv::subscribe(fd, "kv@"));
+  tnd_test_kv::wait_subscribers(*loop_->kv_event_publisher(), 1);
+  auto c = client();
+
+  auto r = c.Post("/v1/completions", ids_prompt_body(100, 32, ",\"session_id\":\"conv-a\""),
+                  "application/json");
+  ASSERT_TRUE(r != nullptr);
+  ASSERT_EQ(r->status, 200) << r->body;
+  std::vector<nlohmann::json> ev = kv_events_within(fd, 500);
+  ASSERT_FALSE(ev.empty());
+  for (const auto &e : ev) EXPECT_EQ(e["session_id"], "conv-a") << e.dump();
+
+  httplib::Headers h{{"x-session-id", "conv-b"}};
+  r = c.Post("/v1/completions", h, ids_prompt_body(300, 32, ""), "application/json");
+  ASSERT_EQ(r->status, 200) << r->body;
+  ev = kv_events_within(fd, 500);
+  ASSERT_FALSE(ev.empty());
+  for (const auto &e : ev) EXPECT_EQ(e["session_id"], "conv-b") << e.dump();
+
+  r = c.Post("/v1/completions", ids_prompt_body(500, 32, ""), "application/json");
+  ASSERT_EQ(r->status, 200);
+  ev = kv_events_within(fd, 500);
+  ASSERT_FALSE(ev.empty());
+  for (const auto &e : ev) EXPECT_FALSE(e.contains("session_id")) << e.dump();
+
+  // The chat route reads the same field.
+  r = c.Post("/v1/chat/completions",
+             "{\"model\":\"test-model\",\"max_tokens\":2,\"session_id\":\"conv-c\",\"messages\":"
+             "[{\"role\":\"user\",\"content\":\"one two three four five six seven eight nine ten eleven "
+             "twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty\"}]}",
+             "application/json");
+  ASSERT_EQ(r->status, 200) << r->body;
+  ev = kv_events_within(fd, 500);
+  ASSERT_FALSE(ev.empty()) << "the chat prompt filled no block";
+  for (const auto &e : ev) EXPECT_EQ(e["session_id"], "conv-c") << e.dump();
+
+  r = c.Post("/v1/completions", ids_prompt_body(700, 32, ",\"session_id\":7"), "application/json");
+  ASSERT_TRUE(r != nullptr);
+  EXPECT_EQ(r->status, 400) << r->body;
+  ::close(fd);
+}
+
+// With events off a session_id is read and dropped: the request is served as before.
+TEST_F(HttpMetricsTest, ASessionIdWithKvEventsOffChangesNothing) {
+  start_server();
+  auto c = client();
+  auto r = c.Post("/v1/completions", ids_prompt_body(100, 32, ",\"session_id\":\"conv-a\""),
+                  "application/json");
+  ASSERT_TRUE(r != nullptr);
+  EXPECT_EQ(r->status, 200) << r->body;
+  EXPECT_FALSE(loop_->bind_kv_session(1, "conv-a"));
+}
+
+// ---- The replay: TND's token ids against a reference tokenizer ---
+//
+// A KV-aware router tokenizes a request itself and computes its block keys from
+// those ids, so a server's cached block is found only when the server's ids, in
+// the server's blocks, are the same. This test sends every request of a file
+// through the HTTP routes of a server with the real tokenizer and chat template
+// of a model, and compares the token ids of the stored KV events with the ids
+// the file carries. tests/server_kv_replay_reference.py writes the file.
+//
+// Off by default: it needs a model's tokenizer files and a request file.
+//   TND_KV_REPLAY_MODEL_DIR=<dir with tokenizer.json> TND_KV_REPLAY_FILE=<jsonl>
+//   ./tnd_paged_core_tests --gtest_also_run_disabled_tests
+//       --gtest_filter=HttpKvReplay.DISABLED_TokenIdsMatchTheReference
+TEST(HttpKvReplay, DISABLED_TokenIdsMatchTheReference) {
+  const char *model_dir = std::getenv("TND_KV_REPLAY_MODEL_DIR");
+  const char *file = std::getenv("TND_KV_REPLAY_FILE");
+  if (model_dir == nullptr || file == nullptr)
+    GTEST_SKIP() << "set TND_KV_REPLAY_MODEL_DIR and TND_KV_REPLAY_FILE";
+  const int block = 16;
+  auto tok = tnd::tokenize::Tokenizer::from_pretrained(model_dir);
+  ASSERT_NE(tok, nullptr) << model_dir;
+  ChatTemplate tmpl(tok->chat_template(), "", "");
+  StubForward fwd;
+  fwd.finish_after = 1;
+  ServeConfig cfg;
+  cfg.num_blocks = 1024; // 16,384 tokens: a 3,000-token prompt fits with room
+  cfg.block_size = block;
+  cfg.max_num_seqs = 8;
+  cfg.max_num_tokens = 8192;
+  ServeLoop loop(cfg, std::ref(fwd),
+                 [](const std::vector<int32_t> &ids) { return std::string(ids.size(), 'x'); }, nullptr);
+  KvEventsConfig kv;
+  kv.enabled = true;
+  kv.port = 0;
+  loop.enable_kv_events(kv, "m");
+  loop.start();
+  HttpServer server(loop, tmpl, *tok, "m", "127.0.0.1", 0, nullptr, ServerSamplingParams{});
+  const int port = server.prepare_and_bind();
+  ASSERT_GT(port, 0);
+  std::thread serve([&] { server.listen_after_bind(); });
+  const int fd = tnd_test_kv::connect_to(loop.kv_event_publisher()->port());
+  ASSERT_GE(fd, 0);
+  ASSERT_TRUE(tnd_test_kv::subscribe(fd, "kv@"));
+  tnd_test_kv::wait_subscribers(*loop.kv_event_publisher(), 1);
+  timeval tv{5, 0};
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  httplib::Client c("127.0.0.1", port);
+  c.set_read_timeout(30, 0);
+
+  std::FILE *in = std::fopen(file, "r");
+  ASSERT_NE(in, nullptr) << file;
+  int64_t requests = 0, refused = 0, same = 0, differ = 0, blocks = 0, short_events = 0;
+  std::vector<std::string> examples;
+  std::string line;
+  char buf[1 << 16];
+  const auto read_line = [&]() {
+    line.clear();
+    while (std::fgets(buf, sizeof buf, in) != nullptr) {
+      line += buf;
+      if (!line.empty() && line.back() == '\n') return true;
+    }
+    return !line.empty();
+  };
+  while (read_line()) {
+    const nlohmann::json rec = nlohmann::json::parse(line);
+    const std::vector<int32_t> want = rec["ids"].get<std::vector<int32_t>>();
+    const size_t full = want.size() / block;
+    const bool chat = rec["route"] == "chat";
+    ++requests;
+    const auto r = c.Post(chat ? "/v1/chat/completions" : "/v1/completions", rec["body"].dump(),
+                          "application/json");
+    ASSERT_TRUE(r != nullptr) << "request " << requests;
+    if (r->status != 200) {
+      ++refused;
+      if (examples.size() < 8)
+        examples.push_back("request " + std::to_string(requests) + ": HTTP " +
+                           std::to_string(r->status) + " " + r->body.substr(0, 200));
+      continue;
+    }
+    // Every full prompt block is stored once (the cache is reset after each
+    // request). Read stored events until that many ids arrived.
+    std::vector<int32_t> got;
+    tnd_test_kv::Message m;
+    while (got.size() < full * block && tnd_test_kv::read_message(fd, m))
+      for (const auto &e : m.batch[1])
+        if (e["type"] == "BlockStored")
+          for (const auto &t : e["token_ids"]) got.push_back(t.get<int32_t>());
+    if (got.size() < full * block) ++short_events;
+    const nlohmann::json usage = nlohmann::json::parse(r->body).value("usage", nlohmann::json::object());
+    const int64_t served_len = usage.value("prompt_tokens", int64_t{-1});
+    got.resize(std::min(got.size(), full * block)); // a block past the prompt holds generated ids
+    const bool ok = served_len == static_cast<int64_t>(want.size()) && got.size() == full * block &&
+                    std::equal(got.begin(), got.end(), want.begin());
+    blocks += static_cast<int64_t>(full);
+    if (ok) {
+      ++same;
+    } else {
+      ++differ;
+      if (examples.size() < 8) {
+        size_t at = 0;
+        while (at < got.size() && at < want.size() && got[at] == want[at]) ++at;
+        std::string ex = "request " + std::to_string(requests) + " (" + rec["route"].get<std::string>() +
+                         "): reference " + std::to_string(want.size()) + " tokens, served " +
+                         std::to_string(served_len) + "; first difference at token " + std::to_string(at);
+        if (at < got.size() && at < want.size())
+          ex += ": reference id " + std::to_string(want[at]) + " (\"" + tok->decode({want[at]}, false) +
+                "\"), served id " + std::to_string(got[at]) + " (\"" + tok->decode({got[at]}, false) + "\")";
+        examples.push_back(ex);
+      }
+    }
+    // Forget every block, so the next request stores all of its own.
+    const auto reset = c.Post("/tnd/reset_prefix_cache", "", "application/json");
+    ASSERT_TRUE(reset != nullptr);
+    bool cleared = false;
+    while (!cleared && tnd_test_kv::read_message(fd, m))
+      for (const auto &e : m.batch[1]) cleared = cleared || e["type"] == "AllBlocksCleared";
+    ASSERT_TRUE(cleared) << "no AllBlocksCleared after request " << requests;
+  }
+  std::fclose(in);
+  ::close(fd);
+  server.stop();
+  serve.join();
+  loop.stop();
+  std::printf("[kv-replay] model %s: %lld requests, %lld identical, %lld different, %lld refused; "
+              "%lld full blocks of %d tokens compared; %lld requests with fewer events than blocks\n",
+              model_dir, static_cast<long long>(requests), static_cast<long long>(same),
+              static_cast<long long>(differ), static_cast<long long>(refused),
+              static_cast<long long>(blocks), block, static_cast<long long>(short_events));
+  for (const std::string &e : examples) std::printf("[kv-replay]   %s\n", e.c_str());
+  EXPECT_EQ(differ, 0);
+  EXPECT_EQ(refused, 0);
+  EXPECT_GT(requests, 0);
 }
 
 // A served run with no EVENTS provider, for a before/after comparison of a change to the serve

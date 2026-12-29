@@ -43,6 +43,7 @@
 #include "csrc/core/engine_core.h"
 #include "csrc/core/scheduler_core.h"
 #include "csrc/distributed/convoy_coordinator.h"
+#include "csrc/server/kv_events.h"
 // RankContext + the NativePlacement seam. Both are host-only and vendor-free
 // (csrc/distributed/rank_context.h includes only rank_mesh.h + the standard
 // library; native_placement.h adds <mutex>), so they compile into the CUDA-free
@@ -73,6 +74,18 @@ namespace server {
 // a compile happened in: the convoy's step under EP (tnd::convoy_last_step),
 // this count otherwise. One relaxed increment per launched step.
 int64_t served_step_count();
+
+#ifdef TND_TESTING
+// Test-only rank-failure fault seam. ServeLoop calls the hook at
+// three named points: "between_steps", "before_exchange" (just before the
+// convoy rendezvous), "in_prefill" (a step that carries prompt rows). Compiled only
+// into tnd_server_engine_testing; production builds have no hook code and the
+// same ServeLoop layout. The fault actions live in tests/fault/.
+using FaultHookFn =
+    std::function<void(const char *point, int32_t rank, int64_t step)>;
+void set_fault_hook_for_test(FaultHookFn fn);
+void reset_fault_hook_for_test();
+#endif
 
 struct ServeConfig {
   int num_blocks = 256, block_size = 16, max_num_seqs = 64,
@@ -212,6 +225,34 @@ int32_t depth_cap_bucket(int32_t start);
 // multiple of block_size, not below floor_rows.
 int32_t depth_cap_rows(int64_t prompt_rows, double measured_fit, int32_t block_size,
                        int32_t floor_rows);
+// Row-cap arithmetic used by ServeLoop::recover_forward_oom_:
+// oom_row_cap_rows: rows x depth_cap_fit(measured_fit) rounded down, not below
+// one row. Below `rows` for every rows > 1.
+int32_t oom_row_cap_rows(int32_t rows, double measured_fit);
+// oom_retry_limit: how often one request may be put back by steps that are
+// retried smaller. It is the number of cuts that take the largest step to the
+// smallest at the slowest rate, a fit fraction of 0.9: max_rows rows down to
+// one (oom_row_cap_rows), plus max_prompt_rows prompt rows down to one block
+// (depth_cap_rows), plus one. No run of failures that still shrinks the step
+// is longer, so the limit only ends a run that does not shrink it. The count
+// is per run: kOomCapSteps steps with no out-of-memory forget it.
+int32_t oom_retry_limit(int32_t max_rows, int32_t max_prompt_rows, int32_t block_size);
+// oom_row_cap_span_next: how many steps the row cap stays, set at a failure that
+// cuts the rows. `span` is the span so far (0: no cap was ever set), `first` the
+// span of a first cap. A cap that had lifted (`cap_in_force` false) when the
+// step ran out again stays twice as long. Not when this same failure just took
+// the cap away (`run_undone`: a request used up its retries and the caps of its
+// run were dropped): the cap had not lifted, so its span is not doubled.
+int32_t oom_row_cap_span_next(int32_t span, bool cap_in_force, bool run_undone, int32_t first);
+// oom_row_cap_climb: the row cap after a run of steps that filled it and did not
+// run out of memory: one eighth more, at least one row. 0 (no cap) once it
+// reaches max_rows, the most rows a step carries without a cap.
+int32_t oom_row_cap_climb(int32_t cap, int32_t max_rows);
+// oom_row_cap_climb_every_next: how many full steps the cap waits before its
+// next climb, set at an out-of-memory. `every` is the wait so far (0: none yet),
+// `first` the first wait. When the cap had climbed since it was last cut
+// (`climbed`), the climb is what ran out, so the wait doubles, up to `longest`.
+int32_t oom_row_cap_climb_every_next(int32_t every, bool climbed, int32_t first, int32_t longest);
 
 class ServeLoop {
 public:
@@ -335,6 +376,27 @@ public:
   // False under the EP convoy. For the owner's start-up line.
   bool drain_supported() const { return convoy_ == nullptr; }
 
+  // KV events for KV-aware routers (csrc/server/kv_events.h). Call before
+  // start(), at most once, with a configuration whose `enabled` is true. It
+  // sizes the ring from this loop's own step bound, binds the endpoint and
+  // attaches the ring to the engine. Throws std::runtime_error when the address
+  // cannot be bound or the loop already runs, std::invalid_argument with
+  // prefix caching off (there is nothing to announce).
+  void enable_kv_events(const KvEventsConfig &cfg, const std::string &model_name);
+  bool kv_events_on() const { return kv_publisher_ != nullptr; }
+  // Remember the session id of the request that will be submitted under
+  // `req_id` (from reserve_req_id()); its stored KV events then carry it. False,
+  // and nothing kept, with events off, an empty id or one over
+  // KvSessionTable::kMaxBytes. HTTP threads call it, before submit.
+  bool bind_kv_session(uint64_t req_id, const std::string &session_id) {
+    return kv_sessions_ != nullptr && kv_sessions_->bind(req_id, session_id);
+  }
+  // The publisher's own families for GET /metrics; empty when events are off.
+  std::string kv_events_prometheus(const std::string &model_name) const {
+    return kv_publisher_ ? kv_publisher_->prometheus(model_name) : std::string();
+  }
+  const KvEventPublisher *kv_event_publisher() const { return kv_publisher_.get(); }
+
   // Unrecoverable-driver-failure hook. The loop can close acceptance and drain
   // by itself, but it does not own the HTTP accept loop — without this the
   // socket would stay bound after the driver died and every new connection
@@ -457,6 +519,8 @@ public:
   // publish it into the metrics page before readiness (§1.5 step 13a).
   int32_t num_total_blocks() const;
   int32_t num_free_blocks() const;
+  // Each KV block's state in id order (BlockManager::block_states). Any thread.
+  void block_states(std::vector<uint8_t> *out) const { engine_.block_states(out); }
   struct RouterSnapshot {
     int64_t seats, host_seats, kv_free_blocks, host_free_blocks, waiting, conversations;
   };
@@ -563,6 +627,9 @@ public:
   int32_t kv_fit_cap_linger_steps() const { return engine_.fit_cap_linger_steps(); }
   int32_t lpm_age_steps() const { return engine_.lpm_age_steps(); }
   bool lpm_hold() const { return engine_.lpm_hold(); }
+  bool lpm_linear_aging() const { return engine_.lpm_linear_aging(); }
+  bool kv_gpu_fit_arrival_order() const { return engine_.kv_gpu_fit_arrival_order(); }
+  bool kv_row_bound_aging() const { return engine_.kv_row_bound_aging(); }
   // Stay set (TND_KV_STAY_SET, TND_KV_STAY_ROUNDS).
   bool kv_stay_set() const { return engine_.kv_stay_set(); }
   void set_prefill_memory_cap(int32_t rows) { engine_.set_prefill_memory_cap(rows); }
@@ -735,6 +802,8 @@ public:
   std::string oom_prometheus() const;
   // The prompt-row cap in force after an out-of-memory (0 = none).
   int32_t oom_prefill_cap() const { return engine_.oom_prefill_cap(); }
+  // Rows per step while the out-of-memory row cap is in force; 0 = no cap.
+  int32_t oom_row_cap() const { return engine_.oom_row_cap(); }
   // Prompt rows per step capped by context depth:
   // learned after
   // an out-of-memory, or seeded by tnd.serve at load. Before start() or
@@ -767,6 +836,11 @@ public:
   // TEST-ONLY: rows the scheduler held back behind a verify frame because the
   // request was below its EOS floor (SchedulerCore::num_eos_floor_waits).
   int64_t eos_floor_waits_for_test() const { return engine_.eos_floor_waits(); }
+  // TEST-ONLY: the tenant the scheduler holds for a live request
+  // (SchedulerCore::request_tenant); 0 for no tenant and for an unknown id.
+  uint64_t request_tenant_for_test(uint64_t req_id) const {
+    return engine_.request_tenant(req_id);
+  }
   // Stats, driver thread: EOS-cut rows the async loop marked for rollback (the
   // request kept running on the row's spec slot) and dropped (it had finished,
   // been aborted or lost the slot), mark_surviving_cuts_. No log line prints
@@ -1124,8 +1198,21 @@ private:
   void log_window_plane_stats();
   // The forward of step `s` raised ForwardOutOfMemory and nothing of it was
   // folded. Collect a step still in flight, undo `s` in the engine
-  // (EngineCore::undo_failed_rows): a request's first out-of-memory puts it
-  // back in the waiting queue, its second fails it with error_code="oom".
+  // (EngineCore::undo_failed_rows). A step that is retried smaller puts every
+  // row back, at most oom_retry_limit times per request. A step that cannot
+  // be made smaller (one row, prompt rows at one block) gives each request
+  // one more retry, then fails it with error_code="oom".
+  // What is made smaller:
+  //  - the step's rows (EngineCore::set_oom_row_cap: rows x e.fit_fraction),
+  //    when the sampler ran out (e.in_sampling) or the prompt rows cannot
+  //    shrink, and the step has more than one row. The cap lifts after
+  //    kOomCapSteps steps with no further out-of-memory; each time it has to
+  //    come back that span doubles, and a quiet span after it lifted forgets
+  //    the doubling. Off the EP convoy only.
+  //  - else its prompt rows, as below.
+  // A request failed at the end of a run of failures shows that the run's
+  // caps were not what it lacked: the row cap and the depth caps go back to
+  // what they were before the run (oom_chain_caps_).
   // A step whose prompt rows can shrink teaches the engine a depth cap
   // (EngineCore::learn_prefill_depth_cap): chunks that start at the step's
   // deepest prefill start, rounded down to a power of two, carry at most its
@@ -1318,8 +1405,56 @@ private:
   std::atomic<uint64_t> oom_events_{0};
   std::atomic<uint64_t> oom_requeued_rows_{0};
   std::atomic<uint64_t> oom_failed_rows_{0};
-  std::unordered_set<uint64_t> oom_retried_;  // requests already requeued once
+  std::unordered_set<uint64_t> oom_retried_;  // requests already retried by a step that could not shrink
+  // Times each request was put back by a step that was retried smaller.
+  std::unordered_map<uint64_t, int32_t> oom_requeues_;
   int32_t oom_cap_steps_left_ = 0;            // steps until the prompt-row cap lifts
+  // The row cap (EngineCore::set_oom_row_cap): steps until it lifts, and the
+  // span it was last set for (doubles each time the cap has to come back).
+  int32_t oom_row_cap_steps_left_ = 0;
+  int32_t oom_row_cap_span_ = 0;
+  // Steps since the row cap lifted until its span is forgotten (one span).
+  int32_t oom_row_cap_idle_left_ = 0;
+  // Steps with no out-of-memory until the requeue counts are forgotten.
+  int32_t oom_quiet_left_ = 0;
+  // The row cap climbs back while steps succeed (oom_row_cap_climb): full steps
+  // until the next climb, the wait between climbs, and whether the cap climbed
+  // since it was last cut. One A100-40, 2026-12-26: four kinds of burst cut the
+  // cap 165 -> 145 -> 38 -> 22 and it stayed near 22 for 256 to 512 steps,
+  // though steps of 145 rows had run before.
+  int32_t oom_row_cap_climb_left_ = 0;
+  int32_t oom_row_cap_climb_every_ = 0;
+  bool oom_row_cap_climbed_ = false;
+  // One step of `rows` rows with no out-of-memory: the step caps and the counts
+  // above count down, and a step that filled the row cap counts towards its climb.
+  void oom_caps_step_(int32_t rows) {
+    if (oom_cap_steps_left_ > 0 && --oom_cap_steps_left_ == 0)
+      engine_.set_oom_prefill_cap(0); // the steps after an out-of-memory are over
+    if (oom_row_cap_steps_left_ > 0 && --oom_row_cap_steps_left_ == 0) {
+      engine_.set_oom_row_cap(0);
+      oom_row_cap_idle_left_ = oom_row_cap_span_;
+    } else if (oom_row_cap_steps_left_ > 0) {
+      const int32_t cap = engine_.oom_row_cap();
+      // Only a step that filled the cap says the cap can go up.
+      if (cap > 0 && rows >= cap && oom_row_cap_climb_left_ > 0 &&
+          --oom_row_cap_climb_left_ == 0) {
+        const int32_t next = oom_row_cap_climb(cap, cfg_.max_num_seqs);
+        engine_.set_oom_row_cap(next);
+        oom_row_cap_climbed_ = true;
+        oom_row_cap_climb_left_ = oom_row_cap_climb_every_;
+        if (next == 0) { // back at the full step: the cap is lifted, as when its span ends
+          oom_row_cap_steps_left_ = 0;
+          oom_row_cap_idle_left_ = oom_row_cap_span_;
+        }
+      }
+    } else if (oom_row_cap_idle_left_ > 0 && --oom_row_cap_idle_left_ == 0) {
+      oom_row_cap_span_ = 0;
+      oom_row_cap_climb_every_ = 0;
+      oom_row_cap_climbed_ = false;
+    }
+    if (oom_quiet_left_ > 0 && --oom_quiet_left_ == 0)
+      oom_requeues_.clear();
+  }
   // TND_OOM_DEPTH_CAP (default on): an out-of-memory learns a depth cap rather
   // than the 256-step cap.
   bool oom_depth_cap_ = true;
@@ -1332,6 +1467,17 @@ private:
   std::vector<SchedulerCore::PrefillDepthCap> oom_chain_caps_;
   bool oom_chain_open_ = false;
   int32_t oom_chain_quiet_left_ = 0;
+  // The row cap is provisional in the same way: what it was before the run
+  // (cap, steps left, span, steps until the span is forgotten), put back with
+  // the depth caps.
+  int32_t oom_chain_row_cap_ = 0;
+  int32_t oom_chain_row_left_ = 0;
+  int32_t oom_chain_row_span_ = 0;
+  int32_t oom_chain_row_idle_ = 0;
+  // Start a run of failures, or extend the one that is open.
+  void oom_chain_begin_();
+  // A request of the run was failed: every cap the run learned goes.
+  void oom_chain_undo_();
   void oom_chain_step_() {
     if (oom_chain_open_ && --oom_chain_quiet_left_ <= 0) {
       oom_chain_open_ = false;
@@ -1507,6 +1653,12 @@ private:
   // when a provider subscribes to FAULT.
   tnd::plugin_host::EventBus *ev_ops_ = nullptr;
   std::unique_ptr<tnd::plugin_host::FaultWatch> fault_watch_;
+  // KV events: the ring the engine writes and the thread that publishes it.
+  // Both null unless enable_kv_events ran. The ring outlives the publisher,
+  // and stop() detaches it from the engine before either goes.
+  std::unique_ptr<tnd::KvEventRing> kv_ring_;
+  std::unique_ptr<KvSessionTable> kv_sessions_; // outlives the publisher, like the ring
+  std::unique_ptr<KvEventPublisher> kv_publisher_;
   // The clock stamp of this driver iteration's OPERATIONS records: read once,
   // by the first record of the iteration, and cleared when the next one starts.
   uint64_t ev_stamp_ns_ = 0;

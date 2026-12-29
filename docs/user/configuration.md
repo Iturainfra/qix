@@ -30,8 +30,9 @@ have no effect: set the `TND_` keys there. `QIX_CACHE_DIR` and `QIX_ARGS` do app
 | Variable | Stands in for | Default when neither is set | Notes |
 |---|---|---|---|
 | `QIX_MODEL` | `--model` | none | A Hugging Face id or a local path |
-| `QIX_HOST` | `--host` | `127.0.0.1` (loopback only) | `0.0.0.0` listens on every interface. The server has no authentication and no TLS: see [trusted-network.md](trusted-network.md) before you open the port. |
+| `QIX_HOST` | `--host` | `127.0.0.1` (loopback only) | `0.0.0.0` listens on every interface. Set `QIX_API_KEY` too, and `--ssl-certfile` / `--ssl-keyfile` for https: see [trusted-network.md](trusted-network.md) before you open the port. |
 | `QIX_PORT` | `--port` | `8000` | A number from 1 to 65535; any other value stops the launch with exit code `2` |
+| `QIX_API_KEY` | `--api-key` | none (every route open) | One static key: every route but `/health` then needs `Authorization: Bearer <key>`. 1 to 4096 printable ASCII bytes, no space and no `%` (header values are percent-decoded); anything else stops the launch with exit code `2`. Never printed: the settings line says `api-key = set (value not printed)`. `qix-serve` takes the flag off every command line it starts and hands the key on in this variable. A loaded identity plugin replaces it. See [trusted-network.md](trusted-network.md#the-api-key). |
 | `QIX_CACHE_DIR` | `--cache-dir` | `${XDG_CACHE_HOME:-~/.cache}/qix` | The parent of every compile and start-up cache (the table below). A cache whose own variable is set keeps that value. Every process the launch starts gets `QIX_CACHE_DIR` set to the resolved directory. |
 | `QIX_ARGS` | any other flags | none | Split with shell quoting rules (Python's `shlex.split`): `'...'` and `"..."` group words. Nothing expands it in a shell, so `$HOME` or `*` inside it stays as typed. The words go **before** the command line, so a flag on the command line wins. A flag inside `QIX_ARGS` beats the dedicated variable (`QIX_ARGS="--port 9000"` with `QIX_PORT=9001` gives 9000). An unclosed quote stops the launch with exit code `2`. |
 
@@ -80,6 +81,7 @@ filled, then `HF_TOKEN` (whether it is set, never its value) and `HF_HOME`:
 [tnd-serve] settings: host = 0.0.0.0 (env QIX_HOST)
 [tnd-serve] settings: port = 8000 (default)
 [tnd-serve] settings: cache-dir = /srv/qix-cache (env QIX_CACHE_DIR)
+[tnd-serve] settings: api-key = set (value not printed) (env QIX_API_KEY)
 [tnd-serve] settings: extra args = --max-num-seqs 64 (env QIX_ARGS)
 [tnd-serve] settings: FLASHINFER_WORKSPACE_BASE = /srv/qix-cache/flashinfer (from cache-dir)
 [tnd-serve] settings: TND_CUDA_HOME_CACHE = /srv/qix-cache/cuda-home (from cache-dir)
@@ -333,8 +335,8 @@ node, compare against one server per GPU, or serve on GPUs that share a socket.
 |---|---|
 | `TND_SERVING_PROFILE_DIR` | The profile directory, when `--profile-dir` is not given |
 | `TND_SERVE_LOG_DIR` | Where rank logs go in a multi-rank layout (default `/var/log/tnd`, else `/tmp`) |
-| `TND_SERVE_RANK_PORT` | The first rank's port behind the router (default `--port` + 10000) |
-| `TND_SERVE_MASTER_PORT` | The rendezvous port of an EP group (default `$MASTER_PORT`, else 29500) |
+| `TND_SERVE_RANK_PORT` | The first rank's port behind the router; rank `i` listens on this port + `i`. Default: `--port` + 10000, or `--port` - 10000 when that would pass 65535. A value you set is never changed; `qix-serve` refuses one that is not a port number from 1 to 65535, that leaves no room below 65535 for every rank that listens, or that puts a rank on `--port` or on a rendezvous port. |
+| `TND_SERVE_MASTER_PORT` | The first rendezvous base. Each EP or TP group, and each replica copy, gets its own base, and the bases are 10 apart. An EP group listens on base + 1 to base + 3, a TP group on base + 3 and base + 4, a replica copy on none. Default: `$MASTER_PORT`, else 29500 (39500, 49500, 19500 or 9500 when base + 1 to base + 4 of 29500 would hold `--port` or a rank port). A value you set is never changed; `qix-serve` refuses one that is not a port number, that puts a listening port past 65535, or that puts one on `--port` or on a rank port. |
 | `TND_ROUTE_KEY` | The router's placement key: `session` (default), `load` or `pending`. `qix-serve` refuses any other value (`csrc/serve_auto/launch.cpp:277-279`). `tnd-node-router` run by hand also takes `prefix`, through `--route-key` or this variable (`csrc/distributed/node_router_main.cpp:97-104`). |
 | `TND_NODE_ROUTER` | Path of `tnd-node-router`, when it is not on `PATH` or next to `qix-serve` |
 | `TND_SERVE_RANK_CMD` | The command that starts a rank. Default: `tnd-serve-launch --` when that wrapper is on `PATH` (it ships with the `.deb` package only), else `python3 -m tnd.serve` (`rank_command()` in `csrc/serve_auto/tnd_serve_main.cpp`) |
@@ -344,7 +346,7 @@ node, compare against one server per GPU, or serve on GPUs that share a socket.
 | `HF_ENDPOINT` | Where `config.json` is fetched from when the switch is off (above) |
 | `TND_ALLOW_PICKLE_WEIGHTS` | Same as `--allow-pickle-weights`: read pickle weight files, which are refused by default ([trusted-network.md](trusted-network.md), "File formats that can run code") |
 | `HF_TOKEN`, `HF_HOME` | The token for a gated model and the Hugging Face cache; passed to every process unchanged |
-| `QIX_MODEL`, `QIX_HOST`, `QIX_PORT`, `QIX_CACHE_DIR`, `QIX_ARGS` | The shared settings (above) |
+| `QIX_MODEL`, `QIX_HOST`, `QIX_PORT`, `QIX_API_KEY`, `QIX_CACHE_DIR`, `QIX_ARGS` | The shared settings (above) |
 
 `TND_ROUTE_KEY` changes which copy a request lands on, and so how often a prompt hits the prefix
 cache. `CUDA_VISIBLE_DEVICES` changes the GPU count, and so the layout. The rest say where things
@@ -358,6 +360,8 @@ users meet:
 | Flag | Meaning |
 |---|---|
 | `--model` | Hugging Face id or local path. Required, here or in `QIX_MODEL`. |
+| `--api-key` | One static API key, vLLM's flag name; here or in `QIX_API_KEY` (safer: a flag shows in `ps`). Every route but `/health` then needs `Authorization: Bearer <key>` ([trusted-network.md](trusted-network.md#the-api-key)). |
+| `--ssl-certfile`, `--ssl-keyfile` | TLS (https) on the public listener, vLLM's flag names: a PEM certificate chain and its unencrypted PEM key, both or neither. `qix-serve` hands them to the router, or to the one TP group's rank 0; ranks behind the router stay plain HTTP on 127.0.0.1. A pair that does not load stops the start ([trusted-network.md](trusted-network.md#tls)). |
 | `--model-revision` | The exact commit to read config, tokenizer and weights from |
 | `--host`, `--port` | Bind address. Default `127.0.0.1` and `8000`. |
 | `--dtype` | `auto`, `float16`, `bfloat16` or `float32` |
@@ -369,6 +373,7 @@ users meet:
 | `--quantization` | Weight quantization of the linear layers: `fp8_e4m3fn`, `w4a16` or `int8_w8a8`. Lossy. |
 | `--gpu-memory-utilization`, `--num-gpu-blocks`, `--max-num-seqs`, `--max-num-batched-tokens`, `--max-blocks-per-seq`, `--block-size` | Override a value auto-config derives |
 | `--tensor-parallel-size`, `--expert-parallel-size` | Set the layout yourself (see above) |
+| `--kv-events-config '<json>'` | Publish KV cache events for KV-aware routers ([openai-server.md](openai-server.md#kv-events-for-routers)). vLLM's JSON keys: `enable_kv_cache_events`, `publisher` (`zmq`), `endpoint` (default `tcp://127.0.0.1:5557`), `topic` (default `kv@<model>`), `hwm`. Off by default. |
 | `--reasoning-parser auto\|think\|qwen3\|deepseek_r1\|none` | How `/v1/chat/completions` splits a reply's `<think>...</think>` block into `reasoning_content` and `content` ([openai-server.md](openai-server.md#reasoning-text)). `auto` (default): split when the chat template holds `</think>`. `think` (`qwen3` and `deepseek_r1` are vLLM's names for it): always. `none`: never. DeepSeek-V4 and gpt-oss keep their own split. |
 | `--sleep-remote` | Let peers that are not loopback call `/sleep`, `/wake_up` and `/is_sleeping` ([operations.md](operations.md#sleep-and-wake)). Default off. |
 | `--plugin-config` | The plugin configuration file ([plugins.md](plugins.md)). Default none. |

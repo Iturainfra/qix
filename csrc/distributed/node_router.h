@@ -680,6 +680,17 @@ struct NodeRouterConfig {
   // nothing new by default.
   std::optional<bool> seats_enabled;
   std::optional<bool> seats_vram_only;
+  // The open engine's one static API key (csrc/server/static_key.h):
+  // --api-key or QIX_API_KEY. Empty: every route open, as before. Set: every
+  // route but /health needs `Authorization: Bearer <key>`, checked only while no
+  // identity provider is loaded, and the router passes the client's
+  // Authorization on to the copies, which hold the same key. A key that cannot
+  // be one makes the constructor throw std::invalid_argument.
+  std::string api_key;
+  // TLS on the router's own listener (--ssl-certfile, --ssl-keyfile; both or
+  // neither). The calls to the copies stay plain HTTP on loopback.
+  std::string ssl_certfile;
+  std::string ssl_keyfile;
 };
 
 class NodeRouter {
@@ -720,6 +731,8 @@ public:
     identity_ = p;
     identity_ctx_ = ctx;
   }
+  bool identity_loaded() const { return identity_ != nullptr; }
+  bool tls_enabled() const { return !cfg_.ssl_certfile.empty(); }
 
 private:
   // Probes copy `i`'s /health and marks it UP or DOWN; a local socket error marks nothing.

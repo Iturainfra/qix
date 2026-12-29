@@ -647,6 +647,56 @@ def _ep_world_on() -> bool:
 REASONING_PARSER_CHOICES = ("auto", "think", "qwen3", "deepseek_r1", "none")
 
 
+def kv_events_copy_index(environ=None) -> int:
+    """Which KV event publisher of the node this process is: 0 for the first or only one.
+
+    `tnd-serve` gives every server process it starts the same `--kv-events-config` and its
+    index in `TND_SERVE_SLOT` (csrc/serve_auto/launch.cpp). Two replicas then asked for one
+    port and the second exited. Copy N publishes on the
+    configured port + N, as vLLM does for a data-parallel rank. Under tensor parallelism
+    only rank 0 of a group publishes, so the index is the group's: slot // group size.
+    """
+    env = os.environ if environ is None else environ
+    try:
+        slot = int(env.get("TND_SERVE_SLOT", "") or 0)
+    except ValueError:
+        return 0
+    if slot <= 0:
+        return 0
+    if env.get("TND_SERVE_LAYOUT", "") == "tp":
+        try:
+            world = int(env.get("TND_TP_WORLD_SIZE", "") or 1)
+        except ValueError:
+            world = 1
+        return slot // max(1, world)
+    return slot
+
+
+def apply_kv_events_config(server, json_text: str, log=None) -> Optional[str]:
+    """`--kv-events-config`: turn on the C++ KV event publisher (csrc/server/kv_events.h).
+
+    Returns the server's decision, or None when the flag is empty. A flag that was given must
+    take effect or stop the start: a router that believes events are on while none are sent
+    routes on a stale picture. So a build without the publisher, and any ValueError the
+    server raises (bad JSON, a taken port, prefix caching off), end the process.
+    """
+    log = log or logger
+    if not json_text:
+        return None
+    if not hasattr(server, "set_kv_events_config"):
+        raise SystemExit("--kv-events-config: this _tnd_server build has no KV event publisher")
+    copy = kv_events_copy_index()
+    try:
+        # The keyword is passed only for copy > 0, so a first or only copy calls the
+        # server exactly as before.
+        why = (server.set_kv_events_config(json_text, copy_index=copy) if copy
+               else server.set_kv_events_config(json_text))
+    except ValueError as e:
+        raise SystemExit(str(e))
+    log.info("kv events (--kv-events-config): %s", why)
+    return why
+
+
 def apply_reasoning_parser(server, name: str, log=None) -> Optional[str]:
     """`--reasoning-parser`: how the C++ chat route splits a reply's `<think>` block into
     `reasoning_content` and `content`. "auto" (the default) leaves the server's own choice:
@@ -664,6 +714,56 @@ def apply_reasoning_parser(server, name: str, log=None) -> Optional[str]:
     why = server.set_reasoning_parser(name)
     log.info("chat reasoning split: %s", why)
     return why
+
+
+def precheck_tls_files(certfile, keyfile, tls_built: Optional[bool] = None) -> Optional[str]:
+    """The reason --ssl-certfile / --ssl-keyfile cannot load, or None. Run at start, before the
+    model loads, so a mistyped path does not cost a full model load before the refusal. Python's
+    own `ssl` module reads the pair; the C++ server's load (`attach_tls`) stays the one that
+    decides. A key protected by a passphrase is refused here as there: no prompt.
+
+    `tls_built` is `_tnd_server.HTTP_TLS_BUILT` (C++ `kHttpTlsBuilt`, client_socket.h) once the
+    module is imported, None before. False refuses the flags: that build has no OpenSSL."""
+    if not certfile and not keyfile:
+        return None
+    if not certfile or not keyfile:
+        return "--ssl-certfile and --ssl-keyfile go together; only one was given"
+    if tls_built is False:
+        return ("--ssl-certfile: this _tnd_server build has no TLS (it was built without OpenSSL 3: "
+                "CMake TND_HTTP_TLS found none)")
+    import ssl
+    try:
+        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(
+            str(certfile), str(keyfile), password=lambda: b"")
+    except (OSError, ssl.SSLError) as e:
+        return (f"--ssl-certfile {certfile} / --ssl-keyfile {keyfile} cannot be loaded: {e} "
+                "(a key protected by a passphrase is not supported)")
+    return None
+
+
+def _refuse_tls(why: str) -> None:
+    """Print why the TLS flags cannot be served and stop with exit code 2, the code every other
+    refused flag of tnd.serve uses. `SystemExit("text")` would exit 1."""
+    print(f"tnd.serve: {why}", file=sys.stderr)
+    raise SystemExit(2)
+
+
+def attach_tls(server, certfile, keyfile) -> bool:
+    """--ssl-certfile / --ssl-keyfile: TLS on the server's listener, before it binds.
+    Returns True when TLS is on. Both or neither; a build of `_tnd_server` with no
+    TLS setter, or one built without OpenSSL, stops the start (exit code 2) rather
+    than serving plain HTTP the operator did not ask for."""
+    if not certfile and not keyfile:
+        return False
+    if not certfile or not keyfile:
+        _refuse_tls("--ssl-certfile and --ssl-keyfile go together; only one was given")
+    if not hasattr(server, "set_tls"):
+        _refuse_tls("--ssl-certfile: this _tnd_server build has no TLS setter")
+    try:
+        server.set_tls(str(certfile), str(keyfile))
+    except ValueError as e:
+        _refuse_tls(str(e))
+    return True
 
 
 def attach_sleep_handler(server, runner, *, tp_size: int, ep: bool, remote: bool = False,
@@ -1421,15 +1521,20 @@ class ForwardOutOfMemory(MemoryError):
     serve loop may undo this rank's rows alone and the group keeps serving.
     False otherwise: the group stops, as before. ``drained_exchanges`` and
     ``drain_ms``: the dummy exchanges issued and how long that took, for the
-    serve loop's ``[TND-OOM]`` line."""
+    serve loop's ``[TND-OOM]`` line.
+
+    ``in_sampling``: the allocation that failed was the sampler's (`oom_in_sampler`). Its
+    buffers grow with rows x vocabulary, so the serve loop then retries the step with fewer
+    rows; fewer prompt rows would not have helped."""
 
     def __init__(self, msg: str = "", fit_fraction: float = 0.0, lockstep_kept: bool = False,
-                 drained_exchanges: int = 0, drain_ms: float = 0.0):
+                 drained_exchanges: int = 0, drain_ms: float = 0.0, in_sampling: bool = False):
         super().__init__(msg)
         self.fit_fraction = float(fit_fraction)
         self.lockstep_kept = bool(lockstep_kept)
         self.drained_exchanges = int(drained_exchanges)
         self.drain_ms = float(drain_ms)
+        self.in_sampling = bool(in_sampling)
 
 
 _SIZE_UNITS = {"B": 1, "KiB": 1 << 10, "MiB": 1 << 20, "GiB": 1 << 30, "TiB": 1 << 40,
@@ -1484,6 +1589,19 @@ def is_forward_oom(exc: BaseException) -> bool:
     also reachable as ``torch.cuda.OutOfMemoryError``). Matched by name, so
     this module does not import torch to ask."""
     return type(exc).__name__ == "OutOfMemoryError"
+
+
+def oom_in_sampler(exc: BaseException) -> bool:
+    """Whether the allocation that failed was made by the sampler: a frame of
+    ``tnd/sampler.py`` is in the exception's traceback. Read while the except block that
+    caught ``exc`` is still open; the traceback is gone after it."""
+    tb = getattr(exc, "__traceback__", None)
+    while tb is not None:
+        name = tb.tb_frame.f_code.co_filename.replace("\\", "/")
+        if name.endswith("/sampler.py") or name == "sampler.py":
+            return True
+        tb = tb.tb_next
+    return False
 
 
 def forward_oom_summary(batch: dict, exc: BaseException) -> str:
@@ -1803,7 +1921,7 @@ def make_forward_cb(
                 and bool(np.all(np.asarray(fin))))
         _gc_idle.after_step(_gc_step[0], idle)
 
-    def _raise_oom(batch: dict, summary: str, asked_free=(None, None)):
+    def _raise_oom(batch: dict, summary: str, asked_free=(None, None), in_sampling=False):
         """After the except block that caught a CUDA out-of-memory has ended
         (so its traceback, and the failed forward's frames, are gone): drop the
         runner's per-step state, finish the step's exchanges for the EP peers
@@ -1819,12 +1937,14 @@ def make_forward_cb(
         if _ep_ledger.state != _EP_IDLE:   # a convoy step
             ep_txt = (f"; EP lockstep kept: drained {d.drained} exchange(s) in {d.ms:.1f} ms"
                       if d.kept else f"; EP drain refused: {d.why}")
+        where = "; the sampler's allocation failed" if in_sampling else ""
         logger.error("forward_cb: the forward ran out of GPU memory; the serve loop "
-                     "retries or fails this step's rows and keeps serving. %s; %s; %s%s",
-                     summary, after, fit_txt, ep_txt)
-        raise ForwardOutOfMemory(f"{summary}; {after}; {fit_txt}{ep_txt}", fit_fraction=fit,
-                                 lockstep_kept=d.kept, drained_exchanges=d.drained,
-                                 drain_ms=d.ms)
+                     "retries or fails this step's rows and keeps serving. %s; %s; %s%s%s",
+                     summary, after, fit_txt, where, ep_txt)
+        raise ForwardOutOfMemory(f"{summary}; {after}; {fit_txt}{where}{ep_txt}",
+                                 fit_fraction=fit, lockstep_kept=d.kept,
+                                 drained_exchanges=d.drained, drain_ms=d.ms,
+                                 in_sampling=in_sampling)
 
     # TND_PROBE_LOGPROBS_FILE=<path>: a diagnostic. Every step asks the runner for top-k
     # logprobs (TND_PROBE_LOGPROBS_K, default 5) and appends one JSON line per sampled row to
@@ -1889,7 +2009,8 @@ def make_forward_cb(
                 return out
             except Exception as exc:
                 if is_forward_oom(exc):
-                    oom = (forward_oom_summary(batch, exc), forward_oom_bytes(exc))
+                    oom = (forward_oom_summary(batch, exc), forward_oom_bytes(exc),
+                           oom_in_sampler(exc))
                 else:
                     # Record, then let it propagate. The C++ forward bridge
                     # converts it under the GIL and the serve loop drains every
@@ -1949,7 +2070,8 @@ def make_forward_cb(
                     if not is_forward_oom(exc):
                         _record_forward_crash(batch, exc)
                         raise
-                    oom = (forward_oom_summary(batch, exc), forward_oom_bytes(exc))
+                    oom = (forward_oom_summary(batch, exc), forward_oom_bytes(exc),
+                               oom_in_sampler(exc))
                 finally:
                     if _oom_inj is not None:
                         _oom_inj.after()
@@ -2295,7 +2417,33 @@ def build_arg_parser() -> argparse.ArgumentParser:
              "(HF checkpoint / JIT). Ignored for --engine tnd.",
     )
     p.add_argument("--host", default="127.0.0.1", help="Bind host.")
+    p.add_argument(
+        "--api-key", dest="api_key", default=None,
+        help="One static API key: every route but /health then needs "
+             "'Authorization: Bearer <key>' (vLLM's --api-key). Default: QIX_API_KEY, else no "
+             "key. A flag is visible in `ps`; QIX_API_KEY is the safer way. A loaded admission "
+             "identity plugin replaces this check. One shared secret, not per-user sign-in; "
+             "without TLS it crosses the network in clear (docs/user/trusted-network.md).",
+    )
     p.add_argument("--port", type=int, default=8000, help="Bind port.")
+    p.add_argument(
+        "--ssl-certfile", dest="ssl_certfile", default=None,
+        help="TLS (https) on this port: the PEM certificate chain (vLLM's --ssl-certfile). "
+             "Needs --ssl-keyfile. A file that does not load stops the start; the server never "
+             "falls back to plain HTTP.",
+    )
+    p.add_argument(
+        "--ssl-keyfile", dest="ssl_keyfile", default=None,
+        help="TLS: the unencrypted PEM private key that matches --ssl-certfile.",
+    )
+    p.add_argument(
+        "--kv-events-config", dest="kv_events_config", default="",
+        help="Publish KV cache events for KV-aware routers (llm-d, Dynamo), as vLLM's flag of "
+             "the same name: a JSON object with enable_kv_cache_events, publisher ('zmq'), "
+             "endpoint (tcp://host:port; default tcp://127.0.0.1:5557, loopback) and topic "
+             "(default kv@<model>). Off by default. Events carry token ids, so the server "
+             "refuses to start with them on and an identity provider loaded.",
+    )
     p.add_argument(
         "--reasoning-parser", dest="reasoning_parser", default="auto",
         choices=list(REASONING_PARSER_CHOICES),
@@ -2451,10 +2599,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
              "default until 2026-11-23; A/B only).",
     )
     p.add_argument(
-        "--kv-eviction-half-life", type=float, default=None,
-        help="LRFU half-life H in scheduler steps (default 4096). Longer: "
-             "closer to LFU, trims conversations more evenly; shorter: closer "
-             "to LRU, forgets stopped conversations sooner.",
+        "--kv-eviction-half-life", default=None,
+        help="LRFU half-life H in scheduler steps (default 4096), or 'adaptive' "
+             "to derive H online from returning conversations (opt-in, "
+             "unmeasured on a GPU). Longer: closer to LFU, trims conversations "
+             "more evenly; shorter: closer to LRU, forgets stopped "
+             "conversations sooner.",
     )
     kvd = p.add_mutually_exclusive_group()
     kvd.add_argument(
@@ -2612,7 +2762,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--allow-pickle-weights", action="store_true",
         help="Read pickle weight files (pytorch_model*.bin), a format that can run "
              "code when loaded. Off by default: such a file is refused by name and only "
-             "safetensors is read. Same as TND_ALLOW_PICKLE_WEIGHTS=1 (tnd.load_policy).",
+             "safetensors is read. With the flag the file is read as tensors only; one "
+             "that needs code to load is still refused. Same as "
+             "TND_ALLOW_PICKLE_WEIGHTS=1 (tnd.load_policy).",
     )
     p.add_argument(
         "--cpu-affinity", choices=("none", "numa"),
@@ -6799,6 +6951,19 @@ def served_default_penalties(server_kwargs: dict) -> bool:
     return rep is not None and float(rep) != 1.0
 
 
+def served_default_sampling(server_kwargs: dict):
+    """``(temperature, top_p, top_k, min_p)`` a request that names none of them is sampled
+    with, or None when the server's defaults are the request protocol's own (no
+    generation_config value and no launch profile). The model runner measures its serving
+    steps with it before the KV pool grows."""
+    keys = ("default_temperature", "default_top_p", "default_top_k", "default_min_p")
+    if not any(server_kwargs.get(k) is not None for k in keys):
+        return None
+    t, top_p, top_k, min_p = (server_kwargs.get(k) for k in keys)
+    return (1.0 if t is None else float(t), 1.0 if top_p is None else float(top_p),
+            -1 if top_k is None else int(top_k), 0.0 if min_p is None else float(min_p))
+
+
 def _sampling_defaults_kwargs(args, model_dir: str) -> dict:
     """Both startup-time sampling tiers, collapsed into Server arguments.
 
@@ -7232,6 +7397,14 @@ def _serve_tnd(args) -> None:
         from tnd import _tnd_server  # type: ignore
     except ImportError:
         import _tnd_server  # type: ignore
+    # A build without OpenSSL cannot serve --ssl-certfile. main() ran precheck_tls_files before
+    # this module could be imported (the preload guards come first); run it again with the
+    # build's answer, so the refusal still comes before the model loads.
+    _tls_why = precheck_tls_files(getattr(args, "ssl_certfile", None),
+                                  getattr(args, "ssl_keyfile", None),
+                                  getattr(_tnd_server, "HTTP_TLS_BUILT", None))
+    if _tls_why:
+        _refuse_tls(_tls_why)
     # The compile log (`tnd.compile_log`): counts every JIT
     # compile from here on, prints one line per compile after ready, and feeds the C++
     # compile clock the EP convoy's heartbeat reports. Hooked again after the model
@@ -7507,6 +7680,7 @@ def _serve_tnd(args) -> None:
         # Default penalties make every request that omits them a penalised row;
         # the memory probe prices the penalty tables and a penalised step.
         served_default_penalties=served_default_penalties(generation_defaults),
+        served_default_sampling=served_default_sampling(generation_defaults),
     )
 
     # TP Phase 0: attach the process-wide TpGroup to the model after the load
@@ -7862,6 +8036,7 @@ def _serve_tnd(args) -> None:
 
     publish_kv_eviction(args, os.environ)
     publish_kv_admission(args, os.environ)
+    publish_scheduler_policies(os.environ)
     kv_host_tier_request(args)      # refuse a bad combination before the model loads
 
     # "UNCHUNKED prefill" must mean unchunked. Clearing the chunk budget above
@@ -8002,6 +8177,11 @@ def _serve_tnd(args) -> None:
             logger.info(
                 "TP rank %d/%d follows rank 0's steps; it serves no HTTP",
                 args.tp_rank, tp_size)
+            # The ready gates' FINAL stage for a follower (posture.h): it
+            # never reaches rank 0's call before compile_log.mark_ready below, so it
+            # judges its own finished start here. A refusal exits 2.
+            from tnd import _plugins as _follower_plugins
+            _follower_plugins.ready_gate(args, lambda: _loading_report(args))
             # H2: rank 0 freezes after its served-step warm (below); the follower
             # returns before that point, so without this its automatic collection stays on
             # and can pause one rank inside a collective. The follower's steps collect only
@@ -8158,6 +8338,7 @@ def _serve_tnd(args) -> None:
         logger.info("%s pad mode on: a decode row without a draft runs as two positions "
                     "beside the verify rows", MTP_TAG_LOAD)
     apply_reasoning_parser(server, getattr(args, "reasoning_parser", "auto"))
+    apply_kv_events_config(server, getattr(args, "kv_events_config", ""))
 
     # The C++ graph planner (tnd.graph_family): every batch the server assembles
     # carries its plan. Older _tnd_server builds have no setter: no plans, and
@@ -8237,6 +8418,9 @@ def _serve_tnd(args) -> None:
         logger.warning("auto-config: hybrid decode price check skipped (%s: %s)",
                        type(e).__name__, e)
 
+    tls_on = attach_tls(server, getattr(args, "ssl_certfile", None),
+                        getattr(args, "ssl_keyfile", None))
+
     attach_sleep_handler(server, runner, tp_size=(tp_size if tp_channel is not None else 1),
                          ep=_ep_world_on() or int(getattr(args, "expert_parallel_size", 1) or 1) > 1,
                          remote=bool(getattr(args, "sleep_remote", False)))
@@ -8261,6 +8445,12 @@ def _serve_tnd(args) -> None:
         getattr(args, "model_uri", None) or args.model,
         getattr(args, "model_revision_uri", args.model_revision), model_dir)))
 
+    # The ready gates' FINAL stage (include/tnd/plugin/posture.h): a plugin
+    # that registered a gate judges the finished start here, and a refusal exits 2.
+    # With no plugin config this is one attribute test and builds no report.
+    from tnd import _plugins
+    _plugins.ready_gate(args, lambda: _loading_report(args))
+
     # From here a compile is inside a served step: one [TND-COMPILE] line each.
     compile_log.mark_ready()
     logger.info("%s; %s", compile_log.summary_line(), compile_log.LOG.hooks())
@@ -8275,9 +8465,9 @@ def _serve_tnd(args) -> None:
     logger.info("%s", served_gc.freeze_after_warm("served"))
     gc_pauses = served_gc.GcPauses.from_env()
     logger.info(
-        "TND server listening on http://%s:%d (model=%s) -- start-up %.0f s "
+        "TND server listening on %s://%s:%d (model=%s) -- start-up %.0f s "
         "from process start to ready",
-        args.host, args.port, getattr(args, "model_uri", None) or args.model,
+        "https" if tls_on else "http", args.host, args.port, getattr(args, "model_uri", None) or args.model,
         (time.monotonic() - _T_START) if _T_START else float("nan"),
     )
 
@@ -9455,9 +9645,22 @@ def publish_kv_eviction(args, env) -> None:
         raise SystemExit("--kv-eviction lrfu orders cached prefixes, and --no-prefix-caching "
                          "caches none; drop one of them")
     if half_life is not None:
-        if not (half_life > 0) or half_life != half_life or half_life == float("inf"):
-            raise SystemExit(f"--kv-eviction-half-life {half_life}: need a number of steps > 0")
-        env["TND_KV_EVICTION_HALF_LIFE"] = repr(float(half_life))
+        if isinstance(half_life, str) and half_life == "adaptive":
+            env["TND_KV_EVICTION_HALF_LIFE"] = "adaptive"
+        else:
+            try:
+                value = float(half_life)
+            except (TypeError, ValueError):
+                raise SystemExit(
+                    f"--kv-eviction-half-life {half_life}: "
+                    "need a number of steps > 0 or 'adaptive'"
+                )
+            if not (value > 0) or value != value or value == float("inf"):
+                raise SystemExit(
+                    f"--kv-eviction-half-life {half_life}: "
+                    "need a number of steps > 0 or 'adaptive'"
+                )
+            env["TND_KV_EVICTION_HALF_LIFE"] = repr(value)
     if depth is not None:
         env["TND_KV_EVICTION_DEPTH"] = "1" if depth else "0"
 
@@ -9592,6 +9795,34 @@ def publish_kv_admission(args, env) -> None:
         env["TND_LPM_AGE_STEPS"] = str(int(age))
     if hold is not None:
         env["TND_LPM_HOLD"] = "1" if hold else "0"
+
+
+def publish_scheduler_policies(env, log=None) -> None:
+    """The opt-in scheduler policies of §19 and the adaptive LRFU
+    half-life, for the C++ ServeLoop, decided once at start by tnd.config.
+
+    Each decision is logged with its reason. A decision that is on publishes its variable as
+    ``1`` (``adaptive`` for the half-life); one that is off leaves ``env`` alone, so the
+    ServeLoop keeps develop's path. The ServeLoop checks each policy's preconditions and logs
+    a refusal (csrc/server/serve_loop.cpp)."""
+    from tnd.config import (eviction_adaptive_half_life_decision,
+                            kv_gpu_fit_arrival_order_decision, kv_row_bound_aging_decision,
+                            lpm_linear_aging_decision)
+    log = log or logger
+    rows = (
+        ("TND_LPM_LINEAR_AGING", "1", lpm_linear_aging_decision(environ=env)),
+        ("TND_KV_GPU_FIT_ARRIVAL_ORDER", "1", kv_gpu_fit_arrival_order_decision(environ=env)),
+        ("TND_KV_ROW_BOUND_AGING", "1", kv_row_bound_aging_decision(environ=env)),
+    )
+    for name, value, (on, why) in rows:
+        if on:
+            env[name] = value
+        log.info("auto-config: %s = %s (%s)", name, "on" if on else "off", why)
+    if env.get("TND_KV_EVICTION", "lru") == "lrfu":
+        on, why = eviction_adaptive_half_life_decision(environ=env)
+        if on:
+            env["TND_KV_EVICTION_HALF_LIFE"] = "adaptive"
+        log.info("auto-config: LRFU half-life %s (%s)", "adaptive" if on else "fixed", why)
 
 
 def _v41_plane_count(seqs: int) -> int:
@@ -10122,6 +10353,19 @@ def _auto_config_layout(args, raw_argv: list[str]) -> None:
     _exec(cmd[0], cmd)
 
 
+def _serve_or_refuse(args, serve=None) -> None:
+    """Run the server. A refused model file ends the process with one line.
+
+    `tnd.load_policy.UnsafeFormatRefused` is the operator's to fix, not a crash: the
+    line names the file and the flag, the exit status is 1, and there is no traceback.
+    `tnd-serve` passes a rank's line through and exits non-zero itself."""
+    from tnd import load_policy as _load_policy
+    try:
+        (serve or _serve_tnd)(args)
+    except _load_policy.UnsafeFormatRefused as exc:
+        raise SystemExit(_load_policy.refusal_line(exc)) from None
+
+
 def main(argv: list[str] | None = None) -> None:
     """Entry point: parse args, select the engine, and dispatch to its server.
 
@@ -10153,18 +10397,40 @@ def main(argv: list[str] | None = None) -> None:
     # them once for every process it starts. QIX_CACHE_DIR and the cache variables are set now,
     # before the CuTe-DSL cache below reads FLASHINFER_WORKSPACE_BASE, and every process started
     # from here inherits them.
-    raw_argv = list(argv)
+    # The static API key (--api-key / QIX_API_KEY) goes into QIX_API_KEY and off every argv this
+    # process logs or hands on: the C++ Server reads it at construction, and tnd-serve passes it
+    # to every rank and router in the same variable.
+    from tnd import qix_settings as _qix
+    raw_argv = _qix.without_api_key(argv)
     qix = None
     if not os.environ.get("TND_AUTOCONFIG_CHILD"):
-        from tnd import qix_settings as _qix
         qix = _qix.resolve(argv, os.environ)
         if qix.error:
             print(f"tnd.serve: {qix.error}", file=sys.stderr)
             raise SystemExit(2)
         argv = qix.argv
         os.environ.update(qix.env)
-    _ACR_ARGV = list(argv)
+        if qix.api_key:
+            os.environ[_qix.API_KEY_ENV] = qix.api_key
     args = build_arg_parser().parse_args(argv)
+    if args.api_key is not None:
+        if not args.api_key:
+            print("tnd.serve: --api-key is empty: give a key, or leave the flag out",
+                  file=sys.stderr)
+            raise SystemExit(2)
+        os.environ[_qix.API_KEY_ENV] = args.api_key
+        args.api_key = None  # never kept where a report or a log could print it
+    if os.environ.get(_qix.API_KEY_ENV):
+        why = _qix.api_key_problem(os.environ[_qix.API_KEY_ENV])
+        if why:
+            print(f"tnd.serve: --api-key / {_qix.API_KEY_ENV} {why}", file=sys.stderr)
+            raise SystemExit(2)
+    tls_why = precheck_tls_files(getattr(args, "ssl_certfile", None),
+                                 getattr(args, "ssl_keyfile", None))
+    if tls_why:
+        print(f"tnd.serve: {tls_why}", file=sys.stderr)
+        raise SystemExit(2)
+    _ACR_ARGV = _qix.without_api_key(argv)
     # The offline switch and the pickle opt-in go into the environment first, before any
     # config read below and before tnd-serve or a rank is started, so every process
     # inherits them (tnd.offline, tnd.load_policy). Unset, neither line does anything.
@@ -10346,7 +10612,7 @@ def main(argv: list[str] | None = None) -> None:
     engine = select_engine(args.engine)
     logger.info("serving engine: %s", engine)
     if engine == "tnd":
-        _serve_tnd(args)
+        _serve_or_refuse(args)
     else:  # pragma: no cover - unreachable while _SERVEABLE_ENGINES == ("tnd",)
         raise NotImplementedError(
             f"engine {engine!r} is serveable but has no dispatch arm"

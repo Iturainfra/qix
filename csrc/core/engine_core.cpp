@@ -859,6 +859,10 @@ PYBIND11_MODULE(_paged_core, m) {
         .def("eviction_policy", &tnd::EngineCore::eviction_policy, GilRelease{})
         .def("set_eviction_half_life", &tnd::EngineCore::set_eviction_half_life, GilRelease{})
         .def("eviction_half_life", &tnd::EngineCore::eviction_half_life, GilRelease{})
+        .def("set_eviction_adaptive_half_life", &tnd::EngineCore::set_eviction_adaptive_half_life,
+             py::arg("on"), GilRelease{})
+        .def("eviction_adaptive_half_life", &tnd::EngineCore::eviction_adaptive_half_life, GilRelease{})
+        .def("eviction_phase", &tnd::EngineCore::eviction_phase, GilRelease{})
         .def("set_eviction_depth", &tnd::EngineCore::set_eviction_depth, GilRelease{})
         .def("eviction_depth", &tnd::EngineCore::eviction_depth, GilRelease{})
         .def("set_eviction_plane_trim", &tnd::EngineCore::set_eviction_plane_trim, GilRelease{})
@@ -1081,6 +1085,19 @@ PYBIND11_MODULE(_paged_core, m) {
         .def("lpm_age_steps", &tnd::EngineCore::lpm_age_steps, GilRelease{})
         .def("set_lpm_hold", &tnd::EngineCore::set_lpm_hold, py::arg("on"), GilRelease{})
         .def("lpm_hold", &tnd::EngineCore::lpm_hold, GilRelease{})
+        .def("set_kv_host_arrival_order", &tnd::EngineCore::set_kv_host_arrival_order,
+             py::arg("on"), GilRelease{})
+        .def("kv_host_arrival_order", &tnd::EngineCore::kv_host_arrival_order, GilRelease{})
+        .def("set_kv_gpu_fit_arrival_order", &tnd::EngineCore::set_kv_gpu_fit_arrival_order,
+             py::arg("on"), GilRelease{})
+        .def("kv_gpu_fit_arrival_order", &tnd::EngineCore::kv_gpu_fit_arrival_order, GilRelease{})
+        .def("set_kv_row_bound_aging", &tnd::EngineCore::set_kv_row_bound_aging,
+             py::arg("on"), GilRelease{})
+        .def("kv_row_bound_aging", &tnd::EngineCore::kv_row_bound_aging, GilRelease{})
+        .def("set_lpm_linear_aging", &tnd::EngineCore::set_lpm_linear_aging,
+             py::arg("on"), GilRelease{})
+        .def("lpm_linear_aging", &tnd::EngineCore::lpm_linear_aging, GilRelease{})
+        .def("seat_order", &tnd::EngineCore::seat_order, GilRelease{})
         .def("set_kv_stay_set", &tnd::EngineCore::set_kv_stay_set, py::arg("on"), GilRelease{})
         .def("kv_stay_set", &tnd::EngineCore::kv_stay_set, GilRelease{})
         .def("set_kv_stay_rounds", &tnd::EngineCore::set_kv_stay_rounds, py::arg("k"), GilRelease{})
@@ -1121,6 +1138,9 @@ PYBIND11_MODULE(_paged_core, m) {
                  d["lag_skips"] = s.lag_skips;
                  d["pin_passes"] = s.pin_passes;
                  d["spilled_blocks"] = s.spilled_blocks;
+                 d["arrival_order"] = s.arrival_order;
+                 d["arrival_order_steps"] = s.arrival_order_steps;
+                 d["arrival_order_flips"] = s.arrival_order_flips;
                  return d;
              })
         .def("set_kv_fair_admission", &tnd::EngineCore::set_kv_fair_admission, py::arg("on"), GilRelease{})

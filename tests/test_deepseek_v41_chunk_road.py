@@ -84,6 +84,53 @@ class ChunkRoad(unittest.TestCase):
             self._run(r, 0, 20)
         self.assertEqual(calls, [])
 
+    def test_selection_in_query_slices_picks_the_same_entries(self):
+        """Past the runner's selection budget (`tnd.config.v41_select_budget_decision`) the
+        scores, masks and top-k of a slice run over a few queries at a time (`_select_chunk_sliced`): 4,096 queries over 917,504 entries ran
+        the start-up memory probe out of GPU memory in one table (2026-12-28). A query
+        reads only its own scores, so the picks and the logits are the unsliced call's.
+        With candidate-first scoring and the joined dense GEMMs on (PR #1420), the sliced
+        candidate source keeps each query's candidate ids for the candidate-first layers."""
+        from tnd.models import deepseek_v41_paged as paged
+        from test_deepseek_v41_model import _pair
+        top2 = {"index_topk": 2, "candidate_topk_blocks": 4}
+        on = {"TND_V41_PREFILL_CAND_FIRST": "1", "TND_V41_FUSE_DENSE": "1"}
+        for kw, env in (({}, {}), (top2, {}), (top2, on)):
+            with mock.patch.dict(os.environ, env):
+                _, _, _, self.eager = _pair(**kw)
+            picks, calls, firsts = {}, [], []
+            real, real_sliced = paged.V41PagedRunner._select_chunk, paged.V41PagedRunner._select_chunk_sliced
+            real_first = paged.V41PagedRunner._select_cand_first
+
+            def spy_first(runner, *a, **k):
+                firsts.append(tag[0])
+                return real_first(runner, *a, **k)
+
+            def spy(runner, blk, *a, **k):
+                out = real(runner, blk, *a, **k)
+                picks.setdefault(tag[0], []).append(out.clone())
+                return out
+
+            def spy_sliced(runner, *a, **k):
+                calls.append(a[-1])                              # queries per slice
+                return real_sliced(runner, *a, **k)
+            logits, tag = {}, [None]
+            for tag[0], budget in (("whole", 4096 * 2 ** 20), ("sliced", 7 * 12 * 3)):
+                with mock.patch.object(paged.V41PagedRunner, "_select_chunk", spy), \
+                        mock.patch.object(paged.V41PagedRunner, "_select_chunk_sliced", spy_sliced), \
+                        mock.patch.object(paged.V41PagedRunner, "_select_cand_first", spy_first), \
+                        mock.patch.dict(os.environ, env), torch.inference_mode():
+                    r = self._runner()
+                    r._select_budget = budget
+                    self._run(r, 0, 25)
+                    logits[tag[0]] = self._run(r, 25, 45)
+            self.assertTrue(calls and max(calls) < 20, calls)    # slices of fewer than the 20 queries
+            self.assertEqual("sliced" in firsts, bool(env), firsts)
+            self.assertEqual(len(picks["whole"]), len(picks["sliced"]))
+            for a, b in zip(picks["whole"], picks["sliced"]):
+                self.assertTrue(torch.equal(a, b))
+            self.assertTrue(torch.equal(logits["whole"], logits["sliced"]))
+
     def test_bucket_width_reads_nothing_back_and_decodes_the_same_tokens(self):
         """At a bucket width the padded top-k ranks a candidate-masked entry above
         the padding; the per-row top-k breaks that tie arbitrarily. The default

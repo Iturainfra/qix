@@ -1,6 +1,7 @@
 // The address a rank-0 listener binds (csrc/distributed/rank_bind.h).
 // CPU-only: binds port 0 sockets and reads the bound address back.
 
+#include "csrc/distributed/nccl_init_config.h"
 #include "csrc/distributed/rank_bind.h"
 
 #include <arpa/inet.h>
@@ -11,7 +12,8 @@
 #include <unistd.h>
 
 #include <cerrno>
-
+#include <chrono>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -216,4 +218,246 @@ TEST(RankBind, ThePeerDialsTheAddressRankZeroBinds) {
   // A loopback name: bind and dial both take the first address.
   EXPECT_EQ(bound("localhost", resolve_debian_hostname, &note), "127.0.1.1");
   EXPECT_EQ(dialed("localhost", resolve_debian_hostname), "127.0.1.1");
+}
+
+// Blocking or non-blocking NCCL communicators
+// csrc/distributed/nccl_init_config.h). CPU-only: no CUDA or NCCL headers.
+namespace {
+
+constexpr int kFakeSuccess = 0;
+constexpr int kFakeInProgress = 7;
+constexpr int kFakeError = 3;
+constexpr int kNccl2_28 = 22803;
+constexpr int kNccl2_13 = 21309;
+
+std::string fake_err(int code) {
+  return "code=" + std::to_string(code);
+}
+
+} // namespace
+
+// Unset keeps develop's blocking init with an UNMEASURED reason; only a set
+// variable changes it, and its reason says it is an explicit A/B override.
+TEST(NcclInitConfig, DecisionKeepsBlockingUnlessExplicitlyOverridden) {
+  using tnd::distributed::nccl_nonblocking_decision;
+  using tnd::distributed::nccl_nonblocking_supported;
+  for (const char *unset : {static_cast<const char *>(nullptr), ""}) {
+    const auto d = nccl_nonblocking_decision(unset, kNccl2_28, false);
+    EXPECT_FALSE(d.nonblocking);
+    EXPECT_NE(d.reason.find("UNMEASURED"), std::string::npos) << d.reason;
+  }
+  for (const char *off : {"0", "true", " 1", "1 ", "2"}) {
+    const auto d = nccl_nonblocking_decision(off, kNccl2_28, false);
+    EXPECT_FALSE(d.nonblocking) << off;
+    EXPECT_NE(d.reason.find("explicit A/B override"), std::string::npos);
+  }
+  const auto on = nccl_nonblocking_decision("1", kNccl2_28, false);
+  EXPECT_TRUE(on.nonblocking);
+  EXPECT_EQ(on.reason, "TND_NCCL_NONBLOCKING=1 (explicit A/B override)");
+
+  // An NCCL without config.blocking refuses the override instead of ignoring it.
+  try {
+    (void)nccl_nonblocking_decision("1", kNccl2_13, false);
+    FAIL() << "expected std::runtime_error for NCCL < 2.14.0";
+  } catch (const std::runtime_error &e) {
+    EXPECT_NE(std::string(e.what()).find("2.14.0"), std::string::npos);
+  }
+  EXPECT_FALSE(nccl_nonblocking_decision("0", kNccl2_13, false).nonblocking);
+  EXPECT_FALSE(nccl_nonblocking_supported(kNccl2_13));
+  EXPECT_TRUE(nccl_nonblocking_supported(21400));
+}
+
+// The one-shot path's ncclAllGather does not wait out ncclInProgress, so the two
+// overrides together stop the start. Either one alone starts as before.
+TEST(NcclInitConfig, NonblockingRefusesTheTpOneShotPath) {
+  using tnd::distributed::nccl_nonblocking_decision;
+  using tnd::distributed::tp_one_shot_env_on;
+  try {
+    (void)nccl_nonblocking_decision("1", kNccl2_28, tp_one_shot_env_on("1"));
+    FAIL() << "expected std::runtime_error for non-blocking with one-shot";
+  } catch (const std::runtime_error &e) {
+    const std::string what = e.what();
+    EXPECT_NE(what.find("TND_NCCL_NONBLOCKING=1"), std::string::npos) << what;
+    EXPECT_NE(what.find("TND_TP_ONE_SHOT=1"), std::string::npos) << what;
+  }
+  for (const char *off : {static_cast<const char *>(nullptr), "", "0", "true"}) {
+    EXPECT_TRUE(
+        nccl_nonblocking_decision("1", kNccl2_28, tp_one_shot_env_on(off))
+            .nonblocking);
+  }
+  EXPECT_FALSE(nccl_nonblocking_decision(nullptr, kNccl2_28, true).nonblocking);
+  EXPECT_FALSE(nccl_nonblocking_decision("0", kNccl2_28, true).nonblocking);
+}
+
+TEST(NcclInitConfig, DefaultModeCallsBlockingInitOnly) {
+  int blocking_calls = 0;
+  int nonblocking_calls = 0;
+  int poll_calls = 0;
+  int abort_calls = 0;
+  auto now = std::chrono::steady_clock::time_point{};
+  const bool used = tnd::distributed::init_nccl_comm_with_mode(
+      /*nonblocking=*/false, "tnd_ep NCCL", /*rank=*/0,
+      [&]() {
+        ++blocking_calls;
+        return kFakeSuccess;
+      },
+      [&]() {
+        ++nonblocking_calls;
+        return kFakeSuccess;
+      },
+      [&]() {
+        ++poll_calls;
+        return kFakeSuccess;
+      },
+      [&]() { ++abort_calls; },
+      kFakeSuccess, kFakeInProgress, std::chrono::milliseconds(10),
+      std::chrono::milliseconds(1),
+      [&](std::chrono::milliseconds d) { now += d; },
+      [&]() { return now; }, fake_err);
+  EXPECT_FALSE(used);
+  EXPECT_EQ(blocking_calls, 1);
+  EXPECT_EQ(nonblocking_calls, 0);
+  EXPECT_EQ(poll_calls, 0);
+  EXPECT_EQ(abort_calls, 0);
+
+  EXPECT_THROW(
+      tnd::distributed::init_nccl_comm_with_mode(
+          /*nonblocking=*/false, "tnd_tp NCCL", /*rank=*/1,
+          [&]() { return kFakeError; },
+          [&]() { return kFakeSuccess; },
+          [&]() { return kFakeSuccess; },
+          [&]() { ++abort_calls; },
+          kFakeSuccess, kFakeInProgress, std::chrono::milliseconds(10),
+          std::chrono::milliseconds(1),
+          [&](std::chrono::milliseconds d) { now += d; },
+          [&]() { return now; }, fake_err),
+      std::runtime_error);
+  EXPECT_EQ(abort_calls, 0);
+}
+
+TEST(NcclInitConfig, NonblockingInitPollsUntilSuccessAbortsOnErrorAndTimeout) {
+  auto now = std::chrono::steady_clock::time_point{};
+  int poll_calls = 0;
+  int sleep_calls = 0;
+  int abort_calls = 0;
+  const auto sleep = [&](std::chrono::milliseconds d) {
+    ++sleep_calls;
+    now += d;
+  };
+  const auto clock = [&]() { return now; };
+
+  // In progress twice, then done: three polls, two sleeps, no abort.
+  const bool used = tnd::distributed::init_nccl_comm_with_mode(
+      /*nonblocking=*/true, "tnd_ep NCCL", /*rank=*/2,
+      [&]() { return kFakeError; }, [&]() { return kFakeInProgress; },
+      [&]() {
+        ++poll_calls;
+        return poll_calls < 3 ? kFakeInProgress : kFakeSuccess;
+      },
+      [&]() { ++abort_calls; }, kFakeSuccess, kFakeInProgress,
+      std::chrono::milliseconds(10), std::chrono::milliseconds(1), sleep,
+      clock, fake_err);
+  EXPECT_TRUE(used);
+  EXPECT_EQ(poll_calls, 3);
+  EXPECT_EQ(sleep_calls, 2);
+  EXPECT_EQ(abort_calls, 0);
+
+  // An async error stops polling, aborts the communicator and throws.
+  poll_calls = 0;
+  try {
+    (void)tnd::distributed::init_nccl_comm_with_mode(
+        /*nonblocking=*/true, "tnd_tp NCCL", /*rank=*/1,
+        [&]() { return kFakeSuccess; }, [&]() { return kFakeInProgress; },
+        [&]() {
+          ++poll_calls;
+          return poll_calls == 2 ? kFakeError : kFakeInProgress;
+        },
+        [&]() { ++abort_calls; }, kFakeSuccess, kFakeInProgress,
+        std::chrono::milliseconds(10), std::chrono::milliseconds(1), sleep,
+        clock, fake_err);
+    FAIL() << "expected std::runtime_error for an async error";
+  } catch (const std::runtime_error &e) {
+    EXPECT_NE(std::string(e.what()).find("code=3"), std::string::npos);
+  }
+  EXPECT_EQ(poll_calls, 2);
+  EXPECT_EQ(abort_calls, 1);
+
+  // Still in progress at the budget: abort and throw.
+  abort_calls = 0;
+  poll_calls = 0;
+  now = std::chrono::steady_clock::time_point{};
+  try {
+    (void)tnd::distributed::init_nccl_comm_with_mode(
+        /*nonblocking=*/true, "tnd_ep NCCL", /*rank=*/3,
+        [&]() { return kFakeSuccess; }, [&]() { return kFakeInProgress; },
+        [&]() {
+          ++poll_calls;
+          return kFakeInProgress;
+        },
+        [&]() { ++abort_calls; }, kFakeSuccess, kFakeInProgress,
+        std::chrono::milliseconds(3), std::chrono::milliseconds(2), sleep,
+        clock, fake_err);
+    FAIL() << "expected std::runtime_error for a timeout";
+  } catch (const std::runtime_error &e) {
+    EXPECT_NE(std::string(e.what()).find("timed out"), std::string::npos);
+  }
+  EXPECT_EQ(poll_calls, 3);
+  EXPECT_EQ(abort_calls, 1);
+}
+
+// After init a non-blocking communicator stays non-blocking, so a collective or
+// ncclGroupEnd can return in-progress. check_nccl_call waits for it instead of
+// throwing; success costs no poll.
+TEST(NcclInitConfig, LaterCallInProgressIsSettledOrThrows) {
+  using tnd::distributed::check_nccl_call;
+  auto now = std::chrono::steady_clock::time_point{};
+  int polls = 0;
+  int yields = 0;
+  const auto clock = [&]() { return now; };
+  const auto yield = [&]() {
+    ++yields;
+    now += std::chrono::milliseconds(1);
+  };
+
+  check_nccl_call(kFakeSuccess, kFakeSuccess, kFakeInProgress, "tnd_tp NCCL",
+                  "ncclAllReduce(sum)", 0, std::chrono::milliseconds(10),
+                  [&]() {
+                    ++polls;
+                    return kFakeError;
+                  },
+                  yield, clock, fake_err);
+  EXPECT_EQ(polls, 0);
+  EXPECT_EQ(yields, 0);
+
+  check_nccl_call(kFakeInProgress, kFakeSuccess, kFakeInProgress, "tnd_ep NCCL",
+                  "ncclGroupEnd", 1, std::chrono::milliseconds(10),
+                  [&]() {
+                    ++polls;
+                    return polls < 4 ? kFakeInProgress : kFakeSuccess;
+                  },
+                  yield, clock, fake_err);
+  EXPECT_EQ(polls, 4);
+  EXPECT_EQ(yields, 3);
+
+  try {
+    check_nccl_call(kFakeError, kFakeSuccess, kFakeInProgress, "tnd_tp NCCL",
+                    "ncclAllGather(logits)", 2, std::chrono::milliseconds(10),
+                    [&]() { return kFakeSuccess; }, yield, clock, fake_err);
+    FAIL() << "expected std::runtime_error for an error code";
+  } catch (const std::runtime_error &e) {
+    EXPECT_EQ(std::string(e.what()),
+              "tnd_tp NCCL rank 2: ncclAllGather(logits) failed: code=3");
+  }
+
+  now = std::chrono::steady_clock::time_point{};
+  try {
+    check_nccl_call(kFakeInProgress, kFakeSuccess, kFakeInProgress,
+                    "tnd_ep NCCL", "ncclAllGather(counts)", -1,
+                    std::chrono::milliseconds(5),
+                    [&]() { return kFakeInProgress; }, yield, clock, fake_err);
+    FAIL() << "expected std::runtime_error for a timeout";
+  } catch (const std::runtime_error &e) {
+    EXPECT_NE(std::string(e.what()).find("still in progress"),
+              std::string::npos);
+  }
 }

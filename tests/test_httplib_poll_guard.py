@@ -126,9 +126,14 @@ class HttplibPollGuard(unittest.TestCase):
         cmake = (REPO / "CMakeLists.txt").read_text()
         defs = [args for name, args in cmake_commands(cmake)
                 if name == "target_compile_definitions" and args[:1] == ["tnd_httplib"]]
-        self.assertEqual(len(defs), 1, "one target_compile_definitions(tnd_httplib ...)")
+        # The first call sets what every build gets; a second one, under TND_HTTP_TLS
+        # (TLS on the HTTP listener), adds CPPHTTPLIB_OPENSSL_SUPPORT and nothing else.
+        self.assertIn(len(defs), (1, 2), "one target_compile_definitions(tnd_httplib ...), "
+                                         "plus at most the TLS one")
         self.assertIn("CPPHTTPLIB_USE_POLL", defs[0])
         self.assertIn("CPPHTTPLIB_LISTEN_BACKLOG=4096", defs[0])
+        for extra in defs[1:]:
+            self.assertEqual(extra, ["tnd_httplib", "INTERFACE", "CPPHTTPLIB_OPENSSL_SUPPORT"])
         incs = [args for name, args in cmake_commands(cmake)
                 if name == "target_include_directories" and args[:1] == ["tnd_httplib"]]
         self.assertEqual(incs, [["tnd_httplib", "INTERFACE", "${httplib_SOURCE_DIR}"]])

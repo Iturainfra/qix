@@ -200,7 +200,7 @@ def _named(doc: object) -> list[str]:
         where = f"plugins[{i}]"
         if not isinstance(entry, dict):
             raise _Refused(f"{where} is not an object")
-        _only_keys(entry, ("name", "path", "enabled", "kinds", "config"), where)
+        _only_keys(entry, ("name", "path", "enabled", "required", "kinds", "config"), where)
         name, kinds, cfg = entry.get("name"), entry.get("kinds"), entry.get("config", {})
         if not isinstance(name, str) or not name:
             raise _Refused(f"{where}.name must be a non-empty string")
@@ -208,6 +208,8 @@ def _named(doc: object) -> list[str]:
             raise _Refused(f"{where}.path must be a string")
         if type(entry.get("enabled", True)) is not bool:
             raise _Refused(f"{where}.enabled must be true or false")
+        if type(entry.get("required", False)) is not bool:
+            raise _Refused(f"{where}.required must be true or false")
         if not isinstance(kinds, list) or not kinds or not all(isinstance(k, str) for k in kinds):
             raise _Refused(f"{where}.kinds must be a non-empty array of kind names")
         if not isinstance(cfg, dict) or not all(isinstance(v, str) for v in cfg.values()):

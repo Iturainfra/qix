@@ -54,7 +54,7 @@ struct Smem {
     uint32_t thr;                                  // the bin of the k-th largest score
     uint32_t thr_above, thr_equal;
     uint32_t warp_sum[kWarps];
-    union {
+    alignas(16) union {                            // 16-byte aligned for uint4 histogram clear/load
         uint32_t hist[kHist];                      // pass 1; dead once `thr` is published
         struct {
             union {
@@ -65,7 +65,6 @@ struct Smem {
         } t;
     } u;
     uint32_t out[kMaxK];                           // the picks' entries, in no order
-    uint32_t prefix[kBlock];                       // finish: picks before each thread's bitmap words
 };
 
 // TND's order key (`_order_key`, `tnd.dsa_index.low_index_key`'s high word with the sign bit flipped):
@@ -87,8 +86,10 @@ __device__ __forceinline__ uint32_t coarse_bin(float x) {
     return __float_as_uint(x) > 0xFF800000u ? 0u : bin;
 }
 
+constexpr uint32_t kNegInfBin = 0x03Fu;    // `coarse_bin_fast` of -inf (and fp32 <= -65520)
 constexpr uint32_t kNegZeroBin = 0x7FFu;   // `coarse_bin_fast` of a score that rounds to fp16 -0
 constexpr uint32_t kZeroBin = 0x800u;      // +0's bin
+constexpr uint32_t kPosInfBin = 0xFC0u;    // `coarse_bin_fast` of +inf (and fp32 >= +65520)
 constexpr uint32_t kNaNBin = kHist - 1u;   // every NaN's `coarse_bin_fast`
 
 // The hot loops' bin (SGLang's `extract_coarse_bin`): `coarse_bin` without its two selects. It differs
@@ -122,6 +123,33 @@ template <typename T> __device__ __forceinline__ float to_f(T v);
 template <> __device__ __forceinline__ float to_f<float>(float v) { return v; }
 template <> __device__ __forceinline__ float to_f<__nv_bfloat16>(__nv_bfloat16 v) { return __bfloat162float(v); }
 
+// Clear a 16-byte-aligned kHist-element histogram with one conflict-free STS.128 per thread when
+// kItems == 4.
+template <uint32_t kItems>
+__device__ __forceinline__ void clear_hist(uint32_t* hist, uint32_t tx) {
+    if constexpr (kItems == 4u) {
+        reinterpret_cast<uint4*>(hist)[tx] = make_uint4(0u, 0u, 0u, 0u);
+    } else {
+#pragma unroll
+        for (uint32_t i = 0; i < kItems; ++i) hist[tx * kItems + i] = 0u;
+    }
+}
+
+template <typename T, typename F>
+__device__ __forceinline__ void unpack_vec(uint4 cur, uint32_t base, F&& fn) {
+    const uint32_t w[4] = {cur.x, cur.y, cur.z, cur.w};
+    if constexpr (sizeof(T) == 4) {
+#pragma unroll
+        for (uint32_t j = 0; j < 4; ++j) fn(__uint_as_float(w[j]), base + j);
+    } else {
+#pragma unroll
+        for (uint32_t j = 0; j < 4; ++j) {
+            fn(__uint_as_float(w[j] << 16), base + 2 * j);
+            fn(__uint_as_float(w[j] & 0xFFFF0000u), base + 2 * j + 1);
+        }
+    }
+}
+
 // fn(score, entry) for every entry of [0, n), each once: 16-byte loads strided over the block with the
 // next vector in flight, a scalar head up to the first 16-byte boundary and a scalar tail.
 template <typename T, typename F>
@@ -142,37 +170,86 @@ __device__ __forceinline__ void for_each(const T* __restrict__ row, uint32_t n, 
             const uint32_t base = head + vi * V;
             vi += kBlock;
             if (vi < nvec) next = __ldg(body + vi);
-            const uint32_t w[4] = {cur.x, cur.y, cur.z, cur.w};
-            if constexpr (sizeof(T) == 4) {
-#pragma unroll
-                for (uint32_t j = 0; j < 4; ++j) fn(__uint_as_float(w[j]), base + j);
-            } else {
-#pragma unroll
-                for (uint32_t j = 0; j < 4; ++j) {
-                    fn(__uint_as_float(w[j] << 16), base + 2 * j);
-                    fn(__uint_as_float(w[j] & 0xFFFF0000u), base + 2 * j + 1);
-                }
-            }
+            unpack_vec<T>(cur, base, fn);
         } while (vi < nvec);
     }
     const uint32_t t0 = head + nvec * V;
     if (t0 + tx < n) fn(to_f(row[t0 + tx]), t0 + tx);
 }
 
-// The bin of `hist` (kItems contiguous bins per thread, ascending) holding the element `rank` places
-// from the bottom: published as (bin, elements in higher bins, elements in the bin). Ends with a barrier.
-template <uint32_t kItems>
-__device__ __forceinline__ void find_bin(const uint32_t* hist, uint32_t total, uint32_t remain,
-                                         uint32_t* warp_sum, uint32_t* m_bin, uint32_t* m_above,
-                                         uint32_t* m_equal) {
+// Same traversal as `for_each`, also caching each aligned 16-byte vector into `cache` (dynamic shared
+// memory sized for `(n - head) / V` vectors) so pass 2 can replay it without re-reading L2.
+template <typename T, typename F>
+__device__ __forceinline__ void for_each_fill(const T* __restrict__ row, uint32_t n,
+                                              uint4* __restrict__ cache, F&& fn) {
+    constexpr uint32_t V = 16 / sizeof(T);
+    const uint32_t tx = threadIdx.x;
+    const uint32_t mis = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(row) / sizeof(T)) % V);
+    const uint32_t head = mis ? min(n, V - mis) : 0u;
+    if (tx < head) fn(to_f(row[tx]), tx);
+    const uint4* body = reinterpret_cast<const uint4*>(row + head);
+    const uint32_t nvec = (n - head) / V;
+    uint32_t vi = tx;
+    if (vi < nvec) {
+        uint4 next = __ldg(body + vi);
+#pragma unroll 1
+        do {
+            const uint4 cur = next;
+            const uint32_t base = head + vi * V;
+            cache[vi] = cur;
+            vi += kBlock;
+            if (vi < nvec) next = __ldg(body + vi);
+            unpack_vec<T>(cur, base, fn);
+        } while (vi < nvec);
+    }
+    const uint32_t t0 = head + nvec * V;
+    if (t0 + tx < n) fn(to_f(row[t0 + tx]), t0 + tx);
+}
+
+// Replay pass over the `cache` populated by `for_each_fill` (head and tail stay scalar reads from L1).
+template <typename T, typename F>
+__device__ __forceinline__ void for_each_smem(const T* __restrict__ row, uint32_t n,
+                                              const uint4* __restrict__ cache, F&& fn) {
+    constexpr uint32_t V = 16 / sizeof(T);
+    const uint32_t tx = threadIdx.x;
+    const uint32_t mis = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(row) / sizeof(T)) % V);
+    const uint32_t head = mis ? min(n, V - mis) : 0u;
+    if (tx < head) fn(to_f(row[tx]), tx);
+    const uint32_t nvec = (n - head) / V;
+#pragma unroll 1
+    for (uint32_t vi = tx; vi < nvec; vi += kBlock) {
+        unpack_vec<T>(cache[vi], head + vi * V, fn);
+    }
+    const uint32_t t0 = head + nvec * V;
+    if (t0 + tx < n) fn(to_f(row[t0 + tx]), t0 + tx);
+}
+
+// The bin of `hist` (kItems contiguous bins per thread, ascending) holding the element `remain` places
+// from the top: published as (bin, elements in higher bins, elements in the bin), then `on_match`.
+// kFoldZero folds kNegZeroBin into kZeroBin in registers without mutating `hist` or adding a barrier.
+// kSyncEnd adds a trailing barrier so all threads may read the published outputs immediately.
+template <uint32_t kItems, bool kFoldZero = false, bool kSyncEnd = true, typename OnMatch>
+__device__ __forceinline__ void find_bin_cb(const uint32_t* hist, uint32_t total, uint32_t remain,
+                                            uint32_t* warp_sum, uint32_t* m_bin, uint32_t* m_above,
+                                            uint32_t* m_equal, OnMatch&& on_match) {
     const uint32_t tx = threadIdx.x, lane = tx % 32, warp = tx / 32;
     uint32_t c[kItems];
-    uint32_t local = 0;
+    if constexpr (kItems == 4u) {
+        const uint4 v = reinterpret_cast<const uint4*>(hist)[tx];
+        c[0] = v.x; c[1] = v.y; c[2] = v.z; c[3] = v.w;
+    } else {
 #pragma unroll
-    for (uint32_t i = 0; i < kItems; ++i) {
-        c[i] = hist[tx * kItems + i];
-        local += c[i];
+        for (uint32_t i = 0; i < kItems; ++i) c[i] = hist[tx * kItems + i];
     }
+    if constexpr (kFoldZero) {
+        static_assert(kItems == 4u && (kNegZeroBin % 4u) == 3u && (kZeroBin % 4u) == 0u,
+                      "kFoldZero assumes 4 bins/thread with kNegZeroBin ending a word before kZeroBin");
+        if (tx == kNegZeroBin / 4u) c[3] = 0u;
+        if (tx == kZeroBin / 4u) c[0] += hist[kNegZeroBin];
+    }
+    uint32_t local = 0u;
+#pragma unroll
+    for (uint32_t i = 0; i < kItems; ++i) local += c[i];
     const uint32_t inc = warp_inclusive_sum(local, lane);
     if (lane == 31) warp_sum[warp] = inc;
     __syncthreads();
@@ -182,12 +259,22 @@ __device__ __forceinline__ void find_bin(const uint32_t* hist, uint32_t total, u
         prefix += c[i];
         const uint32_t above = total - prefix;            // elements in bins above this one
         if (above < remain && above + c[i] >= remain) {   // exactly one bin
-            *m_bin = tx * kItems + i;
+            const uint32_t bin = tx * kItems + i;
+            *m_bin = bin;
             *m_above = above;
             *m_equal = c[i];
+            on_match(bin, above, c[i]);
         }
     }
-    __syncthreads();
+    if constexpr (kSyncEnd) __syncthreads();
+}
+
+template <uint32_t kItems>
+__device__ __forceinline__ void find_bin(const uint32_t* hist, uint32_t total, uint32_t remain,
+                                         uint32_t* warp_sum, uint32_t* m_bin, uint32_t* m_above,
+                                         uint32_t* m_equal) {
+    find_bin_cb<kItems, false, true>(hist, total, remain, warp_sum, m_bin, m_above, m_equal,
+                                     [](uint32_t, uint32_t, uint32_t) {});
 }
 
 __device__ __forceinline__ bool tie_greater(const Tie& a, const Tie& b) {
@@ -205,28 +292,46 @@ __device__ __noinline__ void radix_tie_select(const Tie* ties, uint32_t* out, ui
     bool active[kItems];
     uint64_t c[kItems];
     uint32_t idx[kItems], wpos[kItems];
+    const uint32_t key0 = ties[0].key;
+    uint32_t local_diff = 0u;
 #pragma unroll
     for (uint32_t i = 0; i < kItems; ++i) {
         const uint32_t t = tx + i * kBlock;
         active[i] = t < num;
         const Tie v = active[i] ? ties[t] : Tie{0u, 0u};
+        if (active[i]) local_diff |= (v.key ^ key0);
         c[i] = (static_cast<uint64_t>(v.key) << kIdxBits) | (kIdxMask - (v.idx & kIdxMask));
         idx[i] = v.idx;
         wpos[i] = need;
     }
+#pragma unroll
+    for (uint32_t o = 16; o > 0; o >>= 1) local_diff |= __shfl_xor_sync(0xFFFFFFFFu, local_diff, o);
+    if (lane == 0) s->warp_sum[warp] = local_diff;
     uint32_t remain = need, total = num;
     if (tx < kRadix) s->hist[0][tx] = 0;
     if (tx == kRadix) s->counter = s->counter_final = 0;
     __syncthreads();
+    uint32_t key_diff = s->warp_sum[lane];
+#pragma unroll
+    for (uint32_t o = 16; o > 0; o >>= 1) key_diff |= __shfl_xor_sync(0xFFFFFFFFu, key_diff, o);
     constexpr int kRounds = (32 + kIdxBits) / 8;   // 7
+    uint32_t h_idx = 0u;
 #pragma unroll 1
     for (int round = 0; round < kRounds; ++round) {
+        if (remain == total) {                     // every remaining active candidate is taken
+#pragma unroll
+            for (uint32_t i = 0; i < kItems; ++i)
+                if (active[i]) wpos[i] = need - remain + atomicAdd(&s->counter_final, 1u);
+            break;
+        }
         const uint32_t shift = 8 * (kRounds - 1 - round);
-        uint32_t* h = s->hist[round % 2];
+        // Skip key bytes identical across all candidates (all 4 on exact ties; 3 of 4 on typical bf16).
+        if (shift >= kIdxBits && ((key_diff >> (shift - kIdxBits)) & 0xFFu) == 0u) continue;
+        uint32_t* h = s->hist[h_idx];
 #pragma unroll
         for (uint32_t i = 0; i < kItems; ++i)
             if (active[i]) atomicAdd(&h[(c[i] >> shift) & 0xFFu], 1u);
-        if (round + 1 < kRounds && tx < kRadix) s->hist[(round + 1) % 2][tx] = 0;
+        if (round + 1 < kRounds && tx < kRadix) s->hist[h_idx ^ 1u][tx] = 0;
         __syncthreads();
         uint32_t val = 0, inc = 0;
         if (tx < kRadix) {
@@ -246,6 +351,7 @@ __device__ __noinline__ void radix_tie_select(const Tie* ties, uint32_t* out, ui
         }
         __syncthreads();
         const uint32_t thr = s->m_bin, above = s->m_above, equal = s->m_equal;
+        h_idx ^= 1u;
         total = equal;
         remain -= above;
 #pragma unroll
@@ -333,8 +439,7 @@ __device__ __noinline__ void refine_ties(const T* __restrict__ row, uint32_t n, 
 #pragma unroll 1
     for (uint32_t round = 0; round < 3; ++round) {
         lo = (round + 1) * kRefineBits < 32 ? 32 - (round + 1) * kRefineBits : 0;
-#pragma unroll
-        for (uint32_t i = 0; i < kRefineItems; ++i) hist[tx * kRefineItems + i] = 0;
+        clear_hist<kRefineItems>(hist, tx);
         __syncthreads();
         for_each(row, n, [&](float x, uint32_t) {
             if (!candidate(x)) return;
@@ -399,8 +504,7 @@ __device__ __noinline__ void refine_ties(const T* __restrict__ row, uint32_t n, 
 template <typename T>
 __device__ __forceinline__ void select_row(const T* __restrict__ row, uint32_t n, uint32_t k, Smem* s) {
     const uint32_t tx = threadIdx.x;
-#pragma unroll
-    for (uint32_t i = 0; i < kHistItems; ++i) s->u.hist[tx * kHistItems + i] = 0;
+    clear_hist<kHistItems>(s->u.hist, tx);
     for (uint32_t i = tx; i < k; i += kBlock) s->out[i] = kNoPick;
     if (tx == 0) s->count_gt = s->count_eq = 0;
     __syncthreads();
@@ -409,8 +513,7 @@ __device__ __forceinline__ void select_row(const T* __restrict__ row, uint32_t n
     const bool has_nan = s->u.hist[kNaNBin] != 0;           // the same answer in every thread
     __syncthreads();
     if (has_nan) {                                          // count again on the exact bins
-#pragma unroll
-        for (uint32_t i = 0; i < kHistItems; ++i) s->u.hist[tx * kHistItems + i] = 0;
+        clear_hist<kHistItems>(s->u.hist, tx);
         __syncthreads();
         for_each(row, n, [&](float x, uint32_t) { atomicAdd(&s->u.hist[coarse_bin(x)], 1u); });
     } else if (tx == 0) {                                   // -0 rounders share +0's bin
@@ -445,44 +548,51 @@ __device__ __forceinline__ void select_row(const T* __restrict__ row, uint32_t n
 // The k picks of s->out (entries < n; a slot no path filled holds kNoPick) written in ENTRY order:
 // write(slot, entry, true) for each pick, write(slot, 0, false) for the slots after the last pick. A
 // pick's slot is the count of picks below it: a bitmap of the picks over the row in the free histogram
-// space, each thread's popcount of its words scanned once, then per pick its thread's prefix plus the
-// bits below it. Four barriers; a bitonic sort of 512 picks took 45 and cost 46 of 190 us at 1,820 rows
-// x 36,864 entries (B200). Rows wider than the bitmap (131,072 entries) sort.
+// space, each thread's popcount of its contiguous words scanned once, then each thread with picks walks
+// its own words directly in ascending bit order. Three barriers, no `prefix` table, no re-read of
+// `s->out`, and no runtime integer division. Rows wider than the bitmap (131,072 entries) sort.
 template <typename W>
 __device__ __forceinline__ void write_entry_order(Smem* s, uint32_t n, uint32_t k, W&& write) {
     const uint32_t tx = threadIdx.x;
     const uint32_t W_ = (n + 31) >> 5;
     if (W_ <= kHist) {
         uint32_t* bm = s->u.hist;
-        for (uint32_t i = tx; i < W_; i += kBlock) bm[i] = 0;
+        if (W_ == kHist) {
+            clear_hist<kHistItems>(bm, tx);
+        } else {
+            for (uint32_t i = tx; i < W_; i += kBlock) bm[i] = 0u;
+        }
         __syncthreads();
         for (uint32_t i = tx; i < k; i += kBlock) {
             const uint32_t e = s->out[i];
             if (e < n) atomicOr(&bm[e >> 5], 1u << (e & 31));
         }
         __syncthreads();
-        const uint32_t c = (W_ + kBlock - 1) / kBlock;     // words per thread, <= kHistItems
-        const uint32_t lane = tx % 32, warp = tx / 32;
-        uint32_t cnt = 0;
-        for (uint32_t j = 0; j < c; ++j) {
-            const uint32_t w = tx * c + j;
-            if (w < W_) cnt += __popc(bm[w]);
-        }
+        const uint32_t c = (W_ + kBlock - 1u) >> 10;       // words per thread, in [1, kHistItems]
+        const uint32_t w0 = tx * c;
+        const uint32_t w_end = min(w0 + c, W_);
+        const uint32_t lane = tx & 31u, warp = tx >> 5;
+        uint32_t cnt = 0u;
+        for (uint32_t w = w0; w < w_end; ++w) cnt += __popc(bm[w]);
         const uint32_t inc = warp_inclusive_sum(cnt, lane);
-        if (lane == 31) s->warp_sum[warp] = inc;
+        if (lane == 31u) s->warp_sum[warp] = inc;
         __syncthreads();
-        s->prefix[tx] = warp_reduce_sum(lane < warp ? s->warp_sum[lane] : 0u) + inc - cnt;
+        uint32_t pos = warp_reduce_sum(lane < warp ? s->warp_sum[lane] : 0u) + inc - cnt;
         const uint32_t picks = warp_reduce_sum(s->warp_sum[lane]);   // == k when every slot was filled
-        __syncthreads();
-        for (uint32_t i = tx; i < k; i += kBlock) {
-            const uint32_t e = s->out[i];
-            if (e >= n) continue;
-            const uint32_t w = e >> 5, g = w / c;
-            uint32_t pos = s->prefix[g] + __popc(bm[w] & ((1u << (e & 31)) - 1u));
-            for (uint32_t j = g * c; j < w; ++j) pos += __popc(bm[j]);
-            write(pos, e, true);
+        if (cnt != 0u) {
+            for (uint32_t w = w0; w < w_end; ++w) {
+                uint32_t wd = bm[w];
+                const uint32_t base = w << 5;
+                while (wd != 0u) {
+                    const uint32_t bit = static_cast<uint32_t>(__ffs(wd) - 1);
+                    wd &= wd - 1u;
+                    write(pos++, base | bit, true);
+                }
+            }
         }
-        for (uint32_t i = picks + tx; i < k; i += kBlock) write(i, 0u, false);
+        if (picks < k) {
+            for (uint32_t i = picks + tx; i < k; i += kBlock) write(i, 0u, false);
+        }
         return;
     }
     // bitonic sort of the k picks, padded to a power of two with entries past every row

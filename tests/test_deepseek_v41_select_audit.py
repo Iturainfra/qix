@@ -268,7 +268,7 @@ class AuditLog(unittest.TestCase):
 
     def _call(self, fused_entries):
         from tnd.models import deepseek_v41_paged as P
-        rn = types.SimpleNamespace(block_size=BS, trash_block=TRASH, _select_audit={},
+        rn = types.SimpleNamespace(block_size=BS, trash_block=TRASH, _glue_fused=False, _select_audit={},
                                    _select_audit_steps=0, _select_audit_first=2)
         rn._entry_addr = lambda *a: V41PagedRunner._entry_addr(rn, *a)
         rn._index_flat_ids = lambda *a: V41PagedRunner._index_flat_ids(rn, *a)
@@ -296,7 +296,7 @@ class AuditLog(unittest.TestCase):
 
 class RunnerPieces(unittest.TestCase):
     def test_index_flat_ids_address_every_entry_of_the_row(self):
-        rn = types.SimpleNamespace(block_size=BS, trash_block=TRASH)
+        rn = types.SimpleNamespace(block_size=BS, trash_block=TRASH, _glue_fused=False)
         rn._entry_addr = lambda *a: V41PagedRunner._entry_addr(rn, *a)
         g = torch.Generator().manual_seed(5)
         for ratio in (1, 2):
@@ -308,7 +308,7 @@ class RunnerPieces(unittest.TestCase):
 
     def _pass_runner(self):
         """`_decode_flat_ids` on a stub runner that counts its `_index_flat_ids` builds."""
-        rn = types.SimpleNamespace(block_size=BS, trash_block=TRASH, builds=0)
+        rn = types.SimpleNamespace(block_size=BS, trash_block=TRASH, _glue_fused=False, builds=0)
         rn._entry_addr = lambda *a: V41PagedRunner._entry_addr(rn, *a)
 
         def build(*a):
@@ -316,6 +316,7 @@ class RunnerPieces(unittest.TestCase):
             return V41PagedRunner._index_flat_ids(rn, *a)
 
         rn._index_flat_ids = build
+        rn._decode_flat_ids_and_valid = lambda *a: V41PagedRunner._decode_flat_ids_and_valid(rn, *a)
         rn._decode_flat_ids = lambda *a: V41PagedRunner._decode_flat_ids(rn, *a)
         return rn
 
@@ -426,6 +427,7 @@ class TheSwitch(unittest.TestCase):
                                      uses_candidates=False)
         blk = types.SimpleNamespace(role=role, attn=types.SimpleNamespace(indexer=None))
         rn = types.SimpleNamespace(cfg=types.SimpleNamespace(index_topk=4), _select_fusable=True, keys={1: None},
+                                   kv_fp4=False, _write_keys_decode=mock.Mock(),
                                    _select_fused=mock.Mock(return_value="fused"),
                                    _index_scores=mock.Mock(side_effect=RuntimeError("chain")))
         n_ent = torch.ones(1, dtype=torch.long)

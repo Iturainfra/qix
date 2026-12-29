@@ -29,8 +29,14 @@ buckets above it, at load, in one order on every EP rank. ``supports_cuda_graph`
 says when the step can be captured at all (the decode road, stacked experts, no
 window planes, no profiler).
 
-Not here yet, and refused by name rather than served wrong:
-* speculative verify rows: DSpark plan D2.
+Speculative verify rows (DSpark plan D2) are refused by name in serving
+(``NotImplementedError``, ``handles_spec_verify`` False): the ratio-2 compressor
+``pend`` rollback (``commit_verify_accepted``) has no serving caller, so a partial
+accept would leave rejected draft tokens in the pending rows and serve wrong
+tokens (`tnd.config.v41_spec_verify_decision`; ``TND_V41_SPEC_VERIFY=1`` is
+refused at load). The verify forward and the rollback helpers (``snapshot_pend``,
+``restore_pend_after_accept``, ``commit_verify_accepted``) are a library road on
+`V41PagedRunner` (`enable_spec_verify`).
 """
 from __future__ import annotations
 
@@ -42,7 +48,7 @@ from typing import Any, Mapping
 import torch
 from torch import nn
 
-from tnd.models.deepseek_v41 import V41Config, serve_enabled
+from tnd.models.deepseek_v41 import V41Config, kv_fp4_enabled, serve_enabled
 from tnd.models.deepseek_v41_budget import kv_bytes_per_token
 from tnd.models.deepseek_v41_engram import EngramLayout, NgramHasher, compressed_token_map
 
@@ -130,9 +136,14 @@ class V41ServeModel(nn.Module):
     # The runner counts a step this model serves eagerly only when the model does
     # not: the bank records its replays and the reason for each eager step.
     records_graph_hits = True
-    # `forward(sample_indices=...)` returns one row per request (no verify rows on
-    # V4.1), so the paged runner's output is [num_reqs, vocab] fp32, not [T, vocab].
+    # `forward(sample_indices=...)` returns one row per request (verify rows are
+    # refused in serving), so the paged runner's output is [num_reqs, vocab] fp32.
     takes_sample_indices = True
+
+    @property
+    def handles_spec_verify(self) -> bool:
+        """`tnd.config.v41_spec_verify_decision`, decided at load: off in serving."""
+        return self._spec_verify
 
     def __init__(self, model: nn.Module):
         super().__init__()
@@ -141,11 +152,60 @@ class V41ServeModel(nn.Module):
         self._ep_plan = None
         self._graph_buckets: list = []
         self._ep_bound = 0
+        self._step_plan = None
+        # (buckets, reason) of the decode-graph context ladder, decided once at the first
+        # capture (`_decode_ctx_ladder`) so the probe's capture and the serving capture agree.
+        self._ctx_ladder = None
+        self._spec_slot_space = 0
+        self._spec_max_gamma: int | None = None
+        # Read once at load; TND_V41_SPEC_VERIFY=1 raises here, before any request.
+        from tnd.config import v41_spec_verify_decision
+        self._spec_verify, why = v41_spec_verify_decision()
+        logger.info("DeepSeek-V4.1 speculative verify rows: %s (%s)",
+                    "on" if self._spec_verify else "refused", why)
         # Window planes.
         # 0 = the window K/V lives in every token slot (C0). serve.py sets P > 0
         # before the KV pool is sized; the C++ engine then sends a plane table.
         self.window_planes = 0
         self.uses_window_planes = False
+
+    def set_spec_slot_space(self, max_slots: int, max_gamma: int | None = None) -> None:
+        """Record speculative slot space (DSpark plan D2). Allocates ``pend_shadow``
+        only when verify rows are on (`handles_spec_verify`), never in serving today."""
+        if max_slots < 0:
+            raise ValueError(f"max_slots must be non-negative, got {max_slots}")
+        self._spec_slot_space = int(max_slots)
+        self._spec_max_gamma = max_gamma
+        if self._runner is not None:
+            self._runner.set_spec_slot_space(max_slots, max_gamma=max_gamma)
+
+    def alloc_pend_shadow(self, max_slots: int, max_gamma: int | None = None) -> None:
+        """Allocate or grow per-slot ratio-r (r > 1) ``pend_shadow`` on the runner."""
+        if self._runner is None:
+            raise RuntimeError("V41ServeModel has no paged runner yet; bind a KV cache first")
+        self._runner.alloc_pend_shadow(max_slots, max_gamma=max_gamma)
+
+    def snapshot_pend(self, slot_ids, block_table, starts, *, max_gamma: int | None = None) -> None:
+        """Snapshot pre-step pending rows into ``pend_shadow`` (DSpark plan D2)."""
+        if self._runner is None:
+            raise RuntimeError("V41ServeModel has no paged runner yet; bind a KV cache first")
+        self._runner.snapshot_pend(slot_ids, block_table, starts, max_gamma=max_gamma)
+
+    def restore_pend_after_accept(self, slot_ids, accepted_counts,
+                                  *, includes_bonus: bool = False) -> None:
+        """Restore ratio-r (r > 1) ``pend`` rows after partial accept (DSpark plan D2)."""
+        if self._runner is None:
+            raise RuntimeError("V41ServeModel has no paged runner yet; bind a KV cache first")
+        self._runner.restore_pend_after_accept(slot_ids, accepted_counts,
+                                               includes_bonus=includes_bonus)
+
+    def commit_verify_accepted(self, slot_ids, accepted_counts,
+                               *, includes_bonus: bool = False) -> None:
+        """Commit accepted counts after verify by restoring ``pend`` (DSpark plan D2)."""
+        if self._runner is None:
+            raise RuntimeError("V41ServeModel has no paged runner yet; bind a KV cache first")
+        self._runner.commit_verify_accepted(slot_ids, accepted_counts,
+                                            includes_bonus=includes_bonus)
 
     # ---- decode CUDA graphs: the model runner's contract ---------------------------
     @property
@@ -166,8 +226,10 @@ class V41ServeModel(nn.Module):
         """Longest context the model runner's own decode graph serves: the smallest
         context bucket, the width `V41PagedRunner._decode_at` takes when the runner
         captures with ``max_seq_len=0``."""
-        from tnd.models.deepseek_v41_graphs import ctx_buckets
-        return ctx_buckets()[0]
+        if self._ctx_ladder is not None:
+            return self._ctx_ladder[0][0]
+        from tnd.models.deepseek_v41_graphs import ctx_floor
+        return ctx_floor()
 
     def cuda_graph_ok(self, max_seq_len: int) -> bool:
         """May THIS decode step replay the model runner's own graph? Past the limit
@@ -191,12 +253,61 @@ class V41ServeModel(nn.Module):
             per.setdefault(int(key[1]), set()).add(int(key[0]))
         return [sorted(v) for _, v in sorted(per.items())]
 
+    def _decode_ctx_ladder(self, r, cols: int) -> tuple:
+        """``(buckets, reason)``: the context buckets this model's decode graphs are captured
+        for, decided once and logged once.
+
+        Fixed mode (`tnd.config.v41_graph_ctx_decision`): ``ctx_buckets()``, develop's ladder.
+        Auto mode: the ladder a start-up budget recorded before the load
+        (`deepseek_v41_graphs.planned_ctx_buckets`), cut to what one sequence and the pool can
+        reach. With none recorded, the ladder is bounded here by the KV pool's bytes, taken
+        from the cache spec (`kv_cache_spec`), so a smaller KV format gets a smaller budget.
+        The start-up reserve then priced only the fixed ladder (`ctx_buckets`): the measured
+        pool counts the larger graphs, the fit check's prediction does not."""
+        if self._ctx_ladder is not None:
+            return self._ctx_ladder
+        from tnd.models.deepseek_v41_budget import graph_budget_bytes
+        from tnd.models.deepseek_v41_graphs import (auto_ctx_buckets, ctx_buckets,
+                                                    ctx_ladder_mode,
+                                                    estimate_decode_graph_bytes,
+                                                    graph_budget_frac, planned_ctx_buckets)
+        mode, why = ctx_ladder_mode()
+        max_batch = max(self._graph_buckets)
+        if mode != "auto":
+            ladder = ctx_buckets()
+        else:
+            max_model_len = int(cols) * int(r.block_size)
+            freqs = getattr(self.model, "freqs_compressed", None)
+            if freqs is not None and hasattr(freqs, "shape") and len(freqs.shape) >= 1:
+                max_model_len = min(max_model_len, int(freqs.shape[0]))
+            kv_pool_tokens = int(r.num_blocks) * int(r.block_size)
+            reach = auto_ctx_buckets(max_model_len, max_batch, kv_pool_tokens=kv_pool_tokens)
+            planned = planned_ctx_buckets()
+            if planned is not None:
+                ladder = tuple(b for b in planned[0] if b <= max(reach)) or reach[:1]
+                why = f"{why}; {planned[1]}"
+            else:
+                spec = self.kv_cache_spec(int(r.block_size))
+                kv_pool_bytes = int(r.num_blocks) * int(spec.bytes_per_block(int(r.block_size)))
+                frac = graph_budget_frac()
+                ladder = auto_ctx_buckets(max_model_len, max_batch,
+                                          graph_budget_bytes(kv_pool_bytes, frac=frac),
+                                          kv_pool_tokens=kv_pool_tokens)
+                why = (f"{why}; no recorded ladder, so the graph pool is bounded by {frac:g} of "
+                       f"this pool's {kv_pool_bytes / 1e9:.2f} GB (cache spec); the start-up "
+                       f"reserve priced the fixed ladder only")
+        est = estimate_decode_graph_bytes(max_batch, ladder)
+        logger.info("DeepSeek-V4.1 decode graph context ladder (%s): buckets %s, batch up to %d, "
+                    "estimated pool %.1f MB (%s)", mode, list(ladder), max_batch, est / 1e6, why)
+        self._ctx_ladder = (tuple(ladder), why)
+        return self._ctx_ladder
+
     def capture_select_graphs(self) -> None:
         """Capture the model's decode graphs now, at load (every key of
         `V41DecodeGraphs.keys`, in that order on every rank). The runner calls this
         after its own capture; the first forward (the memory probe's) has bound
         the arenas and recorded the block table's shape by then."""
-        from tnd.models.deepseek_v41_graphs import V41DecodeGraphs, ctx_buckets
+        from tnd.models.deepseek_v41_graphs import V41DecodeGraphs, graph_planner_on
         if not self.supports_cuda_graph:
             return
         r = self._runner
@@ -212,18 +323,59 @@ class V41ServeModel(nn.Module):
                            "%d tokens of context runs eager", why, self.graph_ctx_limit)
             return
         cols, bt_dtype = r._bt_like
-        g = V41DecodeGraphs(r, self._graph_buckets, ctx_buckets())
+        ctxs, _ = self._decode_ctx_ladder(r, cols)
+        g = V41DecodeGraphs(r, self._graph_buckets, ctxs)
         like = torch.empty((1, cols), dtype=bt_dtype, device=r.tokens.device)
         g.capture_all(g.keys(cols, r.block_size), like)
+        if graph_planner_on() and like.is_cuda and not g._is_collective():
+            try:
+                g.measure(like)
+            except Exception as e:  # noqa: BLE001 -- keep captured bank unpriced
+                logger.warning("DeepSeek-V4.1 decode graphs: load-time pricing failed "
+                               "(%s: %s); planner registers unpriced",
+                               type(e).__name__, e)
         r.graphs = g
         # Chunk graphs: the prompt-reading rank's prefill-bearing convoy step. Only
         # under EP (the one-forward path, where the exchange bound is agreed).
         from tnd.models.deepseek_v41_graphs import (V41ChunkGraphs, chunk_dec_buckets,
                                                     chunk_graphs_on, chunk_row_buckets)
         if chunk_graphs_on() and self._ep_bound and os.environ.get("TND_V41_ONE_FORWARD", "0") == "1":
-            cg = V41ChunkGraphs(r, chunk_dec_buckets(), chunk_row_buckets(), ctx_buckets())
+            cg = V41ChunkGraphs(r, chunk_dec_buckets(), chunk_row_buckets(), ctxs)
             cg.capture_all(cg.keys(cols, r.block_size), like)
             r.chunk_graphs = cg
+
+    def register_graph_families(self, host) -> None:
+        """Register V4.1's captured decode and chunk banks with ``tnd.graph_family.PlannerHost``
+        when `tnd.config.v41_graph_planner_decision` says so (off unless
+        ``TND_V41_GRAPH_PLANNER=1``, UNMEASURED on a GPU). Called once at load; the decode step
+        then reads only the families this fills. Follows ``V4ForCausalLM`` conventions:
+        one decode family per context bucket, chunk families when captured, unpriced/bookkeeping
+        under EP, and fail-closed on exception so planner registration never crashes start-up."""
+        from tnd.config import v41_graph_planner_decision
+        if host is None or self._runner is None:
+            return
+        on, why = v41_graph_planner_decision()
+        logger.info("DeepSeek-V4.1 graph planner registration: %s (%s)", "on" if on else "off",
+                    why)
+        if not on:
+            return
+        r = self._runner
+        g = getattr(r, "graphs", None)
+        if g is not None and getattr(g, "_graphs", None) and not getattr(g, "families", None):
+            try:
+                g.register(self, host)
+            except Exception as e:  # noqa: BLE001 -- fail closed
+                logger.warning("graph planner: V4.1 decode families failed to register "
+                               "(%s: %s); keeping direct bank selection",
+                               type(e).__name__, e)
+        cg = getattr(r, "chunk_graphs", None)
+        if cg is not None and getattr(cg, "_graphs", None) and not getattr(cg, "families", None):
+            try:
+                cg.register(self, host)
+            except Exception as e:  # noqa: BLE001 -- fail closed
+                logger.warning("graph planner: V4.1 chunk families failed to register "
+                               "(%s: %s); keeping direct bank selection",
+                               type(e).__name__, e)
 
     def graph_hits(self) -> dict:
         """Replays and the eager steps by reason, for a log line at shutdown."""
@@ -245,7 +397,11 @@ class V41ServeModel(nn.Module):
         """The lanes ``V41PagedRunner`` allocates (`deepseek_v41_budget.v41_cache_spec`).
         With window planes the window lives in the plane pool, not in the blocks."""
         from tnd.models.deepseek_v41_budget import v41_cache_spec
-        return v41_cache_spec(self.model.cfg, window_planes=self.window_planes)
+        return v41_cache_spec(
+            self.model.cfg,
+            window_planes=self.window_planes,
+            kv_fp4=kv_fp4_enabled(),
+        )
 
     def kv_bytes_per_block(self, block_size: int) -> int:
         """Bytes ``V41PagedRunner`` allocates per block (all arenas): the spec's."""
@@ -270,7 +426,11 @@ class V41ServeModel(nn.Module):
         bs = int(r.block_size)
         blocks: list[PoolTensor] = []
         for li in sorted(r.comp):
-            blocks.append(PoolTensor(f"comp[{li}]", (lambda li=li: self._runner.comp[li]), axis=0))
+            if hasattr(r.comp[li], "codes"):
+                blocks.append(PoolTensor(f"comp[{li}].codes", (lambda li=li: self._runner.comp[li].codes), axis=0))
+                blocks.append(PoolTensor(f"comp[{li}].scales", (lambda li=li: self._runner.comp[li].scales), axis=0))
+            else:
+                blocks.append(PoolTensor(f"comp[{li}]", (lambda li=li: self._runner.comp[li]), axis=0))
         for li in sorted(r.pend):
             blocks.append(
                 PoolTensor(f"pend[{li}].kv", (lambda li=li: self._runner.pend[li][0]), axis=0)
@@ -279,7 +439,11 @@ class V41ServeModel(nn.Module):
                 PoolTensor(f"pend[{li}].score", (lambda li=li: self._runner.pend[li][1]), axis=0)
             )
         for li in sorted(r.keys):
-            blocks.append(PoolTensor(f"keys[{li}]", (lambda li=li: self._runner.keys[li]), axis=0))
+            if hasattr(r.keys[li], "codes"):
+                blocks.append(PoolTensor(f"keys[{li}].codes", (lambda li=li: self._runner.keys[li].codes), axis=0))
+                blocks.append(PoolTensor(f"keys[{li}].scales", (lambda li=li: self._runner.keys[li].scales), axis=0))
+            else:
+                blocks.append(PoolTensor(f"keys[{li}]", (lambda li=li: self._runner.keys[li]), axis=0))
         blocks.append(PoolTensor("tokens", (lambda: self._runner.tokens), axis=0, unit=bs))
         spaces: dict[str, list[PoolTensor]] = {"blocks": blocks}
         plane_policy = None
@@ -391,6 +555,11 @@ class V41ServeModel(nn.Module):
         if self._runner is None:
             self._runner = V41PagedRunner(self.model, n, bs, window_planes=self.window_planes)
             self._runner._ep_bound = self._ep_bound
+            if self._spec_verify:
+                self._runner.enable_spec_verify()
+            if self._spec_slot_space:
+                self._runner.set_spec_slot_space(self._spec_slot_space,
+                                                 max_gamma=self._spec_max_gamma)
             if self._ep_plan is not None:
                 self._runner.set_ep_lockstep(self._ep_plan)
         elif (self._runner.num_blocks, self._runner.block_size) != (n, bs):
@@ -405,8 +574,8 @@ class V41ServeModel(nn.Module):
                 spec_slots=None, window_plane_table=None, sample_indices=None):
         """``sample_indices`` (`takes_sample_indices`): one flat row per request, the
         row the model runner samples; the result is then ``[num_reqs, vocab]``
-        (`V41PagedRunner.forward`)."""
-        if spec_verify_mask is not None or num_verify:
+        (`V41PagedRunner.forward`). Verify rows are refused (`handles_spec_verify`)."""
+        if (spec_verify_mask is not None or num_verify) and not self._spec_verify:
             raise NotImplementedError(
                 "speculative verify rows on DeepSeek-V4.1 (DSpark drafting) are "
                 "not built yet; serve V4.1 "
@@ -414,12 +583,15 @@ class V41ServeModel(nn.Module):
         if kv_cache is None:
             raise ValueError("V41ServeModel needs the server's KV cache (its block pool)")
         runner = self._runner_for(kv_cache)
+        runner._step_plan = self._step_plan
         return runner.forward(token_ids, positions, kv_cache=kv_cache,
                               slot_mapping=slot_mapping, block_table=block_table,
                               seq_lens=seq_lens, query_start_loc=query_start_loc,
                               num_decodes=num_decodes, num_prefills=num_prefills,
                               max_seq_len=max_seq_len, window_plane_table=window_plane_table,
-                              sample_indices=sample_indices)
+                              sample_indices=sample_indices,
+                              spec_verify_mask=spec_verify_mask, num_verify=num_verify,
+                              spec_slots=spec_slots)
 
 
 def _ep_world() -> tuple[int, int]:
@@ -530,7 +702,8 @@ def log_roads(family: str, capability: tuple[int, int] | None, world: int, dense
 
 
 def check_rank_fits(cfg: V41Config, world: int, rank: int, device: str,
-                    engram_offload: bool = False, dense_fp8: bool = False) -> None:
+                    engram_offload: bool = False, dense_fp8: bool = False,
+                    dspark: bool = False) -> None:
     """Refuse, before any weight is read, an EP layout whose weights + EP buffers +
     reserve leave no KV on this GPU (``deepseek_v41_budget.rank_budget``). CUDA
     devices only; on CPU there is nothing to measure."""
@@ -539,7 +712,7 @@ def check_rank_fits(cfg: V41Config, world: int, rank: int, device: str,
     from tnd.models.deepseek_v41_budget import rank_budget
     total = torch.cuda.get_device_properties(torch.device(device)).total_memory
     rank_budget(cfg, world, int(total * _USABLE_FRACTION), rank=rank,
-                engram_offload=engram_offload, dense_fp8=dense_fp8)
+                engram_offload=engram_offload, dense_fp8=dense_fp8, dspark=dspark)
 
 
 def load_v41_for_serving(model_name_or_path: str, raw: Mapping[str, Any], dtype: str = "auto",
@@ -570,10 +743,14 @@ def load_v41_for_serving(model_name_or_path: str, raw: Mapping[str, Any], dtype:
     # TND_V41_ENGRAM_OFFLOAD=1: Engram tables in host memory (EngramTable(offload=True)).
     engram_offload = os.environ.get("TND_V41_ENGRAM_OFFLOAD", "0") == "1"
     dense_fp8 = dense_fp8_enabled(device)
+    # Raises on TND_DSPARK=1, before the fit check and any weight.
+    from tnd.config import v41_dspark_decision
+    dspark, why = v41_dspark_decision()
     log_roads(family, capability, world, dense_fp8, device)
+    logger.info("DeepSeek-V4.1 DSpark draft stages: %s", why)
     if world > 1:
         check_rank_fits(cfg, world, rank, device, engram_offload=engram_offload,
-                        dense_fp8=dense_fp8)
+                        dense_fp8=dense_fp8, dspark=dspark)
     hf = hf_config_for(raw, model_name_or_path)
     snapshot = resolve_snapshot_dir(model_name_or_path)
     if hasher is None:
@@ -585,7 +762,8 @@ def load_v41_for_serving(model_name_or_path: str, raw: Mapping[str, Any], dtype:
         inner = V41Model(cfg, hasher, max_batch_size=1,
                          max_seq_len=hf.max_position_embeddings, eager_caches=False,
                          stacked_experts=world > 1, engram_shard=(rank, world),
-                         engram_offload=engram_offload, dense_fp8=dense_fp8)
+                         engram_offload=engram_offload, dense_fp8=dense_fp8,
+                         load_dspark=dspark)
     inner.to_empty(device=device)
     inner.rebuild_derived_buffers(device)
     report = load_v41_checkpoint(inner, snapshot)

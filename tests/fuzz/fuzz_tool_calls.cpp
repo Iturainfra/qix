@@ -26,7 +26,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   const auto strip = std::make_shared<const std::vector<std::string>>(
       std::vector<std::string>{"<|im_end|>", "<tool_call>", "</tool_call>", "</s>"});
 
-  for (ToolFormat fmt : {ToolFormat::kHermes, ToolFormat::kHarmony, ToolFormat::kDeepseekV4}) {
+  for (ToolFormat fmt : {ToolFormat::kHermes, ToolFormat::kHarmony, ToolFormat::kDeepseekV4,
+                         ToolFormat::kQwenXml}) {
     try {
       const ToolParseResult whole = parse_tool_calls(fmt, text);
       (void)tool_calls_json(whole.calls, /*parallel=*/true);

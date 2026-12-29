@@ -352,6 +352,41 @@ class DecisionTest(unittest.TestCase):
             self.assertTrue(fm.requested())
 
 
+class Fp8OutDecisionTest(unittest.TestCase):
+    """`tnd.config.v4_flashmla_fp8_out_decision`: whether the kernel's fp8 epilogue writes
+    `wo_a`'s FP8 input. Off by default with an UNMEASURED reason; a set
+    ``TND_V4_FLASHMLA_FP8_OUT`` is an A/B override; read and logged once per process."""
+
+    FLAG = "TND_V4_FLASHMLA_FP8_OUT"
+
+    def setUp(self):
+        from tnd import config
+        self.decide = config.v4_flashmla_fp8_out_decision
+        self.decide.cache_clear()
+        self.addCleanup(self.decide.cache_clear)
+
+    def test_off_by_default_logged_once_and_never_read_again(self):
+        env = {k: v for k, v in os.environ.items() if k != self.FLAG}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                self.assertLogs("tnd.config", level="INFO") as logs:
+            on, reason = self.decide()
+            self.decide()
+        self.assertFalse(on)
+        self.assertIn("UNMEASURED", reason)
+        self.assertEqual(1, len(logs.records), [r.getMessage() for r in logs.records])
+        # A later change to the variable does not reach a prefill call: the choice is cached.
+        with mock.patch.dict(os.environ, {self.FLAG: "1"}):
+            self.assertFalse(self.decide()[0])
+
+    def test_a_set_variable_is_an_explicit_override(self):
+        for value, want in (("1", True), ("0", False), ("true", False)):
+            self.decide.cache_clear()
+            with self.subTest(value=value), mock.patch.dict(os.environ, {self.FLAG: value}):
+                on, reason = self.decide()
+                self.assertEqual(want, on)
+                self.assertIn("(explicit A/B override)", reason)
+
+
 class HeadPadTest(unittest.TestCase):
     """A tensor-parallel rank holds 64/N heads; the kernel takes 64. The query
     and the sink are zero-padded up and the pad heads' output dropped, so the

@@ -9,19 +9,28 @@
 // ADMISSION provider, any failure stops start-up. The builtin reader would read a
 // model the operator meant to gate, and the builtin admission admits every
 // request on every route the operator meant to guard (fails_closed below).
+//
+// The start-up report and the ready gate (posture.h) live here too,
+// because the report is read from this file's provider table: "Start-up report
+// and ready gate" below.
 #include "csrc/plugin_host/plugin_host.h"
 
 #include <dlfcn.h>
 #include <time.h>
 
 #include <atomic>
+#include <cstddef>
+#include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <string>
 #include <vector>
+
+#include <nlohmann/json.hpp>
 
 #include "csrc/plugin_host/events.h"
 #include "csrc/plugin_host/host_internal.h"
@@ -48,6 +57,12 @@ struct KindSlot {
   std::string note;  // why the builtin runs, when a plugin offered this kind
 };
 
+// A ready gate a plugin registered in its init (posture.h).
+struct Gate {
+  Loaded *plugin = nullptr;
+  tnd_posture_gate_fn fn = nullptr;
+};
+
 struct State {
   bool loaded = false;
   uint32_t role = 0;
@@ -62,6 +77,12 @@ struct State {
   std::string fatal;
   Loaded *initialising = nullptr;  // the plugin whose init is running (config_get sees it)
   void *model = nullptr;           // the model handle the model source's open returned
+  // ---- the start-up report and the ready gate (posture.h) ----
+  std::vector<PluginEntry> configured;   // the enabled entries of the config, in file order
+  std::map<std::string, nlohmann::json> facts;  // deposited by tnd_ph_posture_fact
+  std::vector<Gate> gates;               // in load order
+  uint32_t stage = 0;                    // the last stage the gates ran at; 0: none yet
+  bool final_done = false;               // tnd_ph_ready_gate ran; it never runs twice
 };
 
 std::mutex g_mu;
@@ -76,11 +97,15 @@ State g_state;
 enum class HostCount : uint32_t {
   kDlopens = TND_PH_COUNT_DLOPENS,
   kConfigReads = TND_PH_COUNT_CONFIG_READS,
+  kGateCalls = TND_PH_COUNT_GATE_CALLS,
 };
-constexpr uint32_t kHostCounts = 2;
+// Slot TND_PH_COUNT_PROVIDER_CALLS (2) is never written: tnd_ph_counter answers it
+// with the sum of g_calls before it reads g_counters.
+constexpr uint32_t kHostCounts = 4;
 static_assert(TND_PH_COUNT_DLOPENS < kHostCounts && TND_PH_COUNT_CONFIG_READS < kHostCounts &&
-                  TND_PH_COUNT_PROVIDER_CALLS >= kHostCounts,
-              "g_counters holds the loader's own counters only");
+                  TND_PH_COUNT_GATE_CALLS < kHostCounts &&
+                  TND_PH_COUNT_PROVIDER_CALLS < kHostCounts,
+              "g_counters holds the loader's own counters; the provider-call slot stays 0");
 std::atomic<uint64_t> g_counters[kHostCounts];
 
 void bump(HostCount which) {
@@ -157,16 +182,202 @@ uint64_t host_now_ns() {
   return uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec);
 }
 
+// A plugin writes a SECURITY or ADMIN event (tnd_plugin.h, tnd_events_host_v0).
+// The rules live here, not in the bus: only those two classes, only a code at
+// or above TND_EV_CODE_PROVIDER, and a payload that fits the record. A record
+// that breaks a rule is not written and uses no seq. The rest is EventBus::post,
+// the call the engine's own SECURITY and ADMIN writers make: with no subscriber
+// it returns at its first branch.
+tnd_status host_events_post(uint32_t kind, uint64_t req_id, uint64_t tenant_id,
+                            const void *payload, size_t n) {
+  const uint32_t cls = TND_EV_CLASS(kind);
+  if (cls != TND_EV_SECURITY && cls != TND_EV_ADMIN) return TND_E_INVALID;
+  if ((kind & 0x00FFFFFFu) < TND_EV_CODE_PROVIDER) return TND_E_INVALID;
+  if (n > TND_EV_PAYLOAD_BYTES || (payload == nullptr && n != 0)) return TND_E_INVALID;
+  return tnd::plugin_host::EventBus::get().post(kind, req_id, tenant_id, payload, n) ? TND_OK
+                                                                                      : TND_E_DENIED;
+}
+
+uint32_t host_events_subscribed(uint32_t cls) {
+  return cls < TND_EV_N_CLASSES && tnd::plugin_host::EventBus::get().on(cls) ? 1u : 0u;
+}
+
+const tnd_events_host_v0 kEventsHost = {sizeof(tnd_events_host_v0), TND_EVENTS_HOST_VERSION,
+                                        host_events_post, host_events_subscribed};
+
 // The provider's thread pumps; the engine calls its drain from inside (events.h).
 size_t host_events_pump(void *, size_t max_events) {
   return tnd::plugin_host::EventBus::get().pump(max_events);
 }
 
+// ---- Start-up report and ready gate (posture.h) -------------------
+// The report is facts only: the provider table below, the refusals, the
+// admission provider of each stage, the configured entries, and the facts the
+// engine's own code deposited (tnd_ph_posture_fact). The host judges none of it.
+// A plugin that registered a gate judges it, at the end of the load (SELECTED)
+// and, in a rank, once more just before ready (FINAL, tnd_ph_ready_gate).
+//
+// The report and gate_ready calls are made by a plugin from inside init or a
+// gate, where this thread already holds g_mu. t_in_host marks that, so the
+// report call reads the state without taking the lock a second time.
+thread_local bool t_in_host = false;
+
+struct InHost {
+  InHost() { t_in_host = true; }
+  ~InHost() { t_in_host = false; }
+};
+
+// A tnd_ph_* entry point that takes g_mu calls this first. It answers true when
+// the call comes from inside a plugin's init or ready gate: that thread already
+// holds g_mu, and std::mutex is not re-entrant, so taking it again would wait
+// forever. The caller then refuses the call with its failure value, and this
+// prints one error line that names the call.
+bool reentered(const char *fn) {
+  if (!t_in_host) return false;
+  std::fprintf(stderr,
+               "[plugins] error: %s was called from inside a plugin's init or ready gate; "
+               "the plugin host refuses it (posture.h, \"Threads\")\n",
+               fn);
+  return true;
+}
+
+const char *const kReentered =
+    "plugins: called from inside a plugin's init or ready gate, which the plugin host refuses";
+
+const char *stage_name(uint32_t stage) {
+  return stage == TND_POSTURE_STAGE_SELECTED ? "selected"
+         : stage == TND_POSTURE_STAGE_FINAL  ? "final"
+                                             : "none";
+}
+
+const char *role_name(uint32_t role) {
+  switch (role) {
+    case TND_PH_ROLE_LAUNCHER: return "launcher";
+    case TND_PH_ROLE_ROUTER: return "router";
+    case TND_PH_ROLE_RANK: return "rank";
+    case TND_PH_ROLE_TEST: return "test";
+    default: return "none";
+  }
+}
+
+std::string report_locked() {
+  using nlohmann::json;
+  json r = json::object();
+  r["schema"] = TND_POSTURE_SCHEMA;
+  r["stage"] = stage_name(g_state.stage);
+  r["role"] = role_name(g_state.role);
+  r["abi"] = {{"major", TND_PLUGIN_ABI_MAJOR}, {"minor", TND_PLUGIN_ABI_MINOR}};
+  r["config"] = g_state.config_path.empty() ? json(nullptr) : json(g_state.config_path);
+  r["start_up_stopped"] = g_state.fatal.empty() ? json(nullptr) : json(g_state.fatal);
+  json kinds = json::array();
+  for (uint32_t k = kFirstKind; k <= kLastKind; ++k) {
+    const KindInfo &info = kind_info(k);
+    const KindSlot &s = g_state.slots[k];
+    json row = {{"kind", info.name}, {"hosted", role_hosts(g_state.role, k)}, {"wired", info.wired}};
+    if (s.selected.prov != nullptr) {
+      const tnd_plugin_desc *d = s.selected.plugin->desc;
+      row["provider"] = s.selected.prov->name;
+      row["builtin"] = false;
+      row["plugin"] = s.selected.plugin->entry.name;
+      row["path"] = s.selected.plugin->entry.path;
+      row["version"] = d->version ? d->version : "";
+    } else {
+      row["provider"] = info.builtin;
+      row["builtin"] = true;
+    }
+    row["note"] = s.note;
+    kinds.push_back(row);
+  }
+  r["kinds"] = kinds;
+  // The admission provider of each stage, as tnd_ph_admission finds it.
+  json adm = json::object();
+  const KindSlot &as = g_state.slots[TND_KIND_ADMISSION];
+  const char *stages[] = {"identity", "quota", "capacity"};
+  for (uint32_t st = TND_ADMIT_STAGE_IDENTITY; st <= TND_ADMIT_STAGE_CAPACITY; ++st) {
+    const Candidate *hit = nullptr;
+    auto match = [st](const Candidate &c) {
+      return c.prov != nullptr && static_cast<const tnd_admission_v1 *>(c.prov->vtable)->stage == st;
+    };
+    if (as.selected.prov != nullptr && match(as.selected)) hit = &as.selected;
+    for (const Candidate &c : as.candidates)
+      if (hit == nullptr && match(c)) hit = &c;
+    adm[stages[st - TND_ADMIT_STAGE_IDENTITY]] = hit ? json(hit->prov->name) : json(nullptr);
+  }
+  r["admission"] = adm;
+  json entries = json::array();
+  for (const PluginEntry &e : g_state.configured) {
+    json ks = json::array();
+    for (uint32_t k : e.kinds) ks.push_back(kind_info(k).name);
+    bool loaded = false;
+    for (const auto &p : g_state.plugins) loaded = loaded || p->entry.name == e.name;
+    entries.push_back({{"name", e.name}, {"path", e.path}, {"kinds", ks}, {"loaded", loaded}});
+  }
+  r["plugins"] = entries;
+  r["refusals"] = g_state.refusals;
+  json gates = json::array();
+  for (const Gate &g : g_state.gates) gates.push_back(g.plugin->entry.name);
+  r["ready_gates"] = gates;
+  json facts = json::object();
+  for (const auto &kv : g_state.facts) facts[kv.first] = kv.second;
+  r["facts"] = facts;
+  return r.dump();
+}
+
+size_t copy_out(const std::string &t, char *buf, size_t cap) {
+  if (buf != nullptr && cap > 0) {
+    const size_t n = t.size() < cap - 1 ? t.size() : cap - 1;
+    std::memcpy(buf, t.data(), n);
+    buf[n] = '\0';
+  }
+  return t.size();
+}
+
+size_t posture_report(char *buf, size_t cap) {
+  if (t_in_host) return copy_out(report_locked(), buf, cap);
+  std::lock_guard<std::mutex> lk(g_mu);
+  return copy_out(report_locked(), buf, cap);
+}
+
+// Valid only inside init: the host holds g_mu there and knows whose init runs.
+tnd_status posture_gate_ready(tnd_posture_gate_fn gate) {
+  if (!t_in_host || g_state.initialising == nullptr || gate == nullptr) return TND_E_INVALID;
+  for (Gate &g : g_state.gates)
+    if (g.plugin == g_state.initialising) {
+      g.fn = gate;
+      return TND_OK;
+    }
+  g_state.gates.push_back({g_state.initialising, gate});
+  return TND_OK;
+}
+
+// Run every gate at `stage`, under g_mu. "" when all pass, else the fatal line.
+std::string run_gates_locked(uint32_t stage) {
+  g_state.stage = stage;
+  if (g_state.gates.empty()) return "";
+  const std::string report = report_locked();
+  InHost in;
+  for (const Gate &g : g_state.gates) {
+    char gwhy[512] = {0};
+    bump(HostCount::kGateCalls);
+    const tnd_status st =
+        g.fn(g.plugin->ctx, stage, report.c_str(), report.size(), gwhy, sizeof gwhy);
+    gwhy[sizeof gwhy - 1] = '\0';
+    if (st != TND_OK)
+      return "plugins: the ready gate of " + g.plugin->entry.name + " (" + g.plugin->entry.path +
+             ") refused start-up at the " + stage_name(stage) + " stage (status " +
+             std::to_string(st) + "): " + (gwhy[0] ? gwhy : "no reason given");
+  }
+  return "";
+}
+
+const tnd_posture_v0 kPosture = {sizeof(tnd_posture_v0), TND_POSTURE_VERSION, posture_report,
+                                 posture_gate_ready};
+
 const tnd_host_api kHostApi = {
     sizeof(tnd_host_api), TND_PLUGIN_ABI_MAJOR, TND_PLUGIN_ABI_MINOR, 0u,
     host_log, host_config_get, host_workspace_alloc, host_workspace_free, host_now_ns,
     /*cuda_runtime_version=*/0, /*cuda_driver_version=*/0, host_events_pump,
-    /*lifecycle=*/nullptr};
+    /*lifecycle=*/nullptr, &kPosture, &kEventsHost};
 
 bool declares(const PluginEntry &e, uint32_t kind) {
   for (uint32_t k : e.kinds)
@@ -214,6 +425,26 @@ std::string check_provider(const PluginEntry &e, const tnd_provider &p) {
       return "admission provider " + name + " has stage " + std::to_string(stage) +
              ", and the stages are " + std::to_string(TND_ADMIT_STAGE_IDENTITY) + " to " +
              std::to_string(TND_ADMIT_STAGE_CAPACITY);
+    // The work-budget table (work_budget.h) rides on the QUOTA-stage table only.
+    // A table too old to hold the pointer has none.
+    const auto *adm = static_cast<const tnd_admission_v1 *>(p.vtable);
+    const bool has_wb = table_size >= offsetof(tnd_admission_v1, work_budget) + sizeof(void *) &&
+                        adm->work_budget != nullptr;
+    if (has_wb && stage != TND_ADMIT_STAGE_QUOTA)
+      return "admission provider " + name + " names a work_budget table on stage " +
+             std::to_string(stage) + "; only the quota stage (" +
+             std::to_string(TND_ADMIT_STAGE_QUOTA) + ") may carry one";
+    if (has_wb) {
+      const tnd_work_budget_v0 *wb = adm->work_budget;
+      if (wb->struct_size < TND_WORK_BUDGET_V0_MIN_SIZE)
+        return "admission provider " + name + ": work_budget table struct_size " +
+               std::to_string(wb->struct_size) + " is below version 0's " +
+               std::to_string(TND_WORK_BUDGET_V0_MIN_SIZE);
+      if (wb->version != TND_WORK_BUDGET_VERSION)
+        return "admission provider " + name + ": work_budget table version " +
+               std::to_string(wb->version) + ", this engine reads " +
+               std::to_string(TND_WORK_BUDGET_VERSION);
+    }
   }
   if (p.kind == TND_KIND_EVENTS) {
     // events.h, "The drain period": a period of 0 steps has no meaning, and the
@@ -279,6 +510,15 @@ bool load_entry(uint32_t role, const PluginEntry &e, std::string *fatal) {
     if (kind == 0 && !gated.empty()) kind = gated.front();
     if (kind != 0 && gates(kind)) {
       *fatal = no_fallback(kind, e, reason);
+      return false;
+    }
+    // "required": true makes any kind fail closed for this entry (an open
+    // hook): a plugin the operator cannot run without, such as an audit
+    // record, stops start-up when it is refused instead of leaving the engine
+    // to serve without it.
+    if (e.required) {
+      *fatal = "required plugin " + e.name + " (" + e.path + "): " + reason +
+               "; the config marks it required, so the engine does not start without it";
       return false;
     }
     g_state.refusals.push_back(refused_line(e, reason));
@@ -360,6 +600,10 @@ bool load_entry(uint32_t role, const PluginEntry &e, std::string *fatal) {
         dlclose(h);
         return refuse(bad, kind);
       }
+      if (e.required && p->kind >= kFirstKind && p->kind <= kLastKind && role_hosts(role, p->kind)) {
+        dlclose(h);
+        return refuse(bad);
+      }
       if (p->kind >= kFirstKind && p->kind <= kLastKind && role_hosts(role, p->kind)) {
         g_state.refusals.push_back("plugins: refused provider of " + e.name + " (" + e.path +
                                    "): " + bad + " -- " + kind_info(p->kind).builtin + " runs");
@@ -391,6 +635,15 @@ bool load_entry(uint32_t role, const PluginEntry &e, std::string *fatal) {
       return refuse("the config lists model_source in its kinds and the plugin offers no model source", k);
     return refuse("the config lists admission in its kinds and the plugin offers no admission provider", k);
   }
+  if (other_stage > 0)
+    // A limit a quota provider keeps is per process: each rank keeps its own
+    // count. The operator needs that rule at start (tenant-limits review,
+    // 2026-12-27): N ranks admit up to N times a per-team limit.
+    std::fprintf(stderr,
+                 "[tnd] plugins: %s: %zu admission provider(s) of the quota or capacity stage "
+                 "run in each rank, not in the router; any limit they keep is kept per rank, so "
+                 "behind this router a team can be served up to the rank count times that limit\n",
+                 e.name.c_str(), other_stage);
   if (accepted.empty() && other_stage > 0) {
     // A plugin of quota or capacity providers only: nothing for the router to
     // call. That is not a refusal; the ranks load it.
@@ -405,10 +658,17 @@ bool load_entry(uint32_t role, const PluginEntry &e, std::string *fatal) {
   if (d->init != nullptr) {
     char why[256] = {0};
     g_state.initialising = loaded.get();
-    const tnd_status st = d->init(&kHostApi, &loaded->ctx, why, sizeof why);
+    tnd_status st;
+    {
+      InHost in;
+      st = d->init(&kHostApi, &loaded->ctx, why, sizeof why);
+    }
     g_state.initialising = nullptr;
     why[sizeof why - 1] = '\0';
     if (st != TND_OK) {
+      // A gate it registered before failing goes with it.
+      for (size_t i = g_state.gates.size(); i-- > 0;)
+        if (g_state.gates[i].plugin == loaded.get()) g_state.gates.erase(g_state.gates.begin() + i);
       dlclose(h);
       return refuse("init failed (status " + std::to_string(st) + ")" +
                     (why[0] ? std::string(": ") + why : std::string()));
@@ -585,6 +845,12 @@ std::string table_text() {
   if (!g_state.fatal.empty()) out += "plugins: START-UP STOPPED -- " + g_state.fatal + "\n";
   for (uint32_t k = kFirstKind; k <= kLastKind; ++k) append_row(&out, k);
   for (const std::string &r : g_state.refusals) out += r + "\n";
+  if (!g_state.gates.empty()) {
+    std::string names;
+    for (const Gate &g : g_state.gates) names += std::string(names.empty() ? "" : ", ") + g.plugin->entry.name;
+    out += "plugins: " + std::to_string(g_state.gates.size()) + " ready gate(s): " + names +
+           "; start-up stops if one refuses\n";
+  }
   return out;
 }
 
@@ -623,6 +889,7 @@ int load_locked(uint32_t role, const char *flag, char *why, size_t why_len) {
   }
   for (const PluginEntry &e : cfg.plugins) {
     if (!e.enabled) continue;
+    g_state.configured.push_back(e);
     for (uint32_t k : e.kinds)
       if (!role_hosts(role, k)) g_state.declared_elsewhere.push_back(k);
   }
@@ -649,6 +916,13 @@ int load_locked(uint32_t role, const char *flag, char *why, size_t why_len) {
   if (ev.prov != nullptr)
     tnd::plugin_host::EventBus::get().attach(static_cast<const tnd_events_v1 *>(ev.prov->vtable),
                                              ev.plugin->ctx);
+  // Every provider is chosen: the ready gates judge the report (posture.h). With no
+  // gate registered this sets the stage and returns.
+  fatal = run_gates_locked(TND_POSTURE_STAGE_SELECTED);
+  if (!fatal.empty()) {
+    set_why(why, why_len, fatal);
+    return TND_PH_FATAL;
+  }
   return TND_PH_OK;
 }
 
@@ -668,6 +942,10 @@ const char *tnd_ph_config_path(const char *flag) {
 }
 
 int tnd_ph_load(uint32_t role, const char *config_path, char *why, size_t why_len) {
+  if (reentered("tnd_ph_load")) {
+    set_why(why, why_len, kReentered);
+    return TND_PH_FATAL;
+  }
   std::lock_guard<std::mutex> lk(g_mu);
   if (why && why_len) why[0] = '\0';
   if (!g_state.fatal.empty()) {
@@ -693,6 +971,7 @@ int tnd_ph_load(uint32_t role, const char *config_path, char *why, size_t why_le
       if (p.handle) dlclose(p.handle);
     }
     g_state.plugins.clear();
+    g_state.gates.clear();
     for (KindSlot &sl : g_state.slots) {
       sl.candidates.clear();
       sl.selected = Candidate{};
@@ -702,19 +981,48 @@ int tnd_ph_load(uint32_t role, const char *config_path, char *why, size_t why_le
 }
 
 size_t tnd_ph_table(char *buf, size_t cap) {
+  if (reentered("tnd_ph_table")) return copy_out("", buf, cap);
   std::lock_guard<std::mutex> lk(g_mu);
-  const std::string t = table_text();
-  if (buf != nullptr && cap > 0) {
-    const size_t n = t.size() < cap - 1 ? t.size() : cap - 1;
-    std::memcpy(buf, t.data(), n);
-    buf[n] = '\0';
+  return copy_out(table_text(), buf, cap);
+}
+
+int tnd_ph_posture_fact(const char *key, const char *json_text) {
+  if (key == nullptr || key[0] == '\0' || json_text == nullptr) return 0;
+  if (reentered("tnd_ph_posture_fact")) return 0;
+  nlohmann::json v = nlohmann::json::parse(json_text, nullptr, /*allow_exceptions=*/false);
+  if (v.is_discarded()) return 0;
+  std::lock_guard<std::mutex> lk(g_mu);
+  g_state.facts[key] = std::move(v);
+  return 1;
+}
+
+size_t tnd_ph_posture_report(char *buf, size_t cap) { return posture_report(buf, cap); }
+
+int tnd_ph_ready_gate(char *why, size_t why_len) {
+  if (reentered("tnd_ph_ready_gate")) {
+    set_why(why, why_len, kReentered);
+    return TND_PH_FATAL;
   }
-  return t.size();
+  std::lock_guard<std::mutex> lk(g_mu);
+  if (why && why_len) why[0] = '\0';
+  if (!g_state.fatal.empty()) {
+    set_why(why, why_len, g_state.fatal);
+    return TND_PH_FATAL;
+  }
+  if (g_state.final_done) return TND_PH_OK;  // a gate is never called after FINAL
+  g_state.final_done = true;
+  const std::string fatal = run_gates_locked(TND_POSTURE_STAGE_FINAL);
+  if (fatal.empty()) return TND_PH_OK;
+  // Sticky, like a refused load: a later model open or gate call fails the same way.
+  g_state.fatal = fatal;
+  set_why(why, why_len, fatal);
+  return TND_PH_FATAL;
 }
 
 const void *tnd_ph_provider(uint32_t kind, void **ctx) {
-  std::lock_guard<std::mutex> lk(g_mu);
   if (ctx) *ctx = nullptr;
+  if (reentered("tnd_ph_provider")) return nullptr;
+  std::lock_guard<std::mutex> lk(g_mu);
   if (kind < kFirstKind || kind > kLastKind) return nullptr;
   const Candidate &c = g_state.slots[kind].selected;
   if (c.prov == nullptr) return nullptr;
@@ -723,8 +1031,9 @@ const void *tnd_ph_provider(uint32_t kind, void **ctx) {
 }
 
 const void *tnd_ph_admission(uint32_t stage, void **ctx) {
-  std::lock_guard<std::mutex> lk(g_mu);
   if (ctx) *ctx = nullptr;
+  if (reentered("tnd_ph_admission")) return nullptr;
+  std::lock_guard<std::mutex> lk(g_mu);
   const KindSlot &s = g_state.slots[TND_KIND_ADMISSION];
   // "prefer" pins one provider for the kind; it serves only its own stage.
   auto match = [stage](const Candidate &c) {
@@ -744,6 +1053,11 @@ int tnd_ph_model_open(const char *uri, const char *revision, char *root, size_t 
                       char *why, size_t why_len) {
   // g_mu is released before the admin record is posted: a post may wait for the
   // provider's pump (TND_EV_OVERFLOW_BLOCK), and nothing may wait under g_mu.
+  if (reentered("tnd_ph_model_open")) {
+    if (root != nullptr && root_cap > 0) root[0] = '\0';
+    set_why(why, why_len, kReentered);
+    return TND_PH_FATAL;
+  }
   std::unique_lock<std::mutex> lk(g_mu);
   if (why && why_len) why[0] = '\0';
   if (!g_state.fatal.empty()) {
@@ -757,7 +1071,22 @@ int tnd_ph_model_open(const char *uri, const char *revision, char *root, size_t 
     return TND_PH_FATAL;
   }
   const Candidate &c = g_state.slots[TND_KIND_MODEL_SOURCE].selected;
-  if (c.prov == nullptr) return TND_PH_OK;
+  if (c.prov == nullptr) {
+    // The builtin reader opens the model. The admin record is written here too,
+    // so every model open leaves one, not only a provider's; with no EVENTS
+    // subscriber the post returns at its first branch. It is written before the
+    // read, under the same rule as below: a refused record stops start-up.
+    lk.unlock();
+    if (!tnd::plugin_host::EventBus::get().post(TND_EV_ADMIN_MODEL_OPEN, 0, 0, uri,
+                                                uri ? std::strlen(uri) : 0)) {
+      set_why(why, why_len,
+              "builtin model reader: the model-open admin event was refused (the no-loss event "
+              "queue is full or has no room, and a refused admin event fails its action); the "
+              "model is not opened");
+      return TND_PH_FATAL;
+    }
+    return TND_PH_OK;
+  }
   if (root == nullptr || root_cap < 2) {
     set_why(why, why_len, "model source: no room for the root");
     return TND_PH_FATAL;
@@ -882,6 +1211,7 @@ uint64_t tnd_ph_instance_id(void) {
 }
 
 void tnd_ph_reset_for_test(void) {
+  if (reentered("tnd_ph_reset_for_test")) return;
   std::lock_guard<std::mutex> lk(g_mu);
   unload_all();
   for (auto &c : g_counters) c.store(0, std::memory_order_relaxed);

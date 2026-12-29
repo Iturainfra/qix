@@ -63,7 +63,7 @@ static void np_release(void *ctx, uint64_t req_id, const tnd_usage *usage) {
   (void)ctx; (void)req_id; (void)usage;
 }
 static const tnd_admission_v1 np_admission = {
-    sizeof(tnd_admission_v1), TND_ADMIT_STAGE_IDENTITY, np_admit, np_admit_tokens, np_release};
+    sizeof(tnd_admission_v1), TND_ADMIT_STAGE_IDENTITY, np_admit, np_admit_tokens, np_release, 0};
 
 /* EVENTS: subscribed to nothing, so the engine writes nothing. */
 static void np_drain(void *ctx, const tnd_event *ev, size_t n, uint32_t stride,

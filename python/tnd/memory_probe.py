@@ -347,6 +347,184 @@ def sampler_reserve(prefill: int, eager: int, graph: int) -> int:
     return max(0, int(eager) - int(prefill)) + max(0, int(graph))
 
 
+#: Bytes one penalty slot holds per vocabulary entry: an int16 output count and a bool
+#: "seen in the prompt" (`tnd.sampler.PenaltyState`). A format constant, not a tuning value.
+PENALTY_SLOT_BYTES_PER_TOKEN = 3
+
+
+def penalty_table_slots(max_num_seqs: int) -> int:
+    """Penalty slots the C++ serve loop can hand out: ``2 x max_num_seqs``.
+
+    The loop fixes the count at its first penalised step (`ServeLoop::fill_penalty_rows_`,
+    serve_loop.cpp): ``max_num_seqs`` on the synchronous loop, twice that on the async loop,
+    where a slot is free only when its request is in neither the step being filled nor the
+    one in flight. The runner is built before `tnd.serve` chooses the loop, so it takes the
+    larger count. Fewer slots than the loop announces would fail the first seed of a slot
+    past them (`PenaltyState._grow`)."""
+    return 2 * max(1, int(max_num_seqs))
+
+
+def penalty_table_bytes(vocab: int, slots: int) -> int:
+    """Device bytes of the penalty tables at ``slots`` slots of ``vocab`` entries."""
+    return PENALTY_SLOT_BYTES_PER_TOKEN * max(0, int(vocab)) * max(0, int(slots))
+
+
+def penalty_tables_at_start(entry: str | None) -> tuple[bool, str]:
+    """``(allocate, reason)``: whether start-up allocates the penalty tables before the KV
+    pool on a server whose default sampling has no penalty.
+
+    Only the C++ serve bridge publishes penalty slots (`forward_bridge.cpp`,
+    ``penalty_slots``), and the serve loop gives one to any request that sends a penalty.
+    So a runner built by `tnd.serve` (``entry == "serve"``) allocates them at start, and the
+    pool is priced without that memory. A runner built by anything else (`tnd.LLM`, tools,
+    tests) never receives a penalty slot, and the tables would be memory no step reads.
+    The choice is made once, at start; no step pays for it."""
+    if entry == "serve":
+        return True, ("the serve loop gives a penalty slot to any request that sends a "
+                      "penalty; allocated before the KV pool, so that request does not take "
+                      "the memory kept for a step (1x A100-40, Qwen3-0.6B, 2026-12-26: 155 + "
+                      "78 MiB appeared during a penalty burst, and steps of 48 rows and fewer "
+                      "ran out of memory)")
+    return False, (f"entry {entry!r} is not the C++ serve loop, and only its bridge "
+                   f"publishes penalty slots (forward_bridge.cpp): no step can read the tables")
+
+
+def penalty_tables_line(slots: int, vocab: int, table_bytes: int, bytes_per_token: int,
+                        why: str) -> str:
+    """The one start-up line that says what the penalty tables take from the KV pool."""
+    tokens = (f", {int(table_bytes) // int(bytes_per_token):,} tokens of KV"
+              if bytes_per_token > 0 else "")
+    return (f"penalty tables: {slots} slots x {vocab} vocab x {PENALTY_SLOT_BYTES_PER_TOKEN} B "
+            f"= {table_bytes / GIB:.2f} GiB taken from the KV pool{tokens} ({why})")
+
+
+#: The filtered draw is measured at the row cap divided by this (`sampler_probe_rows`). The
+#: default draw at the whole row cap has just run, so a filtered draw that holds less than
+#: 8 times as much per row fits there. Read from the code the factor is about 4 (a sort's
+#: values and int64 indices, a cumulative sum, masks and a scatter on top of the default
+#: draw's 3 fp32 copies). UNMEASURED: the start-up line "memory probe: a draw with top-k,
+#: top-p and min-p holds X MiB per row" on a GPU gives the real factor (X over the default
+#: draw's per-row MiB); the divisor stays at twice that factor. A draw that does not fit is
+#: measured again at half the rows (`GenerationModelRunner._measure_filtered_sampler`), so a
+#: wrong divisor costs one more probe, never a wrong chunk.
+SAMPLER_FILTER_PROBE_DIVISOR = 8
+
+
+def sampler_probe_rows(rows: int) -> int:
+    """Rows the filtered draw is measured at: the row cap over
+    `SAMPLER_FILTER_PROBE_DIVISOR`, at least one."""
+    return max(1, int(rows) // SAMPLER_FILTER_PROBE_DIVISOR)
+
+
+def sampler_chunk_rows(kept: int, rows: int, vocab: int, logits_bytes: int,
+                       filtered_peak: int, filtered_rows: int) -> int:
+    """Rows one filtered draw may take at once (`tnd.sampler.Sampler.chunk_rows`), so a
+    step's sampling stays inside the memory start-up kept for it. 0 = a step at the row cap
+    fits whole and nothing is chunked.
+
+    ``kept``: the measured peak of the default request's draw at ``rows`` rows, the logits
+    included (`GenerationModelRunner._measure_sampler`). That is what the start pool and the
+    KV growth leave free for sampling. ``filtered_peak``: the same reading for a draw with
+    top-k, top-p and min-p at ``filtered_rows`` rows.
+
+    A step's logits exist whatever the chunk: ``rows x vocab x logits_bytes`` at the row
+    cap. What is left of ``kept`` is for the draw's own buffers, and a chunk of ``c`` rows
+    holds ``c`` times the filtered draw's buffers per row. So the largest step, drawn in
+    chunks of the returned size, peaks at or below ``kept``.
+
+    1x A100-40, Qwen3-0.6B, 2026-12-26: start-up kept 0.53 GiB for the default draw at 267
+    rows; the served default (temperature 0.6, top-k 20, top-p 0.95) ran out at 70 rows
+    with 0.55 GiB held and 126 MiB more asked. The filtered draw's own reading on a GPU is
+    UNMEASURED until that start runs with this rule."""
+    rows, filtered_rows = int(rows), int(filtered_rows)
+    if rows <= 0 or filtered_rows <= 0:
+        return 0
+    logits_row = int(vocab) * int(logits_bytes)
+    per_row = -(-(int(filtered_peak) - filtered_rows * logits_row) // filtered_rows)
+    if per_row <= 0:
+        return 0
+    fit = (int(kept) - rows * logits_row) // per_row
+    return 0 if fit >= rows else max(1, int(fit))
+
+
+#: The sampling a served step is measured with besides the default request's, when the
+#: server has no filtered default of its own (`sampling_step_cases`): temperature 0.7,
+#: top-p 0.9, top-k 20, no min-p. The values are probe settings; the buffers depend on which
+#: filters are on, not on their values.
+SAMPLING_CASE_FILTERS = (0.7, 0.9, 20, 0.0)
+
+
+def sampling_step_cases(served: tuple | None) -> list:
+    """``[(label, (temperature, top_p, top_k, min_p), extra)]``: the kinds of request whose
+    row-cap steps `GenerationModelRunner._measure_serve_step` runs besides the default
+    request's (temperature 1, no filter), in order. ``extra`` is one of
+    ``"logprobs"``, ``"penalties"``, ``"seeds"`` or ``""``.
+
+    ``served``: the server's default sampling when it differs from the request protocol's
+    (the checkpoint's generation_config, or a launch profile), else None.
+
+    One A100-40, Qwen3-0.6B, 2026-12-26: growth kept 0.54 GiB, the peak of a step with the
+    default request's sampling. The served default was temperature 0.6, top-k 20, top-p
+    0.95; the first burst dropped the sampling graphs of temperature 1 and captured new
+    ones, and a 192-row step ran out of memory. Later bursts with a repetition penalty,
+    with logprobs and with seeds ran out at 48, 26 and 29 rows.
+
+    The filtered sampling is the server's own when it filters, else `SAMPLING_CASE_FILTERS`.
+    It runs last and plain, so the serve loop's first step finds the sampling graphs of the
+    served default already captured."""
+    filtered = None
+    if served is not None:
+        t, top_p, top_k, min_p = served
+        if float(t) != 0.0 and (int(top_k) > 0 or float(top_p) < 1.0 or float(min_p) > 0.0):
+            filtered = (float(t), float(top_p), int(top_k), float(min_p))
+    if filtered is None:
+        filtered = SAMPLING_CASE_FILTERS
+    cases = [("logprobs", filtered, "logprobs"), ("penalties", filtered, "penalties"),
+             ("seeds on every second row", filtered, "seeds")]
+    if served is not None and tuple(served) != filtered:
+        # a served default that does not filter (temperature alone): its own graphs, last
+        cases.append(("filters", filtered, ""))
+        cases.append(("the served default", tuple(served), ""))
+    else:
+        cases.append(("filters" if served is None else "the served default", filtered, ""))
+    return cases
+
+
+def sampling_case_batch(batch: dict, extra: str) -> dict:
+    """``batch`` (one of `serve_steps`) as a step of the ``extra`` kind of request: a copy
+    with the per-row keys the C++ bridge sends for it. ``"penalties"``: row ``j`` uses
+    penalty slot ``j`` with all three penalties on. ``"seeds"``: every second row carries a
+    seed, the others -1 (a mixed step draws both ways). Otherwise ``batch`` itself."""
+    n = int(batch["num_reqs"])
+    if extra == "penalties":
+        out = dict(batch)
+        out["penalty_slots"] = np.arange(n, dtype=np.int32)
+        out["repetition_penalty"] = np.full(n, 1.1, dtype=np.float32)
+        out["frequency_penalty"] = np.full(n, 0.1, dtype=np.float32)
+        out["presence_penalty"] = np.full(n, 0.1, dtype=np.float32)
+        return out
+    if extra == "seeds":
+        out = dict(batch)
+        seeds = np.full(n, -1, dtype=np.int64)
+        seeds[::2] = 1000 + np.arange(0, n, 2)
+        out["seeds"] = seeds
+        return out
+    return batch
+
+
+def headroom_line(free: int, keep: int, worst: int, label: str, bytes_per_token: int = 0) -> str:
+    """The start-up line that sets the memory left free for a step beside the worst step
+    measured (`GenerationModelRunner._log_step_headroom`). ``free``: device bytes free after
+    the pool's last growth. ``keep``: what growth was told to leave. ``worst``: the largest
+    transient of the measured serving steps, ``label`` its step."""
+    spare = int(free) - int(worst)
+    tokens = (f"; the {keep / GIB:.2f} GiB kept are {int(keep) // int(bytes_per_token):,} "
+              f"tokens of KV") if bytes_per_token > 0 else ""
+    return (f"step headroom: {free / GIB:.2f} GiB free after the pool grew; the worst "
+            f"measured step takes {worst / GIB:.2f} GiB ({label}); "
+            f"{abs(spare) / GIB:.2f} GiB {'to spare' if spare >= 0 else 'SHORT'}{tokens}")
+
+
 def _row_batch(rows: list, decodes: int, block_size: int, max_blocks_per_seq: int,
                vocab_size: int, *, pairs: bool = False, first_req_id: int = 1) -> dict:
     """One step's dict, as the C++ BatchAssembler publishes it, from

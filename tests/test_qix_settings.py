@@ -110,3 +110,59 @@ def test_log_lines_name_sources_and_never_print_the_token():
     assert "settings: HF_TOKEN set (value not printed); passed through unchanged" in out
     assert "settings: HF_HOME = /cache/huggingface; passed through unchanged" in out
     assert not any("hf_secret_test" in line for line in out)
+
+
+def test_the_api_key_leaves_the_argv_and_is_never_printed():
+    env = {"QIX_API_KEY": "ENVSENTINEL", "QIX_ARGS": "--api-key ARGSSENTINEL --max-num-seqs 4"}
+    r = qs.resolve(["--model", "m", "--api-key=FLAGSENTINEL"], env)
+    assert r.error == "" and r.api_key == "FLAGSENTINEL" and _row(r, "api-key").source == "flag"
+    assert r.argv == ["--max-num-seqs", "4", "--model", "m"]
+    assert not any("SENTINEL" in line for line in qs.lines(r, env))
+    a = qs.resolve(["--model", "m"], env)
+    assert (a.api_key, _row(a, "api-key").source) == ("ARGSSENTINEL", "env QIX_ARGS")
+    e = qs.resolve([], {"QIX_API_KEY": "ENVSENTINEL"})
+    assert (e.api_key, _row(e, "api-key").source) == ("ENVSENTINEL", "env QIX_API_KEY")
+    assert _row(e, "api-key").value == "set (value not printed)"
+    none = qs.resolve([], {})
+    assert none.api_key == "" and _row(none, "api-key").source == "default"
+    assert "--api-key is empty" in qs.resolve(["--api-key", ""], {}).error
+    assert qs.join_hiding_api_key(["--api-key", "K", "--x", "--api-key=K"]) == \
+        "--api-key <set> --x --api-key=<set>"
+
+
+@pytest.mark.parametrize("argv", [["--api", "SENTINEL"], ["--api-ke=SENTINEL"], ["--ap", "SENTINEL"]])
+def test_a_shortened_key_flag_is_refused(argv):
+    # argparse in tnd.serve takes a unique prefix as the full flag; every stripper matches the
+    # full name only, so a prefix is refused (static_key_rules.h, kGuardedFlags).
+    r = qs.resolve(argv, {})
+    assert "is short for --api-key" in r.error and "SENTINEL" not in r.error
+    assert "is short for --api-key" in qs.resolve([], {"QIX_ARGS": "--api SENTINEL"}).error
+    assert qs.resolve(["--a", "1", "--api-keys", "x", "--auto-config"], {}).error == ""
+
+
+@pytest.mark.parametrize("tok", ["--ssl-cert", "--ssl-key=k.pem", "--ssl-c"])
+def test_a_shortened_tls_flag_is_refused(tok):
+    assert "is short for --ssl-" in qs.resolve([tok, "x"], {}).error
+
+
+def test_an_empty_key_variable_is_refused():
+    assert "QIX_API_KEY is set but empty" in qs.resolve([], {"QIX_API_KEY": ""}).error
+    assert qs.resolve(["--api-key", "K"], {"QIX_API_KEY": ""}).error == ""
+
+
+@pytest.mark.parametrize("key,ok", [("k-1_A.b~", True), ("", False), ("two words", False),
+                                    ("tab\tkey", False), ("caf\u00e9", False),
+                                    ("k" * 4096, True), ("k" * 4097, False),
+                                    ("abc%41def", False), ("abc%zz", False)])
+def test_api_key_rules_match_the_cpp_servers(key, ok):
+    assert (qs.api_key_problem(key) == "") is ok
+
+
+def test_python_entry_refuses_a_bad_key_without_printing_it():
+    root = os.path.join(os.path.dirname(__file__), "..")
+    env = dict(os.environ, QIX_API_KEY="BAD SENTINEL", PYTHONPATH=os.path.join(root, "python"))
+    env.pop("TND_AUTOCONFIG_CHILD", None)
+    p = subprocess.run([sys.executable, "-m", "tnd.serve", "--model", "m"], env=env,
+                       capture_output=True, text=True, timeout=120)
+    assert p.returncode == 2, p.stderr
+    assert "QIX_API_KEY" in p.stderr and "SENTINEL" not in p.stderr + p.stdout

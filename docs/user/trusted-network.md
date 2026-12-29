@@ -1,7 +1,8 @@
 # Trusted network: what qix listens on, and what it trusts
 
-qix has no authentication, no authorization and no transport encryption of its own. It trusts
-every process that can reach one of its sockets. This page lists those sockets, says where each
+qix's open engine has one optional check of its own, a single static API key on the HTTP port
+(`--api-key`, below), and optional TLS on that same port (`--ssl-certfile`, below). It has no
+per-user sign-in, no authorization, and no encryption on any other socket. Without a key it trusts every process that can reach one of its sockets. This page lists those sockets, says where each
 one binds by default, and lists the known exposures. Read it before you open any qix port to a
 network you do not control.
 
@@ -28,8 +29,15 @@ Terms used on this page:
   host too (see "Sockets that ignore `MASTER_ADDR`").
 - `qix-serve` starts every group of ranks on one host. A group that spans hosts is not part of the
   open engine ([not-included.md](not-included.md)).
-- Put an authenticating proxy (for example nginx or Envoy with your own auth) in front of any
-  HTTP listener that is not on loopback. qix does not check who sent a request.
+- Pass `--api-key` (or set `QIX_API_KEY`) on any HTTP listener that is not on loopback. Every
+  route but `/health` then needs `Authorization: Bearer <key>`. Without a key qix does not check
+  who sent a request.
+- The key is one shared secret, not per-user sign-in. It crosses the network in clear unless
+  `--ssl-certfile` / `--ssl-keyfile` (below, "TLS") or a proxy encrypts the connection. For per-user keys, put an authenticating proxy (nginx,
+  Envoy) in front, or load an admission identity plugin.
+- With `--kv-events-config`, each copy opens one more TCP listener, the KV events socket. It binds
+  `127.0.0.1` unless the endpoint names another address. It checks no credential, and every
+  subscriber reads the token ids of every announced block (see "KV events socket").
 
 ## HTTP: the OpenAI-compatible API
 
@@ -37,22 +45,23 @@ Terms used on this page:
 
 | Launch path | Default bind | Where the default is set |
 |---|---|---|
-| `python -m tnd.serve` | `127.0.0.1` | `python/tnd/serve.py:1673` (`--host`, default `127.0.0.1`) |
-| `qix-serve` with one rank | `127.0.0.1` | `python/tnd/serve.py:1673`: `qix-serve` runs the rank with the operator's arguments and adds no `--host` (`csrc/serve_auto/tnd_serve_main.cpp:405-412`) |
-| `qix-serve` with several ranks | node router on `--host`, default `127.0.0.1` | `csrc/serve_auto/tnd_serve_main.cpp:418` |
-| `tnd-node-router` run by hand | `127.0.0.1` | `csrc/distributed/node_router.h:326` |
+| `python -m tnd.serve` | `127.0.0.1` | `python/tnd/serve.py` (`--host`, default `127.0.0.1`) |
+| `qix-serve` with one rank | `127.0.0.1` | `python/tnd/serve.py`: `qix-serve` runs the rank with the operator's arguments and adds no `--host` (`csrc/serve_auto/tnd_serve_main.cpp`, `exec_single`) |
+| `qix-serve` with several ranks | node router on `--host`, default `127.0.0.1` | `csrc/serve_auto/tnd_serve_main.cpp` (`spec.host`) |
+| `tnd-node-router` run by hand | `127.0.0.1` | `csrc/distributed/node_router.h` (`NodeRouterConfig::host`) |
 | `python -m tnd.router` | `127.0.0.1` | `python/tnd/router.py:358` (`--host`, default `127.0.0.1`) |
 | `python -m tnd.dp_router` | `127.0.0.1` | `python/tnd/dp_router.py:600` (`--host`, default `127.0.0.1`) |
 
 When `qix-serve` runs several ranks, each rank's own HTTP port binds `127.0.0.1`
-(`csrc/serve_auto/launch.cpp:241`). The rank ports start at `--port` + 10000
-(`csrc/serve_auto/tnd_serve_main.cpp:425`). Only the node router listens on the address you chose
-(`csrc/serve_auto/launch.cpp:282`).
+(`csrc/serve_auto/launch.cpp`, `rank_commands`). The rank ports start at `--port` + 10000, or at
+`--port` - 10000 when that would pass 65535 (`csrc/serve_auto/launch.cpp`, `plan_ports`). Only the node router listens on the address you chose
+(`csrc/serve_auto/launch.cpp`, `router_command`).
 
 `qix-serve` and `tnd-node-router` print one line at start-up when they listen on loopback only
-(`csrc/serve_auto/tnd_serve_main.cpp:400-403`, `csrc/distributed/node_router_main.cpp:237-238`).
-That line says how to listen on every interface. A rank started as `python -m tnd.serve` with no
-`qix-serve` on the machine prints no such line.
+(`csrc/serve_auto/tnd_serve_main.cpp`, `csrc/distributed/node_router_main.cpp`).
+That line says how to listen on every interface. A rank or a router that listens beyond loopback
+with no API key and no identity plugin prints a line that says anyone who reaches the port can call
+every route, and how to set a key.
 
 **Packaged build only.** The systemd unit `tnd-server` reads `TND_HOST` from
 `/etc/tnd-server/tnd-server.conf`; the shipped value is `127.0.0.1`. The launch scripts
@@ -76,26 +85,28 @@ on that default needs `--host 0.0.0.0` added to reach qix from another host.
 
 ### What listening on every interface exposes
 
-Everything on the listener is open to anyone who can reach the port. There is no API key check.
+With no API key, everything on the listener is open to anyone who can reach the port. With
+`--api-key`, every route but `/health` needs the key (see "The API key" below).
 
-A rank's listener has 10 routes, declared in one table (`csrc/server/http_server.cpp:333-346`):
+A rank's listener has 10 routes, declared in one table (`csrc/server/http_server.cpp`, `kRoutes`).
+The last column says whether the route needs the key when one is set:
 
-| Route | Method | What it does | Handler at |
+| Route | Method | What it does | Needs the key |
 |---|---|---|---|
-| `/v1/chat/completions` | POST | generate | `csrc/server/http_server.cpp:1198` |
-| `/v1/completions` | POST | generate | `csrc/server/http_server.cpp:1733` |
-| `/v1/models` | GET | the served model id | `csrc/server/http_server.cpp:1192` |
-| `/health` | GET | liveness; 503 while the rank drains or sleeps | `csrc/server/http_server.cpp:1035` |
-| `/metrics` | GET | Prometheus text; see [metrics.md](metrics.md) | `csrc/server/http_server.cpp:1182` |
-| `/tnd/window_stats` | GET | token counters since start (request count, input, cached and output tokens, a prompt-length histogram) | `csrc/server/http_server.cpp:1126` |
-| `/tnd/reset_prefix_cache` | POST | drops every cached prefix that no request holds | `csrc/server/http_server.cpp:1149` |
-| `/sleep` | POST | stops serving and frees the rank's GPU memory | `csrc/server/http_server.cpp:1081` |
-| `/wake_up` | POST | restores the memory and serves again | `csrc/server/http_server.cpp:1094` |
-| `/is_sleeping` | GET | the rank's sleep state | `csrc/server/http_server.cpp:1108` |
+| `/v1/chat/completions` | POST | generate | yes |
+| `/v1/completions` | POST | generate | yes |
+| `/v1/models` | GET | the served model id | yes |
+| `/health` | GET | liveness; 503 while the rank drains or sleeps | no |
+| `/metrics` | GET | Prometheus text; see [metrics.md](metrics.md) | yes |
+| `/tnd/window_stats` | GET | token counters since start (request count, input, cached and output tokens, a prompt-length histogram) | yes |
+| `/tnd/reset_prefix_cache` | POST | drops every cached prefix that no request holds | yes |
+| `/sleep` | POST | stops serving and frees the rank's GPU memory | yes, then the loopback rule |
+| `/wake_up` | POST | restores the memory and serves again | yes, then the loopback rule |
+| `/is_sleeping` | GET | the rank's sleep state | yes, then the loopback rule |
 
-The two `/tnd/*` admin routes and `/metrics` share the listener with the API. None of them checks
-who called. Anyone who can reach the port can empty the prefix cache, which makes the following
-requests recompute their prompts.
+The two `/tnd/*` admin routes and `/metrics` share the listener with the API. With no key, none of
+them checks who called, and anyone who can reach the port can empty the prefix cache, which makes
+the following requests recompute their prompts.
 
 The three sleep routes check one thing: the address of the peer's socket. They answer a peer on
 `127.0.0.0/8`, `::1` or `::ffff:127.x.y.z` and refuse any other peer with `403`
@@ -121,7 +132,106 @@ the rank ports, which bind `127.0.0.1`.
 
 When an admission identity plugin is loaded ([plugins.md](plugins.md)), it sees every request on
 all 10 rank routes before the handler runs, and may refuse it. On the sleep routes its check runs
-first and the loopback rule runs after it. With no such plugin, nothing checks the caller.
+first and the loopback rule runs after it. A loaded identity plugin replaces the API key: the
+plugin decides, and the key is not checked. With neither a plugin nor a key, nothing checks the
+caller.
+
+### The API key
+
+One static key, the same `--api-key` flag vLLM and SGLang take. Set it with the flag or with the
+environment variable `QIX_API_KEY`:
+
+```bash
+export QIX_API_KEY="$(openssl rand -base64 32)"
+qix-serve --model <MODEL> --host 0.0.0.0 --port 8000
+curl -H "Authorization: Bearer $QIX_API_KEY" http://<host>:8000/v1/models
+```
+
+- **What it covers.** Every route of the rank and of the node router except `/health`. A request
+  without `Authorization: Bearer <key>`, with another scheme (`Basic`), or with a wrong key gets
+  `401`, a `WWW-Authenticate: Bearer` header and an OpenAI-shaped error body of type
+  `authentication_error`. The handler does not run: a refused inference request takes no queue
+  place and reaches no copy. Each refusal posts the `TND_EV_SEC_ADMIT_REJECT` event with the path,
+  as a plugin's refusal does.
+- **A refused client cannot make the server hold a large body.** A POST without the key whose body
+  is over 64 KiB, or is sent chunked, is answered `401` before the body is read, and the
+  connection is closed. A smaller body is read and then refused.
+- **`/health` stays open,** so a load balancer and the node router's own probe need no credential.
+- **`/metrics` needs the key.** A Prometheus scrape needs `authorization: credentials: <key>` (type
+  `Bearer`) in its scrape config. vLLM leaves `/metrics` open; qix does not.
+- **What a key can be.** 1 to 4096 bytes of printable ASCII with no space and no `%`. An empty key
+  (an empty flag, or `QIX_API_KEY` set to the empty string), or one with a space, a tab, a newline,
+  another control byte or a `%`, stops the start with a message that does not quote the key. The
+  HTTP server percent-decodes every header value before the check reads it, so a key with `%`
+  could never match what a client sends. `openssl rand -base64 32` and `openssl rand -hex 32` never
+  produce a `%`.
+- **Write the flag in full.** `qix-serve` and `tnd.serve` refuse a shortened `--api-key` such as
+  `--api`, because only the full name is taken off the children's command lines.
+- **Where the key travels.** `qix-serve` takes `--api-key` off every command line it starts and
+  hands the key to the ranks and the router in `QIX_API_KEY`, so it is not in their `ps` lines. The
+  router passes the client's `Authorization` on to the copies, which hold the same key. No start-up
+  line, settings line or request log line prints the key; the settings table says
+  `api-key = set (value not printed)`. A flag on `qix-serve`'s own command line is visible in `ps`
+  and may land in shell history: the environment variable is the safer way.
+- **What it is not.** One shared secret, not per-user sign-in: everyone who holds it has every
+  right. There is one key, no rotation without a restart and no audit of who used it. Those, and
+  keys per team, are paid identity plugins.
+- **It is sent in clear** over plain HTTP. Anyone who can read the traffic reads the key. Turn on
+  TLS (next section), or put a TLS proxy in front, on a network you do not control.
+- **With an identity plugin loaded** the plugin decides and the key is not checked. Both the rank
+  and the router print one start-up line that says so.
+- `python -m tnd.router` and `python -m tnd.dp_router`, the Python developer routers, do not check
+  the key. `tnd.dp_router` passes the client's `Authorization` on to a rank for the two inference
+  routes, so a rank that holds a key admits a client that sends it. Its own `GET /v1/models` asks
+  each rank with no `Authorization` (`python/tnd/dp_router.py`, `_models`), so behind ranks that
+  hold a key it answers `503` ("no live ranks to serve /v1/models"). Use `tnd-node-router` in
+  front of ranks that hold a key.
+
+### TLS
+
+`--ssl-certfile CERT --ssl-keyfile KEY` (vLLM's names) make the public HTTP listener speak https
+only. `CERT` is a PEM certificate chain and `KEY` its unencrypted PEM private key.
+
+```bash
+export QIX_API_KEY="$(openssl rand -base64 32)"
+qix-serve --model <MODEL> --host 0.0.0.0 --ssl-certfile /etc/qix/cert.pem --ssl-keyfile /etc/qix/key.pem
+curl --cacert /etc/qix/cert.pem -H "Authorization: Bearer $QIX_API_KEY" https://<host>:8000/v1/models
+```
+
+- **What is encrypted:** the public listener only. That is the node router when `qix-serve` starts
+  one, or the rank itself when it is the only public listener (one rank, or the one tensor-parallel
+  group's rank 0). `qix-serve` gives the two flags to that process and to no other.
+- **What is not:** the ranks behind the router listen on 127.0.0.1 in plain HTTP, and the router
+  calls them that way. The rank-to-rank sockets (below) carry no TLS.
+- **A pair that does not load stops the start**, with OpenSSL's reason (a missing file, a key that
+  does not match the certificate, an encrypted key). `tnd.serve` checks the pair before it loads the
+  model, so a mistyped path is refused in seconds. A key protected by a passphrase is refused at
+  once; qix never asks for a passphrase. qix never falls back to plain HTTP. A plain
+  `http://` client on the TLS port gets no answer.
+- **Not supported:** client certificates (paid), an encrypted key, reloading the certificate
+  without a restart.
+- **The build needs OpenSSL 3 or later** (CMake option `TND_HTTP_TLS`, ON when OpenSSL is found). A
+  build without it refuses `--ssl-certfile` with exit code 2 before the model loads. The DEB, the
+  private engine wheel and the public `iturai-qix` wheel are configured with
+  `TND_REQUIRE_HTTP_TLS=ON`, so they cannot ship without TLS; each wheel job also fails a wheel that
+  holds no `libssl`. The DEB depends on `libssl3`; the wheel carries its own `libssl.so.3`.
+- **Write the flags in full.** `qix-serve` and `tnd.serve` refuse a shortened `--ssl-cert` or
+  `--ssl-key`, because `qix-serve` gives these flags to the public listener by their full names.
+- **A client that never finishes the handshake** holds a worker for the keep-alive time at most
+  (60 s on a rank, 5 s on the router), not for the read timeout, and a stopping server does not
+  wait for it.
+- **A gone client is noticed under TLS on Linux.** A streaming request whose client closed is let
+  go at the next 200 ms client check (`POLLRDHUP`). macOS has no `POLLRDHUP`: there a stream whose
+  TLS client closed runs until its next write fails.
+- In-tree clients that call the port (`tnd doctor`, the qix smoke client, readiness waits) speak
+  plain HTTP on 127.0.0.1; point them at a plain loopback port or use `curl --cacert` by hand.
+- **Health checks.** The container image's `HEALTHCHECK` (`deploy/docker/healthcheck.sh`) asks
+  `/health` over plain HTTP and, when that gets no HTTP answer, again over https without checking
+  the certificate, so it works with TLS on. The Helm chart (`deploy/helm/qix`) and
+  `deploy/k8s/qix.yaml` do not: their startup and readiness probes and `helm test` ask `/health`
+  over plain HTTP, and neither mounts a certificate. With `--ssl-certfile` in the chart's `args`,
+  set `scheme: HTTPS` on both probes' `httpGet` and change the `helm test` URL yourself, or end TLS
+  at an ingress in front of a plain-HTTP pod.
 
 ### Node router and the identity plugin
 
@@ -151,6 +261,33 @@ calls. An identity provider in the ranks must therefore admit `TND_ROUTE_HEALTH`
 peer address, which is loopback when `qix-serve` started the copies. A provider that refuses it
 makes every copy read DOWN, and the router answers 503 until the probe passes.
 
+## KV events socket
+
+A KV-aware router (llm-d, Dynamo) learns which prompt prefixes a copy caches from KV events
+([openai-server.md](openai-server.md), "KV events for routers"). The listener exists only when
+`--kv-events-config` turns events on. It speaks the ZeroMQ PUB protocol over TCP; a router
+connects to it and subscribes.
+
+| Listener | Default bind | Port | What it carries | Source |
+|---|---|---|---|---|
+| KV events publisher, one per copy | `127.0.0.1`; `tcp://*:<port>` binds every interface | `5557` for copy 0; copy N binds the port + N | the hash and the token ids of every announced block, a removal per evicted hash, the session id a request named | defaults at `csrc/server/kv_events.h:66-67`, bind in `KvEventPublisher::KvEventPublisher` (`csrc/server/kv_events.cpp`), per-copy port in `offset_kv_events_endpoint` |
+
+- **No authentication and no encryption.** Any peer that reaches the port can subscribe. The
+  ZeroMQ mechanism is NULL: no CURVE, no PLAIN.
+- **No HTTP check covers it.** It is a separate TCP listener. An API key, an authenticating proxy
+  in front of the HTTP port, or an admission identity plugin does not see a subscriber.
+- **It carries token ids.** A subscriber can rebuild the prompt prefix of every announced block.
+  Two rules limit what is announced:
+  - A request with a cache key (a tenant key or a `cache_salt`) is never announced
+    (`csrc/core/scheduler_core.cpp`, the `kv_events_on()` test in the block announcement).
+  - The server refuses to start with events on and an admission identity provider loaded
+    (`csrc/server/http_server.cpp`, the `kv_events_on()` test at start).
+- **Bounded per peer.** At most `max_connections` (16) open connections. A connection that sends no
+  ZMTP handshake within 5 s is closed. A connection with more than 16 subscriptions is closed. A
+  subscriber that does not read holds at most `hwm` messages and `max_queue_bytes` bytes.
+
+Keep the default loopback bind, or put the socket on a network that only the router can reach.
+
 ## Rank-to-rank sockets
 
 A group of ranks (tensor parallel or expert parallel) talks over TCP. Rank 0 opens the listeners;
@@ -171,7 +308,8 @@ These sockets carry no authentication and no encryption.
 `qix-serve` gives each expert-parallel group, or each copy, its own `MASTER_PORT`. The families
 are 10 ports apart (`csrc/serve_auto/launch.cpp:236-246`): the first is the base port, the second
 is base + 10, and so on. The base is `TND_SERVE_MASTER_PORT`, else `MASTER_PORT`, else 29500
-(`csrc/serve_auto/tnd_serve_main.cpp:427-428`). With the default base, the first family's ports
+(`csrc/serve_auto/launch.cpp`, `plan_ports`; another base is chosen when 29500 would share a port
+with `--port` or a rank port, and `qix-serve` prints it). With the default base, the first family's ports
 are 29501 to 29504 and the second family's are 29511 to 29514. An expert-parallel group listens on
 +1, +2 and the torch-owned +3 (below). A tensor-parallel group listens on +3 and +4.
 
@@ -282,6 +420,9 @@ matters when an untrusted party can reach the socket or send requests.
    peer address and no proxy header (above). Any local process, and any same-host proxy that
    forwards the route without `Forwarded`, `X-Forwarded-For` or `X-Real-IP`, can stop a rank from
    serving until `POST /wake_up`.
+5. **A KV events subscriber reads announced prompt tokens.** With `--kv-events-config` on, any
+   peer that reaches the KV events port reads the token ids of every block the copy announces,
+   with no credential (see "KV events socket").
 
 ## Offline: no outbound call
 
@@ -387,14 +528,46 @@ What the switch does not cover:
 
 A pickle file can run code when it is loaded. `pytorch_model*.bin`, `*.pt`, `*.pth`, `*.ckpt` and
 `*.pkl` are pickle files. The engine reads safetensors, JSON and text by default and refuses a
-pickle weight file, naming the file and the flag (`python/tnd/load_policy.py`):
+pickle weight file, naming the file and the flag (`python/tnd/load_policy.py`). `qix-serve` and
+`python -m tnd.serve` print the refusal as one line with no Python traceback, and exit with a
+non-zero status:
 
 ```text
-UnsafeFormatRefused: /models/old/pytorch_model.bin: this is a pickle file, a format that can run
-code when it is loaded, so it was not read. qix reads safetensors by default. Convert the
-checkpoint to safetensors, or, if you trust the file, pass --allow-pickle-weights (or set
+error: /models/old/pytorch_model.bin: this is a pickle file, a format that can run code when it
+is loaded, so it was not read. qix reads safetensors by default. Convert the checkpoint to
+safetensors, or, if you trust the file, pass --allow-pickle-weights (or set
 TND_ALLOW_PICKLE_WEIGHTS=1) to read it.
 ```
+
+`python -m tnd.serve` exits with status 1. Under `qix-serve` the line carries the rank's name in
+front (`[rank0] error: ...`) and is followed by `qix-serve`'s own line saying that the rank exited
+with status 1. `qix-serve` itself then exits with its own status for a process that died, 9, not
+1. A library caller (`tnd.LLM`, `tnd.Embedder`) gets the same text as an `UnsafeFormatRefused`
+exception.
+
+With the flag, a model folder whose weights are `pytorch_model.bin`, or
+`pytorch_model-0000x-of-0000y.bin` shards with their `pytorch_model.bin.index.json`, loads the same
+way a safetensors folder does:
+
+- Each file is read as tensors only (`torch.load(..., weights_only=True)`), which cannot run
+  code. A checkpoint that transformers saved holds only tensors, so it loads.
+- The flag allows the file format. It does not allow code from the file. A file that cannot be
+  read as tensors only is refused in one line that names it, and is not loaded. Such a file is
+  damaged, is in torch's old file format from before version 1.6, or needs to run code to load.
+  No flag reads such a file today.
+- `pytorch_model.bin` is taken when it is there. Otherwise the index names the files, and it may
+  name only `pytorch_model*.bin` files in the same folder.
+- A name saved without the `model.` prefix (a checkpoint saved from the base model) gets the
+  prefix. If any parameter of the model still gets no tensor, the load stops and names it. It does
+  not serve zeros in its place. A parameter that the model keeps at zero on purpose, such as
+  the attention bias of a Mistral model, is not counted.
+- A quantized checkpoint (compressed-tensors pack-quantized, or block FP8) is read from
+  safetensors only. As `pytorch_model*.bin` it is refused by name.
+- The files are read one at a time, and each is released before the next. On a GPU the tensors
+  are mapped from the file instead of copied to host memory first.
+- The `accelerate` package is not needed.
+- Other pickle names (`*.pt`, `*.pth`, `*.ckpt`, `*.pkl`) are not read as model weights, with or
+  without the flag.
 
 | Format | Default | To allow |
 |---|---|---|
@@ -419,7 +592,8 @@ of such a format.
   in use (29501 to 29504 for the first group at the default base, 29511 to 29514 for the second),
   any port you set with an override, and the ephemeral ports gloo and NCCL use.
 - Keep the HTTP listener on `127.0.0.1` and put an authenticating proxy in front of it. If the
-  proxy runs on another host, listen on a private address, not `0.0.0.0`.
+  proxy runs on another host, listen on a private address, not `0.0.0.0`. If clients reach qix
+  directly, set `QIX_API_KEY`, and encrypt the connection.
 - Do not forward `/tnd/*`, `/metrics`, `/sleep`, `/wake_up` or `/is_sleeping` through a proxy that
   outside clients reach. A proxy on the same host is a loopback peer. The sleep routes refuse it
   only when it adds `Forwarded`, `X-Forwarded-For` or `X-Real-IP`, so do not rely on that check.
@@ -432,5 +606,5 @@ of such a format.
 - Do not pass `--allow-pickle-weights` or `--trust-remote-code` for a model whose files you did
   not make or check yourself.
 
-qix carries no auth mechanism of its own by design: the open engine has hooks, and the proxy or a
-plugin holds the policy.
+Apart from the one static API key, the open engine carries no auth mechanism of its own: it has
+hooks, and the proxy or a plugin holds the policy.

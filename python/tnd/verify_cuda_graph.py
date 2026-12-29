@@ -222,7 +222,7 @@ class VerifyCUDAGraphRunner:
         orig = getattr(self.kv_cache, "_flashinfer_prefill_runner", None)
         self.kv_cache._flashinfer_prefill_runner = runner
         try:
-            from tnd.graph_pool import warmup_stream
+            from tnd.graph_pool import capture as graph_capture, warmup_stream
             stream = warmup_stream()
             stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(stream):
@@ -232,7 +232,9 @@ class VerifyCUDAGraphRunner:
             torch.cuda.synchronize()
 
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, pool=self._pool):
+            # `graph_capture` ends the pool's allocator recording when the capture
+            # fails, so the shared pool stays usable for the next family.
+            with graph_capture(graph, pool=self._pool):
                 self._forward_argmax(B, buf)
 
             self._graphs[key] = graph

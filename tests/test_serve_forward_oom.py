@@ -124,6 +124,41 @@ def test_sync_oom_becomes_forward_out_of_memory_and_the_next_call_works():
     assert list(out["req_ids"]) == [1, 2]
 
 
+def test_an_oom_in_the_sampler_is_marked_for_the_row_cap(monkeypatch):
+    # the sampler's buffers grow with rows x vocabulary, so the serve loop must cut
+    # the step's rows, not its prompt rows. tnd.serve tells it by the traceback: a
+    # tnd/sampler.py frame. The C++ bridge reads the `in_sampling` attribute.
+    from tnd.sampler import Sampler, SamplingParams
+
+    def no_memory(*_a, **_k):
+        raise torch.OutOfMemoryError(OOM_MSG)
+
+    class SamplerOomRunner(OomOnceRunner):
+        def forward(self, batch, sp, oti):
+            if self.calls in self.fail:
+                self.calls += 1
+                monkeypatch.setattr(Sampler, "_draw", staticmethod(no_memory))
+                try:
+                    Sampler.sample(torch.zeros(2, 8), SamplingParams(temperature=0.6))
+                finally:
+                    monkeypatch.undo()
+                    monkeypatch.setattr(serve_mod, "make_sampling_params", _sp)
+            return super().forward(batch, sp, oti)
+
+    cb = make_forward_cb(SamplerOomRunner(fail=(0,)), eos_token_ids=2)
+    with pytest.raises(ForwardOutOfMemory) as ei:
+        cb(_batch(), {}, None)
+    assert ei.value.in_sampling is True
+    assert "the sampler's allocation failed" in str(ei.value)
+    assert list(cb(_batch(), {}, None)["req_ids"]) == [1, 2]
+    # A forward that runs out anywhere else is not marked: its prompt rows are cut, as before.
+    cb = make_forward_cb(OomOnceRunner(fail=(0,)), eos_token_ids=2)
+    with pytest.raises(ForwardOutOfMemory) as ei:
+        cb(_batch(), {}, None)
+    assert ei.value.in_sampling is False
+    assert ForwardOutOfMemory("x").in_sampling is False
+
+
 def test_forward_oom_bytes_reads_the_allocator_message():
     assert forward_oom_bytes(torch.OutOfMemoryError(OOM_MSG)) == (512 * MIB, 322 * MIB)
     assert forward_oom_bytes(RuntimeError("no numbers here")) == (None, None)
@@ -278,15 +313,24 @@ def test_injector_raises_from_inside_the_model_at_the_nth_prompt_forward(monkeyp
 # End to end through the C++ server.
 # ---------------------------------------------------------------------------
 def _tokenizer_dir():
+    # TND_TEST_TOKENIZER_DIR: a directory with tokenizer.json, for a machine whose hub cache
+    # holds no complete snapshot of the models below.
+    d = os.environ.get("TND_TEST_TOKENIZER_DIR")
+    if d and os.path.isfile(os.path.join(d, "tokenizer.json")):
+        return d
     try:
         from huggingface_hub import snapshot_download
     except ImportError:
         return None
-    for repo in ("Qwen/Qwen2.5-1.5B-Instruct", "TinyLlama/TinyLlama-1.1B-Chat-v1.0"):
+    for repo in ("Qwen/Qwen2.5-1.5B-Instruct", "TinyLlama/TinyLlama-1.1B-Chat-v1.0",
+                 "Qwen/Qwen2.5-0.5B-Instruct", "Qwen/Qwen3-0.6B"):
         try:
-            return snapshot_download(repo, local_files_only=True)
+            d = snapshot_download(repo, local_files_only=True)
         except Exception:  # noqa: BLE001
             continue
+        # A snapshot can be cached without its tokenizer (config.json only).
+        if os.path.isfile(os.path.join(d, "tokenizer.json")):
+            return d
     return None
 
 
@@ -367,6 +411,90 @@ def _metric(base, name):
             if line.startswith(name + " "):
                 return float(line.split()[1])
     return None
+
+
+class SamplerRowsRunner:
+    """Sync stub runner whose sampling is the real `Sampler.sample` with the filtered draw
+    Qwen3's generation_config asks for. The test makes a draw of more than ``fit_rows`` rows
+    raise torch.OutOfMemoryError from inside tnd/sampler.py, as the A100-40 did at 70 rows
+    ."""
+
+    def __init__(self, chunk_rows: int = 0):
+        from tnd.sampler import Sampler
+        self.most_rows = 0
+        self.steps = 0
+        # The runner's own sampler, with the chunk its start-up would have measured.
+        self.sampler = Sampler(chunk_rows=chunk_rows)
+
+    def forward(self, batch, sp, oti):
+        from tnd.sampler import SamplingParams
+        n = int(batch["num_reqs"])
+        self.sampler.sample(torch.zeros(n, 64),
+                            SamplingParams(temperature=0.6, top_k=20, top_p=0.95))
+        self.most_rows = max(self.most_rows, n)
+        self.steps += 1
+        return {"req_ids": np.asarray(batch["req_ids"][:n], dtype=np.uint64),
+                "tokens": np.full(n, 9707, dtype=np.int32), "finished": np.zeros(n, bool)}
+
+
+def _burst(base, count, max_tokens=6):
+    out = [None] * count
+
+    def one(i):
+        out[i] = _post(base + "/v1/chat/completions",
+                       {"model": "m", "messages": [{"role": "user", "content": f"say hello {i}"}],
+                        "max_tokens": max_tokens}, timeout=120.0)[0]
+
+    threads = [threading.Thread(target=one, args=(i,)) for i in range(count)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    return out
+
+
+@pytest.mark.skipif(not os.path.isdir(BUILD), reason="no build dir")
+@pytest.mark.parametrize("chunk_rows", [0, 3])
+def test_a_burst_whose_sampler_runs_out_gets_no_503(monkeypatch, chunk_rows):
+    """48 requests at once on a server of 8 rows whose sampler holds 3 rows at once.
+
+    ``chunk_rows=0``: nothing was measured at start, so the first step of more than 3 rows runs
+    out in the sampler. The serve loop is told so (`in_sampling`, through the C++ bridge), caps
+    the rows of a step and puts the rows back; no request fails. Before it cut prompt
+    rows, the decode rows came back, and the second failure answered 503.
+    ``chunk_rows=3``: start-up set the chunk, the sampler never holds more than 3 rows, and no
+    step runs out at all."""
+    pytest.importorskip("_tnd_server")
+    from tnd.sampler import Sampler
+    fit_rows = 3
+    real = Sampler._draw
+
+    def draw(logits, *a, **k):
+        if logits.size(0) > fit_rows:
+            raise torch.OutOfMemoryError(OOM_MSG)
+        return real(logits, *a, **k)
+
+    monkeypatch.setattr(Sampler, "_draw", staticmethod(draw))
+    runner = SamplerRowsRunner(chunk_rows)
+    srv, t, base = _serve(runner)
+    try:
+        statuses = _burst(base, 48)
+        assert statuses.count(200) == 48, statuses
+        assert _metric(base, "tnd_forward_oom_failed_rows_total") == 0
+        if chunk_rows:
+            assert _metric(base, "tnd_forward_oom_total") == 0
+            assert _metric(base, "tnd_forward_oom_row_cap") == 0
+            assert runner.most_rows > fit_rows, "the burst must form steps the old draw could not hold"
+        else:
+            assert _metric(base, "tnd_forward_oom_total") >= 1
+            assert _metric(base, "tnd_forward_oom_requeued_rows_total") >= 2
+            assert runner.most_rows <= fit_rows
+            assert 0 < _metric(base, "tnd_forward_oom_row_cap") <= fit_rows
+            # A sampler failure teaches no prompt-row cap.
+            assert srv.prefill_depth_caps() == []
+    finally:
+        srv.stop()
+        t.join(timeout=5)
 
 
 @pytest.mark.skipif(not os.path.isdir(BUILD), reason="no build dir")

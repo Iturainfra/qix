@@ -31,6 +31,7 @@
 #include "csrc/distributed/node_router.h"
 #include "csrc/distributed/node_router_fds.h"
 #include "csrc/plugin_host/plugin_host.h"
+#include "csrc/server/static_key_rules.h"
 #include "csrc/serve_auto/stop_deadlines.h"
 
 namespace {
@@ -74,7 +75,12 @@ void usage() {
                "[--shed-floor N] [--health-interval S] [--io-timeout S] "
                "[--http-threads N] [--route-key prefix|session|load|pending] "
                "[--session-choices N] [--session-ttl S] [--session-cap N] "
-               "[--group-size N] [--ready-deadline S]\n");
+               "[--group-size N] [--ready-deadline S] [--api-key K] "
+               "[--ssl-certfile CERT --ssl-keyfile KEY]\n"
+               "  --api-key K: every route but /health needs Authorization: Bearer K; "
+               "QIX_API_KEY is read when the flag is absent and keeps K out of ps\n"
+               "  --ssl-certfile, --ssl-keyfile: TLS (https) on this listener; PEM certificate chain and "
+               "unencrypted PEM key\n");
 }
 
 std::vector<std::string> split_commas(const std::string &s) {
@@ -124,6 +130,9 @@ int main(int argc, char **argv) {
     try {
       if (a == "--upstreams") cfg.upstreams = split_commas(value("--upstreams"));
       else if (a == "--host") cfg.host = value("--host");
+      else if (a == "--api-key") cfg.api_key = value("--api-key");
+      else if (a == "--ssl-certfile") cfg.ssl_certfile = value("--ssl-certfile");
+      else if (a == "--ssl-keyfile") cfg.ssl_keyfile = value("--ssl-keyfile");
       else if (a == "--port") cfg.port = std::stoi(value("--port"));
       else if (a == "--watermark") cfg.watermark = std::stod(value("--watermark"));
       else if (a == "--shed-floor") cfg.shed_floor = std::stoi(value("--shed-floor"));
@@ -157,6 +166,16 @@ int main(int argc, char **argv) {
     usage();
     return 2;
   }
+  // The open static API key (static_key.h): the flag wins, else QIX_API_KEY,
+  // which is how tnd-serve hands it over (never on the command line).
+  if (cfg.api_key.empty())
+    if (const char *env = std::getenv(tnd::server::kApiKeyEnv); env != nullptr) {
+      if (*env == '\0') {
+        std::fprintf(stderr, "tnd-node-router: %s\n", tnd::server::kApiKeyEnvEmpty);
+        return 2;
+      }
+      cfg.api_key = env;
+    }
   if (const char *env = std::getenv("TND_NODE_ROUTER_COPY_PIDS"); env && *env) {
     std::vector<int> pids;
     try {
@@ -238,6 +257,16 @@ int main(int argc, char **argv) {
     }
     if (cfg.host == "localhost" || cfg.host == "::1" || cfg.host.rfind("127.", 0) == 0)
       log_node("listening on loopback only; pass --host 0.0.0.0 to listen on every interface");
+    else if (cfg.api_key.empty() && !router.identity_loaded())
+      log_node("listening beyond loopback with no API key: anyone who reaches the port can call "
+               "every route; pass --api-key or set QIX_API_KEY (docs/user/trusted-network.md)");
+    if (router.tls_enabled())
+      log_node("TLS on: this listener speaks https only; the copies are called over plain HTTP "
+               "on loopback");
+    if (const std::string line =
+            tnd::server::static_key_start_line(!cfg.api_key.empty(), router.identity_loaded());
+        !line.empty())
+      log_node(line.c_str());
     std::signal(SIGTERM, on_signal);
     std::signal(SIGINT, on_signal);
     std::atomic<bool> served{false};

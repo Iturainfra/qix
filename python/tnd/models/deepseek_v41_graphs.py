@@ -33,7 +33,14 @@ No lazy capture under EP. The model runner's own decode graphs (contexts up to
 `_decode_at` at that bucket.
 
 Env: ``TND_V41_DECODE_GRAPHS=0`` turns the family off (default on);
-``TND_V41_GRAPH_CTX`` the context buckets (default ``4096,8192,16384,32768``).
+``TND_V41_GRAPH_CTX`` the context buckets (default ``4096,8192,16384,32768``). Three
+choices are auto-config decisions in ``tnd.config``, each read once at load and logged
+with its reason: the ladder mode (`v41_graph_ctx_decision`: ``TND_V41_GRAPH_CTX=auto``
+is the A/B override for power-of-2 buckets past 32k, bounded by the KV pool), the share
+of the KV pool the auto ladder's graph pool may take (`v41_graph_budget_frac_decision`,
+``TND_V41_GRAPH_BUDGET_FRAC``) and the GraphPlanner registration
+(`v41_graph_planner_decision`, ``TND_V41_GRAPH_PLANNER``). With none of them set, the
+engine keeps develop's fixed ladder and no planner: the auto paths are UNMEASURED on a GPU.
 
 `can_replay`, `_warm`, `_record` and `_replay` are the CUDA steps; the CPU tests
 replace them with eager runs over the same static buffers
@@ -49,15 +56,24 @@ import time
 import torch
 
 from tnd._ep_ledger import LEDGER as _LEDGER
+from tnd.models.deepseek_v41_budget import (DECODE_GRAPH_BYTES_PER_ROW_TOKEN,
+                                            decode_graph_pool_bytes)
 
-__all__ = ["V41ChunkGraphs", "V41DecodeGraphs", "bucket_for", "chunk_dec_buckets",
-           "chunk_graphs_on", "chunk_row_buckets", "ctx_bucket_for", "ctx_buckets", "graphs_on"]
+__all__ = ["AUTO_MIN_CTX", "CTX_ENV", "DEFAULT_CTX",
+           "V41ChunkGraphs", "V41DecodeGraphs", "_V41ChunkFamily", "_V41DecodeFamily",
+           "auto_ctx_buckets", "bucket_for", "chunk_dec_buckets", "chunk_graphs_on",
+           "chunk_row_buckets", "ctx_bucket_for", "ctx_buckets", "ctx_buckets_is_auto",
+           "ctx_floor", "ctx_ladder_mode", "estimate_decode_graph_bytes", "graph_budget_frac",
+           "graph_planner_on", "graphs_on", "planned_ctx_buckets", "set_planned_ctx_buckets"]
 
 logger = logging.getLogger(__name__)
 
 ENV = "TND_V41_DECODE_GRAPHS"
 CTX_ENV = "TND_V41_GRAPH_CTX"
 DEFAULT_CTX = "4096,8192,16384,32768"
+# The auto ladder starts at the fixed ladder's smallest bucket, so `graph_ctx_limit` (the
+# width of the model runner's own decode graph) is the same in both modes.
+AUTO_MIN_CTX = int(DEFAULT_CTX.split(",")[0])
 CHUNK_ENV = "TND_V41_CHUNK_GRAPHS"
 CHUNK_ROWS_ENV = "TND_V41_CHUNK_GRAPH_ROWS"
 DEFAULT_CHUNK_ROWS = "512,1024,2048"
@@ -73,11 +89,130 @@ def graphs_on() -> bool:
     return v == "1"
 
 
+def ctx_ladder_mode() -> tuple[str, str]:
+    """``("fixed" | "auto", reason)``: `tnd.config.v41_graph_ctx_decision`."""
+    from tnd.config import v41_graph_ctx_decision
+    return v41_graph_ctx_decision()
+
+
+def ctx_buckets_is_auto() -> bool:
+    """True when the context ladder is the auto one (``TND_V41_GRAPH_CTX=auto``)."""
+    return ctx_ladder_mode()[0] == "auto"
+
+
+def graph_planner_on() -> bool:
+    """Whether the banks register with the C++ GraphPlanner
+    (`tnd.config.v41_graph_planner_decision`). Called at load only: the decode step reads
+    ``V41DecodeGraphs.families``, which only a registration fills."""
+    from tnd.config import v41_graph_planner_decision
+    return v41_graph_planner_decision()[0]
+
+
+def graph_budget_frac() -> float:
+    """The share of the KV pool bytes the auto ladder's decode-graph pool may take
+    (`tnd.config.v41_graph_budget_frac_decision`)."""
+    from tnd.config import v41_graph_budget_frac_decision
+    return v41_graph_budget_frac_decision()[0]
+
+
+# The auto ladder a start-up budget held room for, before the load. `ctx_buckets` hands
+# it to the reserve and `V41ServeModel._decode_ctx_ladder` captures it, so both price one
+# ladder. Empty when nothing recorded one: the LLM API, tests, and `serve._v41_check_fit`
+# today, which does not derive an auto ladder yet (lane blocker, PR #1416 audit).
+_PLANNED: dict = {}
+
+
+def set_planned_ctx_buckets(buckets, reason: str) -> None:
+    """Record the auto ladder a start-up budget reserved."""
+    out = tuple(sorted({int(b) for b in buckets}))
+    if not out or min(out) <= 0 or any(b % 2 for b in out):
+        raise ValueError(f"planned context buckets {buckets!r}: expected positive even numbers")
+    _PLANNED.clear()
+    _PLANNED.update(buckets=out, reason=str(reason))
+
+
+def planned_ctx_buckets() -> tuple[tuple[int, ...], str] | None:
+    """``(buckets, reason)`` recorded by `set_planned_ctx_buckets`, or None."""
+    if not _PLANNED:
+        return None
+    return _PLANNED["buckets"], _PLANNED["reason"]
+
+
+def estimate_decode_graph_bytes(max_batch: int, buckets) -> int:
+    """Estimated VRAM pool bytes for a decode-graph bank covering ``max_batch`` rows and
+    the largest bucket in ``buckets`` (using ``DECODE_GRAPH_BYTES_PER_ROW_TOKEN``)."""
+    seq = tuple(int(b) for b in buckets)
+    if not seq or int(max_batch) <= 0:
+        return 0
+    return decode_graph_pool_bytes(int(max_batch), max(seq))
+
+
+def auto_ctx_buckets(max_model_len: int, max_batch: int, budget_bytes: int | None = None, *,
+                     min_ctx: int = AUTO_MIN_CTX, base_step: int = 2,
+                     kv_pool_tokens: int | None = None) -> tuple[int, ...]:
+    """Derive ascending even power-of-2 context buckets (e.g. 4k, 8k, 16k, 32k, 64k, ...)
+    up to ``min(max_model_len, kv_pool_tokens)`` while keeping the decode-graph pool
+    estimate (``DECODE_GRAPH_BYTES_PER_ROW_TOKEN * max_batch * bucket``, since one pool
+    is sized by its largest graph) within ``budget_bytes``.
+
+    Every returned bucket is positive, even (divisible by V4.1's compression ratio 2),
+    and strictly ascending. When ``max_model_len`` (or ``kv_pool_tokens``) is smaller
+    than ``min_ctx``, the cap rounded down to an even number is returned so tiny test
+    configs remain valid. When ``budget_bytes`` is tighter than even ``min_ctx``, the
+    single floor bucket ``min_ctx`` is retained so ``graph_ctx_limit`` stays defined."""
+    cap = int(max_model_len)
+    if cap <= 0:
+        raise ValueError(f"max_model_len must be positive, got {max_model_len!r}")
+    batch = int(max_batch)
+    if batch <= 0:
+        raise ValueError(f"max_batch must be positive, got {max_batch!r}")
+    lo = int(min_ctx)
+    if lo <= 0 or lo % 2:
+        raise ValueError(f"min_ctx must be a positive even integer, got {min_ctx!r}")
+    step = int(base_step)
+    if step < 2:
+        raise ValueError(f"base_step must be >= 2, got {base_step!r}")
+    if budget_bytes is not None and int(budget_bytes) < 0:
+        raise ValueError(f"budget_bytes must be non-negative, got {budget_bytes!r}")
+    if kv_pool_tokens is not None:
+        pool_toks = int(kv_pool_tokens)
+        if pool_toks <= 0:
+            raise ValueError(f"kv_pool_tokens must be positive, got {kv_pool_tokens!r}")
+        cap = min(cap, pool_toks)
+    cap_even = cap - (cap % 2)
+    if cap_even < 2:
+        raise ValueError(f"effective context cap {cap} yields no positive even bucket")
+    if cap_even < lo:
+        return (cap_even,)
+    limit = None if budget_bytes is None else int(budget_bytes)
+    out: list[int] = []
+    c = lo
+    while c <= cap_even:
+        if c % 2:
+            raise ValueError(f"derived context bucket {c} is not even")
+        if limit is not None and out and int(DECODE_GRAPH_BYTES_PER_ROW_TOKEN * batch * c) > limit:
+            break
+        out.append(c)
+        c *= step
+    return tuple(out)
+
+
 def ctx_buckets() -> tuple[int, ...]:
-    """The context buckets (tokens) a decode graph is captured for, ascending.
-    Every bucket must be a multiple of every compression ratio (2 on V4.1-Flash),
-    so a bucket's entry width is whole. Read per call so a test can set the env."""
+    """The context buckets (tokens) the start-up reserve prices, ascending
+    (``serve._v41_runtime_reserve``): ``TND_V41_GRAPH_CTX`` or ``4096,8192,16384,32768``.
+    Every bucket must be a multiple of every compression ratio (2 on V4.1-Flash), so a
+    bucket's entry width is whole. Read per call so a test can set the env.
+
+    Under ``TND_V41_GRAPH_CTX=auto`` the ladder depends on the KV pool, which is unknown
+    here. This returns the recorded ladder (`set_planned_ctx_buckets`) when there is one,
+    else the fixed default. Before, it returned a ladder up to 262,144 tokens with no
+    pool bound, and the reserve priced a 9.4 GB graph pool at 128 rows."""
     raw = os.environ.get(CTX_ENV, DEFAULT_CTX)
+    if raw.strip().lower() == "auto":
+        planned = planned_ctx_buckets()
+        if planned is not None:
+            return planned[0]
+        raw = DEFAULT_CTX
     out = tuple(sorted({int(v) for v in raw.split(",") if v.strip()}))
     for b in out:
         if b <= 0 or b % 2:
@@ -85,6 +220,12 @@ def ctx_buckets() -> tuple[int, ...]:
     if not out:
         raise ValueError(f"{CTX_ENV} names no bucket")
     return out
+
+
+def ctx_floor() -> int:
+    """The smallest context bucket in either mode: the width of the model runner's own
+    decode graph (`V41ServeModel.graph_ctx_limit`)."""
+    return AUTO_MIN_CTX if ctx_buckets_is_auto() else ctx_buckets()[0]
 
 
 def _on(env: str) -> bool:
@@ -135,6 +276,48 @@ def bucket_for(B: int, buckets) -> int | None:
     return None
 
 
+class _V41DecodeFamily:
+    """One context bucket of ``V41DecodeGraphs`` as a ``tnd.graph_family.PlannerHost``
+    executor: maps planner slots to batch buckets. Registered with ``adapt=False`` and
+    ``split_ok=False`` so V4.1 never records mid-serving or splits a convoy batch."""
+
+    def __init__(self, graphs, model, ctx: int, cols: int, bt_dtype):
+        self.graphs = graphs
+        self.model = model
+        self.ctx = int(ctx)
+        self.cols = int(cols)
+        self.bt_dtype = bt_dtype
+        self.fam = -1
+        self.slots: dict[int, int] = {}
+
+    def capture(self, slot: int, rows: int, warm: int):
+        raise RuntimeError("V4.1 decode graphs do not record while serving")
+
+    def drop(self, slot: int) -> None:
+        raise RuntimeError("V4.1 decode graphs do not record while serving")
+
+
+class _V41ChunkFamily:
+    """One ``(decode_bucket, context_bucket)`` slice of ``V41ChunkGraphs`` as a
+    ``tnd.graph_family.PlannerHost`` executor: maps planner slots to chunk-row buckets."""
+
+    def __init__(self, chunk_graphs, model, dec_bucket: int, ctx: int, cols: int, bt_dtype):
+        self.chunk_graphs = chunk_graphs
+        self.model = model
+        self.dec_bucket = int(dec_bucket)
+        self.ctx = int(ctx)
+        self.cols = int(cols)
+        self.bt_dtype = bt_dtype
+        self.fam = -1
+        self.slots: dict[int, int] = {}
+
+    def capture(self, slot: int, rows: int, warm: int):
+        raise RuntimeError("V4.1 chunk graphs do not record while serving")
+
+    def drop(self, slot: int) -> None:
+        raise RuntimeError("V4.1 chunk graphs do not record while serving")
+
+
 class V41DecodeGraphs:
     """The bank of captured decode steps of one `V41PagedRunner` (module docstring)."""
 
@@ -150,6 +333,21 @@ class V41DecodeGraphs:
         self.capture_ms_at: dict = {}
         self.warm_ms_at: dict = {}
         self.bytes_at: dict = {}
+        # Optional load-time replay / eager prices for GraphPlanner (single-GPU only).
+        self.price_at: dict = {}
+        self.eager_at: dict = {}
+        self.families: dict = {}
+
+    def _is_collective(self, host=None) -> bool:
+        if host is not None and getattr(host, "group", None) is not None:
+            return True
+        ep_moes = getattr(self.r, "_ep_moes", None)
+        if callable(ep_moes) and ep_moes():
+            return True
+        try:
+            return int(os.environ.get("TND_EP_WORLD_SIZE", "1") or 1) > 1
+        except ValueError:
+            return False
 
     # ---- keys ------------------------------------------------------------------
     def keys(self, cols: int, block_size: int) -> list:
@@ -294,6 +492,113 @@ class V41DecodeGraphs:
         # A copy: the next replay of this key overwrites `out` in place.
         return buf["out"][:B].clone()
 
+    # ---- graph planner (csrc/core/graph_planner.h) -----------------------------
+    def measure(self, like_bt: torch.Tensor) -> None:
+        """Measure dummy-row (pad) and real-looking replay times for each captured key on
+        single-GPU CUDA to seed ``GraphPlanner``. Never called under EP: a timed replay
+        enters MoE collectives and retries across ranks can deadlock NVLink barriers."""
+        if self._is_collective() or not like_bt.is_cuda or not self._graphs:
+            return
+        from tnd.graph_fit import time_replays
+        dev = like_bt.device
+        vocab = int(getattr(self.r.cfg, "vocab_size", 1) or 1)
+        t0 = time.perf_counter()
+        measured = 0
+        for key in sorted(self._graphs):
+            Bb, ctx, cols, bt_dtype = key
+            ids = torch.zeros(Bb, dtype=torch.long, device=dev)
+            pos = torch.zeros(Bb, dtype=torch.long, device=dev)
+            sl = torch.full((Bb,), -1, dtype=torch.long, device=dev)
+            bt = torch.full((Bb, cols), self.r.trash_block, dtype=bt_dtype, device=dev)
+            try:
+                pad_ms = time_replays(lambda: self.run(key, Bb, ids, pos, sl, bt), gpu=True)
+                g = torch.Generator(device=dev).manual_seed(0)
+                ids.random_(0, vocab, generator=g)
+                pos.fill_(max(0, min(int(ctx), int(cols) * int(self.r.block_size)) - 1))
+                real_ms = time_replays(lambda: self.run(key, Bb, ids, pos, sl, bt), gpu=True)
+                self.price_at[key] = (float(pad_ms), float(real_ms))
+                measured += 1
+            except Exception as e:  # noqa: BLE001 -- leave key unpriced, keep recording
+                logger.warning("DeepSeek-V4.1 decode graph %s: replay pricing failed (%s); "
+                               "leaving unpriced", key[:2], e)
+        self.replays = 0
+        logger.info("DeepSeek-V4.1 decode graphs: replay prices measured for %d/%d keys in "
+                    "%.1f s", measured, len(self._graphs), time.perf_counter() - t0)
+
+    def register(self, model, host) -> None:
+        """Register one ``PlannerHost`` decode family per ``(ctx, cols, bt_dtype)`` bucket.
+        Idempotent; fails closed per family so a planner limit or error never crashes
+        start-up. Under EP (where the convoy decides ``T_group``), recordings register
+        unpriced for bookkeeping only; off EP, measured ``price_at`` / ``eager_at`` entries
+        seed the planner."""
+        if not self._graphs or host is None:
+            return
+        collective = self._is_collective(host)
+        slices = sorted({(int(k[1]), int(k[2]), k[3]) for k in self._graphs},
+                        key=lambda s: (s[0], s[1]))
+        existing = {(f.ctx, f.cols, f.bt_dtype) for f in self.families.values()}
+        keys_n, priced_n, added_fams = 0, 0, 0
+        max_rows = max(int(getattr(host, "max_rows", 1) or 1),
+                       max(self.buckets) if self.buckets else 1)
+        try:
+            for ctx, cols, bt_dtype in slices:
+                if (ctx, cols, bt_dtype) in existing:
+                    continue
+                fam_exec = _V41DecodeFamily(self, model, ctx, cols, bt_dtype)
+                name = f"v41 decode ctx {ctx}"
+                try:
+                    fam_id = host.add_family(
+                        fam_exec, name, "decode", int(ctx), 1, max_rows,
+                        split_ok=False, adapt=False,
+                    )
+                    fam_exec.fam = fam_id
+                except Exception as e:  # noqa: BLE001 -- fail closed on family limit / error
+                    logger.warning("graph planner: %s not registered (%s: %s); decode steps "
+                                   "at context <= %d keep direct bank selection",
+                                   name, type(e).__name__, e, ctx)
+                    continue
+                try:
+                    fam_keys = sorted(
+                        k for k in self._graphs
+                        if int(k[1]) == ctx and int(k[2]) == cols and k[3] == bt_dtype
+                    )
+                    for key in fam_keys:
+                        Bb = int(key[0])
+                        slot = host.planner.add_recording(
+                            fam_id, Bb,
+                            float(self.capture_ms_at.get(key, 0.0)),
+                            float(self.warm_ms_at.get(key, 0.0)),
+                            int(self.bytes_at.get(key, 0)),
+                        )
+                        fam_exec.slots[slot] = Bb
+                        keys_n += 1
+                        if not collective and key in self.price_at:
+                            pad_ms, real_ms = self.price_at[key]
+                            host.planner.seed(fam_id, [slot], 0, float(pad_ms))
+                            host.planner.seed(fam_id, [slot], Bb, float(real_ms))
+                            priced_n += 1
+                    if not collective:
+                        eager_pts = (self.eager_at.get((ctx, cols, bt_dtype))
+                                     or self.eager_at.get(ctx) or ())
+                        for rows, ms in eager_pts:
+                            host.planner.seed(fam_id, [], int(rows), float(ms))
+                except Exception as e:  # noqa: BLE001 -- fail closed per family
+                    logger.warning("graph planner: %s failed while registering recordings "
+                                   "(%s: %s); keeping direct bank selection",
+                                   name, type(e).__name__, e)
+                    continue
+                self.families[fam_id] = fam_exec
+                added_fams += 1
+        finally:
+            if keys_n or added_fams:
+                unpriced = keys_n - priced_n
+                (logger.info if (collective or unpriced == 0) else logger.warning)(
+                    "DeepSeek-V4.1 decode graphs: %d recordings registered in %d planner "
+                    "families (%d seeded, %d unpriced%s)",
+                    keys_n, added_fams, priced_n, unpriced,
+                    "; EP bookkeeping only" if collective else "",
+                )
+
 
 class V41ChunkGraphs:
     """Captured prefill-bearing convoy steps of the prompt-reading rank: one
@@ -326,7 +631,9 @@ class V41ChunkGraphs:
         self._stream = None
         self.replays = 0
         self.capture_ms_at: dict = {}
+        self.warm_ms_at: dict = {}
         self.bytes_at: dict = {}
+        self.families: dict = {}
 
     def keys(self, cols: int, block_size: int) -> list:
         """Every ``(D_b, S_b, ctx)`` for a block table of ``cols`` blocks, largest
@@ -415,9 +722,11 @@ class V41ChunkGraphs:
         r0 = torch.cuda.memory_reserved(dev) if like_bt.is_cuda else 0
         buf = self._alloc(key[0], key[1], int(like_bt.shape[1]), like_bt.dtype, dev)
         self._warm(buf, key)
+        t1 = time.perf_counter()
         self._record(key, buf)
         self._buf[key] = buf
         self.capture_ms_at[key] = (time.perf_counter() - t0) * 1e3
+        self.warm_ms_at[key] = (t1 - t0) * 1e3
         if like_bt.is_cuda:
             self.bytes_at[key] = max(0, torch.cuda.memory_reserved(dev) - r0)
         logger.info("DeepSeek-V4.1 chunk graph captured: %d decode rows + a %d-token chunk, "
@@ -465,3 +774,62 @@ class V41ChunkGraphs:
         self.replays += 1
         out_d, out_c = buf["out"]
         return out_d[:D].clone(), out_c.clone()
+
+    def register(self, model, host) -> None:
+        """Register one ``PlannerHost`` chunk family per ``(D_b, ctx, cols, bt_dtype)``
+        bucket so every recording slot inside a family has a distinct chunk-row count ``S_b``.
+        Bookkeeping only (unpriced, ``adapt=False``, ``split_ok=False``); fails closed on
+        exception so planner limits or errors never crash start-up."""
+        if not self._graphs or host is None:
+            return
+        slices = sorted({(int(k[0]), int(k[2]), int(k[3]), k[4]) for k in self._graphs},
+                        key=lambda s: (s[1], s[0], s[2]))
+        existing = {(f.dec_bucket, f.ctx, f.cols, f.bt_dtype) for f in self.families.values()}
+        keys_n, added_fams = 0, 0
+        max_rows = max(self.rows) if self.rows else 1
+        min_start = int(getattr(getattr(self.r, "cfg", None), "window_size", 0) or 0)
+        try:
+            for D_b, ctx, cols, bt_dtype in slices:
+                if (D_b, ctx, cols, bt_dtype) in existing:
+                    continue
+                fam_exec = _V41ChunkFamily(self, model, D_b, ctx, cols, bt_dtype)
+                name = f"v41 chunk dec {D_b} ctx {ctx}"
+                try:
+                    fam_id = host.add_family(
+                        fam_exec, name, "chunk", int(ctx), 1, max_rows,
+                        split_ok=False, adapt=False, min_start=min_start,
+                    )
+                    fam_exec.fam = fam_id
+                except Exception as e:  # noqa: BLE001 -- fail closed on family limit / error
+                    logger.warning("graph planner: %s not registered (%s: %s); chunk steps "
+                                   "keep direct bank selection",
+                                   name, type(e).__name__, e)
+                    continue
+                try:
+                    fam_keys = sorted(
+                        (k for k in self._graphs
+                         if int(k[0]) == D_b and int(k[2]) == ctx
+                         and int(k[3]) == cols and k[4] == bt_dtype),
+                        key=lambda k: int(k[1]),
+                    )
+                    for key in fam_keys:
+                        S_b = int(key[1])
+                        slot = host.planner.add_recording(
+                            fam_id, S_b,
+                            float(self.capture_ms_at.get(key, 0.0)),
+                            float(self.warm_ms_at.get(key, 0.0)),
+                            int(self.bytes_at.get(key, 0)),
+                        )
+                        fam_exec.slots[slot] = S_b
+                        keys_n += 1
+                except Exception as e:  # noqa: BLE001 -- fail closed per family
+                    logger.warning("graph planner: %s failed while registering recordings "
+                                   "(%s: %s); keeping direct bank selection",
+                                   name, type(e).__name__, e)
+                    continue
+                self.families[fam_id] = fam_exec
+                added_fams += 1
+        finally:
+            if keys_n or added_fams:
+                logger.info("DeepSeek-V4.1 chunk graphs: %d recordings registered in %d "
+                            "planner families (bookkeeping, unpriced)", keys_n, added_fams)

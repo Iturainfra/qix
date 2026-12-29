@@ -13,6 +13,8 @@ Two lists decide what runs:
   on which GPUs. An architecture with no profile runs as one process on one GPU (the `default`
   profile). [configuration.md](configuration.md) explains profiles.
 
+The Mac engine has its own list, because it reads other weight files: [mac.md](mac.md#models).
+
 ## Generation models
 
 | `architectures` entry | qix class | Serving profile |

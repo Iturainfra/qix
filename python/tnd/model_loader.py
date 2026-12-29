@@ -7,7 +7,7 @@ import gc
 import logging
 import os
 import re
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Iterable, Iterator
 
 import torch
 import torch.nn as nn
@@ -409,29 +409,35 @@ def _remap_key(
             # (`mlp.experts.N.gate_proj`, `mlp.shared_experts.gate_proj`) — each
             # fuses independently (the _FuseBuffer keys on the full tnd_key).
             # Safe for Llama/Qwen (only the dense mlp has gate_proj/up_proj); no
-            # attention projection ends with gate_proj.weight / up_proj.weight.
-            if suffix.endswith("gate_proj.weight"):
-                fused = suffix[:-len("gate_proj.weight")] + "gate_up_proj.weight"
-                return tnd_prefix + fused, "gate"
-            if suffix.endswith("up_proj.weight"):
-                fused = suffix[:-len("up_proj.weight")] + "gate_up_proj.weight"
-                return tnd_prefix + fused, "up"
+            # attention projection is named gate_proj or up_proj.
+            #
+            # The rules below compare the WHOLE module name (the path component
+            # before the parameter name), not a string tail. A tail match renamed
+            # a checkpoint's already-fused `mlp.gate_up_proj.weight` (GLM-4,
+            # `GlmForCausalLM`) to `mlp.gate_gate_up_proj.weight`, because that
+            # name also ends with `up_proj.weight`; the tensor then matched no
+            # parameter and the MLP stayed at zero. An already-fused
+            # `gate_up_proj` / `qkv_proj` matches no rule and maps 1:1 below; its
+            # row order (gate then up; q, k, v) is the order `_FUSE_GROUPS` builds.
+            stem, _, param = suffix.rpartition(".")
+            parent, _, module = stem.rpartition(".")
+            parent = parent + "." if parent else ""
+            if param == "weight" and module in ("gate_proj", "up_proj"):
+                fused = parent + "gate_up_proj.weight"
+                return tnd_prefix + fused, "gate" if module == "gate_proj" else "up"
             # L2-A: fuse self_attn.{q,k,v}_proj.{weight,bias} -> qkv_proj. Only
             # the attention projections end with `self_attn.<x>_proj.<param>`;
             # gate/up_proj are caught above, o_proj is not q/k/v. Guard on the
             # `self_attn.` infix so an MLP `*_proj` can never be mis-routed.
-            if _qkv_fusion_enabled() and "self_attn." in suffix:
-                for role in ("q", "k", "v"):
-                    for param in ("weight", "bias"):
-                        tail = f"{role}_proj.{param}"
-                        if suffix.endswith(tail):
-                            fused = suffix[:-len(tail)] + f"qkv_proj.{param}"
-                            fused_key = tnd_prefix + fused
-                            # Only fuse when the model actually owns qkv_proj
-                            # (Llama/Qwen/Mistral). MLA/other attentions keep
-                            # their 1:1 q_proj mapping (fall through below).
-                            if tnd_keys is None or fused_key in tnd_keys:
-                                return fused_key, role
+            if (_qkv_fusion_enabled() and "self_attn." in suffix
+                    and param in ("weight", "bias")
+                    and module in ("q_proj", "k_proj", "v_proj")):
+                fused_key = tnd_prefix + parent + f"qkv_proj.{param}"
+                # Only fuse when the model actually owns qkv_proj
+                # (Llama/Qwen/Mistral). MLA/other attentions keep
+                # their 1:1 q_proj mapping (fall through below).
+                if tnd_keys is None or fused_key in tnd_keys:
+                    return fused_key, module[0]
             return tnd_prefix + suffix, None
     return None, None
 
@@ -509,7 +515,13 @@ def _ep_expert_shard_for_loader(config: PretrainedConfig) -> tuple[int, int, int
 #
 # Everything else — norms, rotary buffers, o_proj/down_proj bias — is replicated:
 # its inputs are post-all-reduce and therefore bitwise-identical on every rank.
+#
+# ONE EXCEPTION, a tensor that is fused in the CHECKPOINT: GLM-4 (`GlmForCausalLM`)
+# stores `mlp.gate_up_proj.weight` as [gate rows; up rows] and it arrives with no
+# fuse role. `shard_tensor` splits it into its two halves, slices each half by the
+# gate / up rule above, and joins them again -- never one row-range of the whole.
 _TP_ROW_ROLES = frozenset({"q", "k", "v", "gate", "up"})
+_TP_FUSED_GATE_UP_SUFFIX = "gate_up_proj.weight"
 _TP_COL_SUFFIXES = ("o_proj.weight", "down_proj.weight")
 _TP_VOCAB_SUFFIXES = ("embed_tokens.weight", "lm_head.weight")
 # Row-parallel like `_TP_ROW_ROLES`, but keyed on the KEY rather than a fuse
@@ -550,6 +562,8 @@ def tp_shard_axis(tnd_key: str, fuse_role: str | None) -> int | None:
     """
     if fuse_role in _TP_ROW_ROLES:
         return 0
+    if fuse_role is None and tnd_key.endswith(_TP_FUSED_GATE_UP_SUFFIX):
+        return 0  # two row-ranges, not one: see `shard_tensor`
     if tnd_key.endswith(_TP_MLA_ROW_SUFFIXES):
         return 0
     if tnd_key.endswith(_TP_COL_SUFFIXES):
@@ -654,6 +668,25 @@ def shard_tensor(
                 "config does not describe."
             )
         return weight[rank * local:(rank + 1) * local]
+
+    if fuse_role is None and tnd_key.endswith(_TP_FUSED_GATE_UP_SUFFIX):
+        # FUSED IN THE CHECKPOINT (GLM-4): rows are [gate; up], the
+        # layout `_FuseBuffer` builds and `LlamaMLP.forward` splits. Each half
+        # is column-parallel on its own rows, so this rank's shard is
+        # [gate[lo:hi]; up[lo:hi]]. One contiguous row-range of the whole would
+        # be gate rows only on rank 0 and up rows only on the last rank. With no
+        # rule here the full tensor reached a parameter half its size: the
+        # sharded walk refused the load and the other two walks dropped it.
+        if weight.dim() != 2 or weight.shape[0] % 2:
+            raise RuntimeError(
+                f"TP shard of {tnd_key!r}: a fused gate_up weight must be 2-D "
+                f"with an even number of rows (gate rows, then up rows); "
+                f"checkpoint has {tuple(weight.shape)}."
+            )
+        gate, up = weight.chunk(2, dim=0)
+        return torch.cat(
+            [shard_tensor(tnd_key, "gate", gate, tp),
+             shard_tensor(tnd_key, "up", up, tp)], dim=0)
 
     if tnd_key.endswith(_TP_MLA_ROW_SUFFIXES):
         # THE ONE ATTENTION WEIGHT WHOSE PER-HEAD WIDTH IS NEITHER `head_dim`
@@ -796,6 +829,30 @@ def _diagnose_shape_mismatch(
             f"model_loader.py so `shard_tensor` slices it for this rank."
         )
     return generic
+
+
+def _refuse_shape_mismatch(tnd_key: str, param, weight, tp: TpShard | None) -> None:
+    """Stop a load whose checkpoint tensor does not fit its parameter.
+
+    For the single-file safetensors walk and the transformers walk, which used to
+    skip such a tensor without a word; `load_model` then filled the parameter with
+    zeros and the model answered garbage. The sharded walk already refuses, with
+    its own message. `TND_ALLOW_SHAPE_MISMATCH=1` turns this into a warning and
+    skips the tensor, as it does there: for debugging only, never for a benchmark.
+    """
+    msg = (
+        f"Shape mismatch for {tnd_key}: expected {tuple(param.shape)}, got "
+        f"{tuple(weight.shape)}. Refusing to leave this parameter filled with "
+        f"zeros. "
+        + _diagnose_shape_mismatch(
+            tnd_key, tuple(param.shape), tuple(weight.shape), tp)
+        + " Set TND_ALLOW_SHAPE_MISMATCH=1 to downgrade to a warning for "
+          "debugging ONLY -- never for a benchmark."
+    )
+    if os.environ.get("TND_ALLOW_SHAPE_MISMATCH") == "1":
+        logger.warning(msg)
+        return
+    raise RuntimeError(msg)
 
 
 def _tp_shard_for_loader(config: PretrainedConfig) -> TpShard | None:
@@ -1215,6 +1272,13 @@ def load_model(
             attr = parts[-1]
             parent.register_buffer(attr, torch.zeros(
                 buf.shape, dtype=buf.dtype, device=device))
+
+    # Every parameter now holds its tensor. A model whose forward needs the weights in
+    # another arrangement than the checkpoint's converts them here, once: GLM-4 reorders
+    # the rows of its q and k projections for its rotation (`finish_weight_load`).
+    _finish = getattr(model, "finish_weight_load", None)
+    if _finish is not None:
+        _finish()
 
     # Rebuild RoPE caches on the correct device
     for module in model.modules():
@@ -1816,6 +1880,11 @@ def _install_blockfp8_linear(
 
     axis = tp_shard_axis(tnd_key, None)
     world = getattr(tp, "world", 1) if tp is not None else 1
+    if world > 1 and tnd_key.endswith(_TP_FUSED_GATE_UP_SUFFIX):
+        # Its TP shard is two row-ranges (gate rows, up rows); the scale grid is
+        # sliced below as one. Dequantize it instead. UNMEASURED: no block-FP8
+        # checkpoint with a fused gate_up weight has been loaded.
+        return False
     if world > 1 and axis is not None:
         # The payload goes through the SAME rule the dequantized path uses, so
         # the two cannot disagree about extents; the grid follows on that axis.
@@ -2280,8 +2349,9 @@ def _load_weights(
             tensor_prefix, drop_prefixes,
         )
     else:
-        # Fallback: use HuggingFace's from_pretrained to get state_dict. Refused
-        # unless asked when it would read a pickle file (tnd.load_policy).
+        # Fallback: no safetensors under the names above. A pickle file is refused
+        # unless asked (tnd.load_policy); with the opt-in, pytorch_model*.bin loads
+        # through the engine's own walk, and anything else through Hugging Face.
         _load_via_hf(
             model, model_name_or_path, dtype, device, trust_remote_code, config,
             revision, tensor_prefix, drop_prefixes, model_path=model_path,
@@ -2688,6 +2758,36 @@ def _load_sharded_safetensors(
         gptoss_res.finalize()
     _assert_dsa_indexer_loaded(model, config, _dsa_loaded + _indexer_params_loaded)
     _log_deliberate_skips(skipped)
+    _warn_parameters_not_loaded(model, config, model_path)
+
+
+def _parameters_not_loaded(model: nn.Module, config: PretrainedConfig) -> list[str]:
+    """Names of the parameters no checkpoint tensor was assigned to, after a weight walk.
+
+    The model is built on the meta device and each assignment gives a parameter real
+    storage, so one still on meta was never assigned. `load_model` would fill it with
+    zeros. Two kinds are not counted: ``lm_head.weight`` when the config ties it to the
+    embedding, because `load_model` ties it after the walk; and the parameters the model
+    class itself lists as zero on purpose (``parameters_zero_by_design``: the q/k/v bias
+    that `tnd.models.llama` builds for Mistral, whose checkpoints have none)."""
+    tied = bool(getattr(config, "tie_word_embeddings", False))
+    by_design = getattr(model, "parameters_zero_by_design", None)
+    by_design = by_design() if callable(by_design) else frozenset()
+    meta = torch.device("meta")
+    return [name for name, param in model.named_parameters()
+            if param.device == meta and name not in by_design
+            and not (tied and name == "lm_head.weight")]
+
+
+def _warn_parameters_not_loaded(model: nn.Module, config: PretrainedConfig, where: str) -> None:
+    """One warning naming the parameters a safetensors walk left unassigned. A warning and
+    not an error here: the supported models were not re-run against an error."""
+    missing = _parameters_not_loaded(model, config)
+    if missing:
+        logger.warning(
+            "%s: %d parameter(s) got no tensor from the checkpoint and will be zeros: %s%s",
+            where, len(missing), ", ".join(missing[:5]),
+            f", ... ({len(missing) - 5} more)" if len(missing) > 5 else "")
 
 
 def _load_single_safetensors(
@@ -2703,8 +2803,31 @@ def _load_single_safetensors(
     from safetensors.torch import load_file
 
     logger.info(f"Loading weights from {path}")
-    state_dict = load_file(path, device="cpu")
+    parts = [(path, load_file(path, device="cpu"))]
     _load_policy.note_read(path)
+    # Popped as the walk takes it, so the walk's own release frees the file's tensors.
+    _load_state_dicts(model, (parts.pop() for _ in range(1)), dtype, device, config,
+                      tensor_prefix, drop_prefixes)
+    _warn_parameters_not_loaded(model, config, path)
+
+
+def _load_state_dicts(
+    model: nn.Module,
+    shards: Iterable[tuple[str, dict[str, torch.Tensor]]],
+    dtype: torch.dtype,
+    device: str,
+    config: PretrainedConfig,
+    tensor_prefix: str | None = None,
+    drop_prefixes: tuple[str, ...] = (),
+) -> None:
+    """Load ``(path, {name: tensor})`` parts of a checkpoint, each read to CPU, into the model.
+
+    The walk a single ``model.safetensors`` takes (one part), and the one an opted-in
+    ``pytorch_model*.bin`` takes (`_load_pickle_checkpoint`, one part per file): the
+    names in the two formats are the same. The parts are taken one at a time and each is
+    released before the next is asked for, so a lazy ``shards`` keeps one file in host
+    memory. Halves of a fused weight may sit in different parts. ``path`` names the
+    part in error messages."""
     tnd_state = dict(model.named_parameters())
     tnd_buffers = dict(model.named_buffers())
     tnd_keys = frozenset(tnd_state.keys()) | frozenset(tnd_buffers.keys())
@@ -2750,61 +2873,76 @@ def _load_single_safetensors(
     gptoss_res = _gpt_oss_mxfp4_residency(model, device, config)
 
     _indexer_params_loaded = 0
-    for hf_key in state_dict:
-        if gptoss_res is not None and gptoss_res.slot_for(hf_key) is not None:
-            gptoss_res.fill(hf_key, state_dict[hf_key])
-            continue
-        # Scale-companion tensors are dequant inputs, not parameters.
-        if scale_suffix is not None and hf_key.endswith(scale_suffix):
-            continue
-        if fp8q is not None and hf_key.endswith(_FP8_SCALE_SUFFIX):
-            continue
-        logical_key = _int4_logical_key(hf_key, int4_res is not None)
-        if logical_key is None:
-            continue  # pack-quantized scale/shape companion
-        route_key = _ep_local_expert_key(
-            logical_key, ep_world, ep_rank_, ep_n_local
-        )
-        if route_key is None:
-            continue  # non-local expert — this EP rank never loads it
-        tnd_key, fuse_role = _remap_key(
-            route_key, tnd_keys, tensor_prefix, drop_prefixes
-        )
-        if not tnd_key or (tnd_key not in tnd_state and tnd_key not in tnd_buffers):
-            category = _classify_deliberate_skip(
-                hf_key, num_layers, drop_prefixes
+    # Accumulated across parts: indexer tensors can live in any of them.
+    _dsa_loaded = 0
+    shards = iter(shards)
+    while True:
+        part = next(shards, None)
+        if part is None:
+            break
+        path, state_dict = part
+        del part
+        for hf_key in state_dict:
+            if gptoss_res is not None and gptoss_res.slot_for(hf_key) is not None:
+                gptoss_res.fill(hf_key, state_dict[hf_key])
+                continue
+            # Scale-companion tensors are dequant inputs, not parameters.
+            if scale_suffix is not None and hf_key.endswith(scale_suffix):
+                continue
+            if fp8q is not None and hf_key.endswith(_FP8_SCALE_SUFFIX):
+                continue
+            logical_key = _int4_logical_key(hf_key, int4_res is not None)
+            if logical_key is None:
+                continue  # pack-quantized scale/shape companion
+            route_key = _ep_local_expert_key(
+                logical_key, ep_world, ep_rank_, ep_n_local
             )
-            if category is not None:
-                skipped[category] += 1
-            continue
-        if int4_res is not None:
-            slot = int4_res.slot_for(tnd_key, fuse_role)
-            if slot is not None:
-                int4_res.fill(slot, state_dict, hf_key, path)
+            if route_key is None:
+                continue  # non-local expert — this EP rank never loads it
+            tnd_key, fuse_role = _remap_key(
+                route_key, tnd_keys, tensor_prefix, drop_prefixes
+            )
+            if not tnd_key or (tnd_key not in tnd_state and tnd_key not in tnd_buffers):
+                category = _classify_deliberate_skip(
+                    hf_key, num_layers, drop_prefixes
+                )
+                if category is not None:
+                    skipped[category] += 1
                 continue
-        if fp8_res is not None:
-            slot = fp8_res.slot_for(tnd_key, fuse_role)
-            if slot is not None:
-                fp8_res.fill(slot, state_dict, hf_key, path, fp8q, dtype)
+            if int4_res is not None:
+                slot = int4_res.slot_for(tnd_key, fuse_role)
+                if slot is not None:
+                    int4_res.fill(slot, state_dict, hf_key, path)
+                    continue
+            if fp8_res is not None:
+                slot = fp8_res.slot_for(tnd_key, fuse_role)
+                if slot is not None:
+                    fp8_res.fill(slot, state_dict, hf_key, path, fp8q, dtype)
+                    continue
+            if dense_fp8 is not None and dense_fp8.fill(tnd_key, fuse_role, state_dict, hf_key, path):
                 continue
-        if dense_fp8 is not None and dense_fp8.fill(tnd_key, fuse_role, state_dict, hf_key, path):
-            continue
-        weight = _materialize_weight(state_dict, hf_key, path, fp8q, dtype,
-                                     scale_suffix=scale_suffix)
-        weight = shard_tensor(tnd_key, fuse_role, weight, tp)
-        if fuse_role == "buffer":
-            _set_buffer(model, tnd_key, weight.to(device))
-            continue
-        if fuse_role is not None:
-            fuse_buf.add(tnd_key, fuse_role, weight, model, dtype, device)
-            continue
-        if v4_quant and ".attn.indexer." in tnd_key:
-            _indexer_params_loaded += 1
-        param = tnd_state[tnd_key]
-        if weight.shape == param.shape:
-            _set_parameter(model, tnd_key, weight.to(device))
+            weight = _materialize_weight(state_dict, hf_key, path, fp8q, dtype,
+                                         scale_suffix=scale_suffix)
+            weight = shard_tensor(tnd_key, fuse_role, weight, tp)
+            if fuse_role == "buffer":
+                _set_buffer(model, tnd_key, weight.to(device))
+                continue
+            if fuse_role is not None:
+                fuse_buf.add(tnd_key, fuse_role, weight, model, dtype, device)
+                continue
+            if v4_quant and ".attn.indexer." in tnd_key:
+                _indexer_params_loaded += 1
+            param = tnd_state[tnd_key]
+            if weight.shape == param.shape:
+                _set_parameter(model, tnd_key, weight.to(device))
+            else:
+                _refuse_shape_mismatch(tnd_key, param, weight, tp)
 
-    _dsa_loaded = _load_dsa_indexer_for(model, state_dict, config, path)
+        _dsa_loaded += _load_dsa_indexer_for(model, state_dict, config, path)
+        # Before the next part is read, so one part is in host memory at a time.
+        del state_dict
+        gc.collect()
+
     _assert_dsa_indexer_loaded(model, config, _dsa_loaded + _indexer_params_loaded)
 
     fuse_buf.assert_drained()
@@ -2817,8 +2955,6 @@ def _load_single_safetensors(
     if gptoss_res is not None:
         gptoss_res.finalize()
     _log_deliberate_skips(skipped)
-    del state_dict
-    gc.collect()
 
 
 _NO_SAFETENSORS = re.compile(
@@ -2830,6 +2966,203 @@ def _is_no_safetensors_error(exc: BaseException) -> bool:
     file (its two wordings: a local folder, and a hub repo). False for every other
     OSError it raises: a gated or private repo, no connection, a missing cache file."""
     return bool(_NO_SAFETENSORS.search(str(exc)))
+
+
+#: The pickle checkpoint names transformers writes: one file, or an index beside
+#: ``pytorch_model-0000x-of-0000y.bin`` shards.
+_PICKLE_WEIGHTS = "pytorch_model.bin"
+_PICKLE_INDEX = "pytorch_model.bin.index.json"
+_PICKLE_SHARD = re.compile(r"pytorch_model[A-Za-z0-9_.\-]*\.bin\Z")
+
+
+def _pickle_checkpoint_files(folder: str) -> list[str]:
+    """Paths of the ``pytorch_model*.bin`` files that hold ``folder``'s weights, in order.
+
+    transformers' order: the single ``pytorch_model.bin`` when it is there, else the
+    shards ``pytorch_model.bin.index.json`` names, else []. The index may name only
+    ``pytorch_model*.bin`` files directly in the folder, and a shard that is not there
+    fails here, by name. Opens the index only, never a weight file."""
+    import json
+    single = os.path.join(folder, _PICKLE_WEIGHTS)
+    if os.path.isfile(single):
+        return [single]
+    index = os.path.join(folder, _PICKLE_INDEX)
+    if not os.path.isfile(index):
+        return []
+    with open(index) as fh:
+        parsed = json.load(fh)
+    weight_map = parsed.get("weight_map") if isinstance(parsed, dict) else None
+    if not isinstance(weight_map, dict) or not weight_map:
+        raise RuntimeError(f"{index}: has no \"weight_map\" that names the weight files, so "
+                           f"the checkpoint cannot be read")
+    names = sorted({str(v) for v in weight_map.values()})
+    for name in names:
+        if not _PICKLE_SHARD.match(name):
+            raise RuntimeError(f"{index}: names the weight file {name!r}; only "
+                               f"pytorch_model*.bin files directly in {folder} are read")
+    missing = [n for n in names if not os.path.isfile(os.path.join(folder, n))]
+    if missing:
+        raise FileNotFoundError(
+            f"{folder}: {_PICKLE_INDEX} names {len(names)} weight file(s) and "
+            f"{len(missing)} are not in the folder: {', '.join(missing[:3])}"
+            + (f", ... ({len(missing) - 3} more)" if len(missing) > 3 else ""))
+    return [os.path.join(folder, n) for n in names]
+
+
+def _read_pickle_state_dict(path: str, mmap: bool = True) -> dict[str, torch.Tensor]:
+    """The ``{name: tensor}`` dict in one pickle weight file, on CPU, read as tensors only.
+
+    Only called with the opt-in set (`tnd.load_policy`). The file is always read with
+    ``weights_only=True``, which cannot run code: the opt-in allows the format, not code
+    from the file. A file that cannot be read that way (it is damaged, it is in an old
+    torch format that this torch reads only in full, or it holds objects that need code
+    to rebuild) is refused by name and is not unpickled.
+
+    ``mmap`` maps the tensors from the file instead of copying them to host memory. A
+    file in torch's old non-zip format cannot be mapped, so the read is tried again
+    without mapping, still as tensors only. A torch that reads that format only in full
+    (2.16 does) then refuses it, and so does this function."""
+    import pickle
+    try:
+        try:
+            state = torch.load(path, map_location="cpu", weights_only=True, mmap=mmap)
+        except (RuntimeError, ValueError) as exc:
+            if not mmap or "mmap" not in str(exc):
+                raise
+            state = torch.load(path, map_location="cpu", weights_only=True)
+    except pickle.UnpicklingError as exc:
+        raise _load_policy.UnsafeFormatRefused(
+            f"{path}: this file could not be read as tensors only "
+            f"({' '.join(str(exc).split())[:300]}). It is damaged, is in an old torch "
+            f"file format, or needs to run code to load. qix does not run code from a weight file, also with "
+            f"{_load_policy.ALLOW_PICKLE_FLAG}, so it was not loaded. Save the weights "
+            f"again as safetensors, or as a plain dict of tensors.") from exc
+    if not isinstance(state, dict) or not all(
+            isinstance(k, str) and isinstance(v, torch.Tensor) for k, v in state.items()):
+        raise RuntimeError(f"{path}: expected a dict of named tensors (what transformers "
+                           f"saves as pytorch_model*.bin), found {type(state).__name__}")
+    return state
+
+
+#: transformers' name for the base model inside a causal-LM checkpoint. The names in
+#: `_HF_TO_TND_PREFIX` carry it; a checkpoint saved from the bare base model does not.
+_BASE_MODEL_PREFIX = "model."
+
+
+def _with_base_model_prefix(
+    state: dict[str, torch.Tensor], tnd_keys: frozenset[str],
+    tensor_prefix: str | None, drop_prefixes: tuple[str, ...],
+) -> dict[str, torch.Tensor]:
+    """``state`` with the base-model prefix added to the names that need it.
+
+    transformers' `from_pretrained` adds the prefix when a checkpoint was saved from the
+    bare base model (``layers.0...`` in place of ``model.layers.0...``). Without it the
+    walk finds no parameter for such a name and skips it. A name that already maps to a
+    parameter is kept; one that maps only with the prefix gets it. Two names in the file
+    that map to the same parameter are an error. Tensors are not copied."""
+    def target(key: str) -> tuple[str, str | None] | None:
+        tnd_key, role = _remap_key(key, tnd_keys, tensor_prefix, drop_prefixes)
+        return (tnd_key, role) if tnd_key in tnd_keys else None
+
+    out: dict[str, torch.Tensor] = {}
+    placed: dict[tuple[str, str | None], str] = {}
+    for key, tensor in state.items():
+        original, to = key, target(key)
+        if to is None and key.startswith(tensor_prefix or ""):
+            prefixed = (tensor_prefix or "") + _BASE_MODEL_PREFIX + key[len(tensor_prefix or ""):]
+            if target(prefixed) is not None:
+                key, to = prefixed, target(prefixed)
+        if to is not None:
+            # Two names for one parameter (`norm.weight` beside `model.norm.weight`): the
+            # later tensor would silently replace the earlier.
+            if to in placed:
+                raise RuntimeError(f"the checkpoint holds both {placed[to]!r} and {original!r}, "
+                                   f"which name the same weight")
+            placed[to] = original
+        out[key] = tensor
+    return out
+
+
+def _pickle_parts(
+    files: list[str], mmap: bool, tnd_keys: frozenset[str],
+    tensor_prefix: str | None, drop_prefixes: tuple[str, ...],
+) -> Iterator[tuple[str, dict[str, torch.Tensor]]]:
+    """Each pickle weight file as ``(path, {name: tensor})``, read when asked for.
+
+    Holds no file's tensors after handing them over. A name that two files both hold is
+    an error: the later one would silently replace the earlier."""
+    seen: dict[str, str] = {}
+    for path in files:
+        logger.info(f"Loading weights from {path} (pickle, allowed by "
+                    f"{_load_policy.ALLOW_PICKLE_ENV})")
+        state = _with_base_model_prefix(_read_pickle_state_dict(path, mmap=mmap),
+                                        tnd_keys, tensor_prefix, drop_prefixes)
+        _load_policy.note_read(path)
+        for key in state:
+            if key in seen:
+                raise RuntimeError(f"{path}: the weight {key!r} is also in "
+                                   f"{os.path.basename(seen[key])}; a weight may be in one "
+                                   f"file of a checkpoint only")
+            seen[key] = path
+        part = (path, state)
+        del state
+        yield part
+        del part
+
+
+def _load_pickle_checkpoint(
+    model: nn.Module,
+    files: list[str],
+    dtype: torch.dtype,
+    device: str,
+    config: PretrainedConfig,
+    tensor_prefix: str | None = None,
+    drop_prefixes: tuple[str, ...] = (),
+) -> None:
+    """Load an opted-in ``pytorch_model*.bin`` checkpoint through the engine's own walk.
+
+    One file at a time, as the sharded safetensors walk does: each is read with
+    `_read_pickle_state_dict` (tensors only, mapped from the file), takes the walk a
+    single ``model.safetensors`` takes (`_load_state_dicts`), and is released before the
+    next is opened. No transformers model is built, so nothing here needs ``accelerate``.
+
+    On a CPU target the file is copied to host memory instead of mapped: a parameter that
+    needs no cast would otherwise stay backed by the file for the life of the process.
+
+    Every parameter must get a tensor. One that does not would be served as zeros, so
+    the load stops and names it."""
+    tnd_keys = (frozenset(n for n, _ in model.named_parameters())
+                | frozenset(n for n, _ in model.named_buffers()))
+    mmap = not str(device).startswith("cpu")
+    _load_state_dicts(
+        model, _pickle_parts(files, mmap, tnd_keys, tensor_prefix, drop_prefixes),
+        dtype, device, config, tensor_prefix, drop_prefixes)
+    missing = _parameters_not_loaded(model, config)
+    if missing:
+        where = files[0] if len(files) == 1 else os.path.dirname(files[0])
+        raise RuntimeError(
+            f"{where}: {len(missing)} parameter(s) of {type(model).__name__} got no tensor "
+            f"from the checkpoint and would be served as zeros: {', '.join(missing[:5])}"
+            + (f", ... ({len(missing) - 5} more)" if len(missing) > 5 else "")
+            + ". The names or shapes in the file do not match this model. Convert the "
+              "checkpoint to safetensors with transformers and load that.")
+
+
+def _stock_from_pretrained():
+    """transformers' own ``AutoModelForCausalLM.from_pretrained``, as a callable.
+
+    The DEB installs the ``transformers_tnd`` hook, which replaces that method and, for a
+    decoder it supports, answers with a proxy that builds a `tnd.LLM`. That `tnd.LLM`
+    would arrive back here. The loader wants the weights from transformers itself, so it
+    takes the method the hook saved when one is installed."""
+    import functools
+    import sys
+    from transformers import AutoModelForCausalLM
+    hook = sys.modules.get("transformers_tnd.decoder.hook")
+    original = getattr(hook, "_ORIGINAL_FROM_PRETRAINED", None)
+    if original is not None:
+        return functools.partial(original, AutoModelForCausalLM)
+    return AutoModelForCausalLM.from_pretrained
 
 
 def _load_via_hf(
@@ -2844,18 +3177,22 @@ def _load_via_hf(
     drop_prefixes: tuple[str, ...] = (),
     model_path: str | None = None,
 ) -> None:
-    """Fallback: load via HuggingFace AutoModelForCausalLM, extract state_dict.
+    """Fallback for a checkpoint with no `model.safetensors` or safetensors index.
 
     This is the one path that can read `pytorch_model*.bin`, a pickle file that
     can run code on load. Without `--allow-pickle-weights`
     (`TND_ALLOW_PICKLE_WEIGHTS=1`) a pickle file in the folder is refused by
-    name, and Hugging Face is told to read safetensors only."""
+    name, and Hugging Face is told to read safetensors only. With it, a folder
+    whose weights are `pytorch_model*.bin` loads through the engine's own walk
+    (`_load_pickle_checkpoint`). Anything else (a hub repo with only `.bin` weights,
+    whose files this loader did not download) goes through Hugging Face's
+    AutoModelForCausalLM on CPU, with no `device_map`, so `accelerate` is not needed."""
     from tnd import load_policy, offline
 
     # Before transformers is imported or any file is opened.
     pickle_ok = load_policy.pickle_allowed()
+    folder = model_path or (model_name_or_path if os.path.isdir(model_name_or_path) else None)
     if not pickle_ok:
-        folder = model_path or (model_name_or_path if os.path.isdir(model_name_or_path) else None)
         # Only when the folder holds no safetensors at all: with some, `use_safetensors=True`
         # below already keeps every pickle file unread, and a stray `training_args.bin`
         # beside safetensors weights is not a reason to refuse the folder.
@@ -2863,13 +3200,33 @@ def _load_via_hf(
             for path in load_policy.pickle_files(folder):
                 load_policy.refuse_pickle(path)
 
-    from transformers import AutoModelForCausalLM
-
     if _gpt_oss_mxfp4_residency(model, device, config) is not None:
         # HF's from_pretrained dequantizes mxfp4 experts to bf16 (229 GB for gpt-oss-120b),
         # which this model's packed stacks cannot take. gpt-oss ships safetensors.
         raise RuntimeError(f"{model_name_or_path}: an mxfp4 gpt-oss checkpoint loads from its "
                            f"safetensors only (model.safetensors or its index); none was found")
+
+    if pickle_ok and folder:
+        # The caller found no model.safetensors and no safetensors index, so the
+        # pytorch_model*.bin files are what transformers would read here too.
+        files = _pickle_checkpoint_files(folder)
+        if files:
+            # A quantized checkpoint is read from safetensors only. transformers would
+            # have dequantized a .bin of one, and the engine's packed paths have not
+            # been run on a .bin. A refusal of a file format, so `serve._serve_or_refuse`
+            # prints it as one line, like the other refusals of a pickle file.
+            for kind, quant in (("compressed-tensors pack-quantized", _pack_quantized_config(config)),
+                                ("block-FP8", _fp8_block_quant_config(config))):
+                if quant is not None:
+                    raise load_policy.UnsafeFormatRefused(
+                        f"{files[0]}: a {kind} checkpoint loads from safetensors only "
+                        f"(model.safetensors or its index), and {folder} has none. "
+                        f"Fetch or convert a safetensors copy.")
+            _load_pickle_checkpoint(model, files, dtype, device, config,
+                                    tensor_prefix, drop_prefixes)
+            return
+
+    from_pretrained = _stock_from_pretrained()
 
     logger.info("Loading via HuggingFace AutoModelForCausalLM (fallback)")
     # Else transformers asks safetensors-convert.hf.space to convert a .bin repo, and loads that copy.
@@ -2878,12 +3235,14 @@ def _load_via_hf(
     if not pickle_ok:
         hf_kwargs["use_safetensors"] = True
     try:
-        hf_model = AutoModelForCausalLM.from_pretrained(
+        hf_model = from_pretrained(
             model_name_or_path,
             torch_dtype=dtype,
             trust_remote_code=trust_remote_code,
             revision=revision,
-            device_map="cpu",
+            # No device_map: transformers needs `accelerate` for one, and loads on
+            # CPU without it. The tensors move to `device` in the walk below. The
+            # call is transformers' own method, past the transformers_tnd hook.
             **hf_kwargs,
         )
     except OSError as exc:
@@ -2893,7 +3252,7 @@ def _load_via_hf(
             raise
         raise load_policy.UnsafeFormatRefused(
             f"{model_name_or_path}: no safetensors weights were found, and Hugging Face "
-            f"was told to read safetensors only ({type(exc).__name__}: {exc}). The other "
+            f"was told to read safetensors only ({type(exc).__name__}: {' '.join(str(exc).split())}). The other "
             f"weight format, pytorch_model*.bin, is a pickle file that can run code when "
             f"it is loaded. Convert the checkpoint to safetensors, or, if you trust it, "
             f"pass {load_policy.ALLOW_PICKLE_FLAG} (or set {load_policy.ALLOW_PICKLE_ENV}=1)."
@@ -2993,6 +3352,8 @@ def _load_via_hf(
             # only a requirement if EVERY path honours it.
             if v4_quant and ".attn.indexer." in tnd_key:
                 _indexer_params_loaded += 1
+        else:
+            _refuse_shape_mismatch(tnd_key, param, tensor, tp)
 
     _dsa_loaded = _load_dsa_indexer_for(model, hf_state, config, "hf_state")
     _assert_dsa_indexer_loaded(model, config, _dsa_loaded + _indexer_params_loaded)

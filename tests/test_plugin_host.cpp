@@ -239,6 +239,146 @@ TEST_F(PluginHost, AModelRootThatIsAFileOrDoesNotExistStopsStartup) {
   }
 }
 
+// ---- Start-up report and ready gate (posture.h) ------------------
+
+std::string posture_report() {
+  const size_t need = tnd_ph_posture_report(nullptr, 0);
+  std::string r(need + 1, '\0');
+  tnd_ph_posture_report(&r[0], r.size());
+  r.resize(need);
+  return r;
+}
+
+// With no config the report and the FINAL gate call open nothing, read nothing
+// and call nothing: every counter the step gate reads stays 0.
+TEST_F(PluginHost, WithNoConfigTheReadyGateCallsNothing) {
+  ASSERT_EQ(tnd_ph_load(TND_PH_ROLE_RANK, nullptr, why_, sizeof why_), TND_PH_OK);
+  EXPECT_EQ(tnd_ph_ready_gate(why_, sizeof why_), TND_PH_OK) << why_;
+  const std::string r = posture_report();
+  EXPECT_NE(r.find("\"schema\":\"tnd.posture.v0\""), std::string::npos) << r;
+  EXPECT_NE(r.find("\"config\":null"), std::string::npos) << r;
+  EXPECT_NE(r.find("\"ready_gates\":[]"), std::string::npos) << r;
+  EXPECT_EQ(tnd_ph_counter(TND_PH_COUNT_DLOPENS), 0u);
+  EXPECT_EQ(tnd_ph_counter(TND_PH_COUNT_CONFIG_READS), 0u);
+  EXPECT_EQ(tnd_ph_counter(TND_PH_COUNT_PROVIDER_CALLS), 0u);
+  EXPECT_EQ(tnd_ph_counter(TND_PH_COUNT_GATE_CALLS), 0u);
+}
+
+// The report names the selected provider of a kind with its plugin and path, and
+// carries the refusal of a refused plugin. A deposited fact appears under "facts";
+// text that is not JSON is not deposited.
+TEST_F(PluginHost, TheReportNamesProvidersRefusalsAndFacts) {
+  EXPECT_EQ(tnd_ph_posture_fact("flags", "{\"offline\":true,\"tp_size\":1}"), 1);
+  EXPECT_EQ(tnd_ph_posture_fact("broken", "{not json"), 0);
+  EXPECT_EQ(tnd_ph_posture_fact("", "1"), 0);
+  ASSERT_EQ(load(TND_PH_ROLE_RANK, "{\"version\":1,\"plugins\":[" +
+                                       entry("good", fx("kernels"), "\"kernels\"") + "," +
+                                       entry("old", fx("abi2"), "\"kernels\"") + "]}"),
+            TND_PH_OK)
+      << why_;
+  const std::string r = posture_report();
+  EXPECT_NE(r.find("\"stage\":\"selected\""), std::string::npos) << r;
+  EXPECT_NE(r.find("\"role\":\"rank\""), std::string::npos) << r;
+  EXPECT_NE(r.find("\"provider\":\"fx.kernels\""), std::string::npos) << r;
+  EXPECT_NE(r.find("\"path\":\"" + fx("kernels") + "\""), std::string::npos) << r;
+  EXPECT_NE(r.find("\"provider\":\"builtin.channel_security\""), std::string::npos) << r;
+  EXPECT_NE(r.find("abi_major 2"), std::string::npos) << r;
+  EXPECT_NE(r.find("\"facts\":{\"flags\":{\"offline\":true,\"tp_size\":1}}"), std::string::npos) << r;
+  EXPECT_EQ(r.find("broken"), std::string::npos) << r;
+  EXPECT_NE(r.find("\"identity\":null"), std::string::npos) << r;
+}
+
+// A gate that refuses at the end of the load stops start-up with its reason, and
+// every plugin is shut down (the fatal path of tnd_ph_load).
+TEST_F(PluginHost, AReadyGateThatRefusesAfterSelectionStopsStartup) {
+  Held lib(fx("gate"));
+  ASSERT_NE(lib.h, nullptr);
+  const unsigned long shutdowns = lib.fn<unsigned long (*)()>("fx_shutdown_count")();
+  EXPECT_EQ(load(TND_PH_ROLE_RANK, "{\"version\":1,\"plugins\":[" +
+                                       entry("fx", fx("gate"), "\"kernels\"",
+                                             ",\"config\":{\"refuse_at\":\"selected\"}") +
+                                       "]}"),
+            TND_PH_FATAL);
+  EXPECT_NE(std::string(why_).find("ready gate of fx"), std::string::npos) << why_;
+  EXPECT_NE(std::string(why_).find("selected stage"), std::string::npos) << why_;
+  EXPECT_NE(std::string(why_).find("the offline switch is off"), std::string::npos) << why_;
+  EXPECT_EQ(lib.fn<int (*)()>("fx_gate_calls")(), 1);
+  EXPECT_GT(lib.fn<size_t (*)()>("fx_gate_init_report_len")(), 0u) << "report() works in init";
+  EXPECT_EQ(lib.fn<unsigned long (*)()>("fx_shutdown_count")(), shutdowns + 1);
+  EXPECT_NE(table().find("START-UP STOPPED"), std::string::npos);
+  EXPECT_EQ(tnd_ph_ready_gate(why_, sizeof why_), TND_PH_FATAL) << "a stopped start stays stopped";
+  EXPECT_EQ(tnd_ph_counter(TND_PH_COUNT_PROVIDER_CALLS), 0u) << "a gate is not a provider call";
+}
+
+// A gate that passes at SELECTED and refuses at FINAL: the FINAL call returns
+// FATAL, the gate saw a fact deposited between the two, and no gate runs again.
+TEST_F(PluginHost, AReadyGateRunsOnceMoreBeforeReadyAndNeverAfter) {
+  Held lib(fx("gate"));
+  ASSERT_NE(lib.h, nullptr);
+  ASSERT_EQ(load(TND_PH_ROLE_RANK, "{\"version\":1,\"plugins\":[" +
+                                       entry("fx", fx("gate"), "\"kernels\"",
+                                             ",\"config\":{\"refuse_at\":\"final\"}") +
+                                       "]}"),
+            TND_PH_OK)
+      << why_;
+  auto calls = lib.fn<int (*)()>("fx_gate_calls");
+  auto stage = lib.fn<unsigned (*)()>("fx_gate_last_stage");
+  auto report = lib.fn<const char *(*)()>("fx_gate_report");
+  EXPECT_EQ(calls(), 1);
+  EXPECT_EQ(stage(), TND_POSTURE_STAGE_SELECTED);
+  EXPECT_NE(table().find("1 ready gate(s): fx"), std::string::npos) << table();
+  ASSERT_EQ(tnd_ph_posture_fact("loading", "{\"pickle_weights\":\"refused\"}"), 1);
+  EXPECT_EQ(tnd_ph_ready_gate(why_, sizeof why_), TND_PH_FATAL);
+  EXPECT_NE(std::string(why_).find("final stage"), std::string::npos) << why_;
+  EXPECT_EQ(calls(), 2);
+  EXPECT_EQ(stage(), TND_POSTURE_STAGE_FINAL);
+  EXPECT_NE(std::string(report()).find("\"pickle_weights\":\"refused\""), std::string::npos)
+      << report();
+  EXPECT_NE(std::string(report()).find("\"ready_gates\":[\"fx\"]"), std::string::npos) << report();
+  EXPECT_EQ(tnd_ph_ready_gate(why_, sizeof why_), TND_PH_FATAL);
+  EXPECT_EQ(calls(), 2) << "no gate runs after FINAL";
+  EXPECT_EQ(tnd_ph_counter(TND_PH_COUNT_GATE_CALLS), 2u);
+}
+
+// gate_ready outside an init is refused, and a passing gate lets FINAL pass once.
+// A gate that calls a tnd_ph_* function (here tnd_ph_posture_fact) on the thread
+// that holds the host lock gets the failure value back instead of a deadlock, and
+// the fact is not deposited.
+TEST_F(PluginHost, APassingGateLetsStartupGoOnAndGateReadyWorksOnlyInInit) {
+  Held lib(fx("gate"));
+  ASSERT_EQ(load(TND_PH_ROLE_RANK, "{\"version\":1,\"plugins\":[" +
+                                       entry("fx", fx("gate"), "\"kernels\"",
+                                             ",\"config\":{\"reenter\":\"1\"}") +
+                                       "]}"),
+            TND_PH_OK)
+      << why_;
+  EXPECT_EQ(lib.fn<int (*)()>("fx_gate_reenter")(), 0) << "-1: not called, -2: symbol not found";
+  EXPECT_EQ(tnd_ph_ready_gate(why_, sizeof why_), TND_PH_OK) << why_;
+  EXPECT_EQ(tnd_ph_ready_gate(why_, sizeof why_), TND_PH_OK) << why_;
+  EXPECT_EQ(lib.fn<int (*)()>("fx_gate_calls")(), 2);
+  EXPECT_EQ(lib.fn<int (*)()>("fx_gate_reenter")(), 0);
+  EXPECT_EQ(posture_report().find("fx_reenter"), std::string::npos) << posture_report();
+  // Outside a gate the same call works.
+  EXPECT_EQ(tnd_ph_posture_fact("fx_reenter", "true"), 1);
+}
+
+// The ready gate at process level, on the gate's replay: a gate that refuses ends
+// the process with exit status 2 and the reason on stderr.
+TEST_F(PluginHost, ARefusingReadyGateEndsTheReplayWithExitStatus2) {
+  const std::string cfg = write_config("{\"version\":1,\"plugins\":[" +
+                                       entry("fx", fx("gate"), "\"kernels\"",
+                                             ",\"config\":{\"refuse_at\":\"final\"}") +
+                                       "]}");
+  const std::string err = dir_ + "/replay.err";
+  const std::string run = "TND_PLUGIN_CONFIG=" + cfg + " " + TND_REPLAY_BIN +
+                          " --requests 4 >/dev/null 2>" + err;
+  EXPECT_EQ(exit_status(run), 2);
+  std::ifstream in(err);
+  const std::string said((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  EXPECT_NE(said.find("refused start-up at the final stage"), std::string::npos) << said;
+  EXPECT_NE(said.find("the offline switch is off"), std::string::npos) << said;
+}
+
 // The config-file rule at process level, on the gate's replay. With a
 // group-writable config named by TND_PLUGIN_CONFIG the process itself must end with exit status 2 and say why; with the same file at
 // mode 0644 it runs to the end and exits 0. The same rule on tnd-serve is
@@ -598,6 +738,43 @@ TEST_F(PluginHost, AnAdmissionStageOutsideTheRangeStopsStartup) {
       << why;
   EXPECT_NE(why.find("a configured admission provider has no fallback"), std::string::npos) << why;
   EXPECT_EQ(tnd_ph_provider(TND_KIND_ADMISSION, nullptr), nullptr);
+}
+
+// The work-budget table (work_budget.h) rides on the quota-stage admission
+// table, appended after v1.0. A plugin built against the 32-byte v1.0 table
+// still loads, and its last field is never read. A work-budget table on another
+// stage, or of another version, stops start-up (ADMISSION fails closed).
+TEST_F(PluginHost, TheWorkBudgetTableLoadsOnlyOnTheQuotaStage) {
+  ASSERT_EQ(load(TND_PH_ROLE_RANK, "{\"version\":1,\"plugins\":[" +
+                                       entry("fx", fx("adm_quota_v10"), "\"admission\"") + "]}"),
+            TND_PH_OK)
+      << why_;
+  const auto *v10 = static_cast<const tnd_admission_v1 *>(tnd_ph_admission(TND_ADMIT_STAGE_QUOTA, nullptr));
+  ASSERT_NE(v10, nullptr) << "a 32-byte v1.0 table still loads";
+  EXPECT_EQ(v10->struct_size, TND_ADMISSION_V1_MIN_SIZE);
+  tnd_ph_reset_for_test();
+  ASSERT_EQ(load(TND_PH_ROLE_RANK, "{\"version\":1,\"plugins\":[" +
+                                       entry("fx", fx("adm_quota_wb"), "\"admission\"") + "]}"),
+            TND_PH_OK)
+      << why_;
+  const auto *q = static_cast<const tnd_admission_v1 *>(tnd_ph_admission(TND_ADMIT_STAGE_QUOTA, nullptr));
+  ASSERT_NE(q, nullptr);
+  ASSERT_GE(q->struct_size, sizeof(tnd_admission_v1));
+  ASSERT_NE(q->work_budget, nullptr);
+  EXPECT_EQ(q->work_budget->version, TND_WORK_BUDGET_VERSION);
+  struct Case { const char *mode; const char *want; };
+  const Case refused[] = {
+      {"adm_id_wb", "names a work_budget table on stage 1; only the quota stage (2) may carry one"},
+      {"adm_quota_wb_bad", "work_budget table version 1, this engine reads 0"},
+  };
+  for (const Case &c : refused) {
+    tnd_ph_reset_for_test();
+    EXPECT_EQ(load(TND_PH_ROLE_RANK, "{\"version\":1,\"plugins\":[" +
+                                         entry("fx", fx(c.mode), "\"admission\"") + "]}"),
+              TND_PH_FATAL)
+        << c.mode;
+    EXPECT_NE(std::string(why_).find(c.want), std::string::npos) << c.mode << ": " << why_;
+  }
 }
 
 // #1090 (finding on #1045): a config that names an ADMISSION plugin the host
@@ -983,6 +1160,144 @@ TEST_F(PluginHost, ARefusedModelOpenRecordFailsTheOpenAndLeavesASeqGap) {
       << "the host counted every provider call the fixture saw";
 }
 
+// tnd_host_api.events: a plugin writes its own SECURITY and
+// ADMIN records. FX_EV_POST is an EVENTS provider subscribed to those two
+// classes that fails closed, and it posts through the table as a plugin does.
+struct PostFixture {
+  explicit PostFixture(const std::string &path)
+      : ev(path),
+        post(ev.lib.fn<uint32_t (*)(uint32_t, uint64_t, uint64_t, const void *, size_t)>("fx_post")),
+        subscribed(ev.lib.fn<uint32_t (*)(uint32_t)>("fx_subscribed")),
+        host_size(ev.lib.fn<uint32_t (*)()>("fx_events_host_size")),
+        tenant(ev.lib.fn<uint64_t (*)(unsigned long)>("fx_ev_tenant")),
+        byte0(ev.lib.fn<uint8_t (*)(unsigned long)>("fx_ev_byte0")) {}
+  EvFixture ev;
+  uint32_t (*post)(uint32_t, uint64_t, uint64_t, const void *, size_t);
+  uint32_t (*subscribed)(uint32_t);
+  uint32_t (*host_size)();
+  uint64_t (*tenant)(unsigned long);
+  uint8_t (*byte0)(unsigned long);
+};
+
+#define EV_POST_CONFIG() \
+  ("{\"version\":1,\"plugins\":[" + entry("fx", fx("ev_post"), "\"events\"", "") + "]}")
+
+TEST_F(PluginHost, APluginPostsItsOwnSecurityAndAdminRecordsInSeqOrder) {
+  PostFixture f(fx("ev_post"));
+  ASSERT_NE(f.post, nullptr);
+  ASSERT_EQ(load(TND_PH_ROLE_RANK, EV_POST_CONFIG()), TND_PH_OK) << why_;
+  EXPECT_EQ(f.host_size(), sizeof(tnd_events_host_v0));
+  EXPECT_EQ(f.subscribed(TND_EV_SECURITY), 1u);
+  EXPECT_EQ(f.subscribed(TND_EV_ADMIN), 1u);
+  EXPECT_EQ(f.subscribed(TND_EV_USAGE), 0u);
+  EXPECT_EQ(f.subscribed(200u), 0u) << "an unknown class is never subscribed";
+  const uint32_t sec = TND_EV_MAKE(TND_EV_SECURITY, TND_EV_CODE_PROVIDER + 1u);
+  const uint32_t adm = TND_EV_MAKE(TND_EV_ADMIN, TND_EV_CODE_PROVIDER + 2u);
+  const uint8_t a = 0xA1, b = 0xB2;
+  EXPECT_EQ(f.post(sec, 11, 7, &a, 1), TND_OK);
+  EXPECT_EQ(f.post(adm, 0, 0, &b, 1), TND_OK);
+  EXPECT_EQ(f.post(sec, 12, 7, nullptr, 0), TND_OK);
+  const unsigned long before = f.ev.count();
+  EXPECT_EQ(f.ev.pump(0), 3u);
+  ASSERT_EQ(f.ev.count(), before + 3);
+  // drain hands SECURITY first, then ADMIN, each class in seq order.
+  EXPECT_EQ(f.ev.kind(before), sec);
+  EXPECT_EQ(f.ev.seq(before), 0u);
+  EXPECT_EQ(f.tenant(before), 7u);
+  EXPECT_EQ(f.byte0(before), a);
+  EXPECT_EQ(f.ev.kind(before + 1), sec);
+  EXPECT_EQ(f.ev.seq(before + 1), 1u);
+  EXPECT_EQ(f.ev.kind(before + 2), adm);
+  EXPECT_EQ(f.ev.seq(before + 2), 0u);
+  EXPECT_EQ(f.byte0(before + 2), b);
+}
+
+TEST_F(PluginHost, APluginCannotPostAnEngineCodeOrAnotherClass) {
+  PostFixture f(fx("ev_post"));
+  ASSERT_NE(f.post, nullptr);
+  ASSERT_EQ(load(TND_PH_ROLE_RANK, EV_POST_CONFIG()), TND_PH_OK) << why_;
+  const uint64_t written = tnd_ph_events_written();
+  char big[TND_EV_PAYLOAD_BYTES + 1] = {0};
+  EXPECT_EQ(f.post(TND_EV_SEC_ADMIT_REJECT, 0, 0, nullptr, 0), TND_E_INVALID) << "an engine code";
+  EXPECT_EQ(f.post(TND_EV_ADMIN_MODEL_OPEN, 0, 0, nullptr, 0), TND_E_INVALID) << "an engine code";
+  for (uint32_t cls : {uint32_t(TND_EV_USAGE), uint32_t(TND_EV_FAULT), uint32_t(TND_EV_OPERATIONS),
+                       uint32_t(TND_EV_KV), 0u, 99u})
+    EXPECT_EQ(f.post(TND_EV_MAKE(cls, TND_EV_CODE_PROVIDER), 0, 0, nullptr, 0), TND_E_INVALID)
+        << "class " << cls;
+  const uint32_t sec = TND_EV_MAKE(TND_EV_SECURITY, TND_EV_CODE_PROVIDER);
+  EXPECT_EQ(f.post(sec, 0, 0, big, sizeof big), TND_E_INVALID) << "a payload larger than the record";
+  EXPECT_EQ(f.post(sec, 0, 0, nullptr, 3), TND_E_INVALID) << "bytes promised, none given";
+  EXPECT_EQ(tnd_ph_events_written(), written) << "nothing was written";
+  // No seq was used: the next good record is seq 0 of its class.
+  EXPECT_EQ(f.post(sec, 0, 0, big, TND_EV_PAYLOAD_BYTES), TND_OK);
+  const unsigned long before = f.ev.count();
+  EXPECT_EQ(f.ev.pump(0), 1u);
+  EXPECT_EQ(f.ev.seq(before), 0u);
+  EXPECT_EQ(f.ev.dropped(TND_EV_SECURITY), 0u);
+}
+
+TEST_F(PluginHost, APluginPostToAFullFailClosedShareIsDeniedAndLeavesAGap) {
+  PostFixture f(fx("ev_post"));
+  ASSERT_NE(f.post, nullptr);
+  ASSERT_EQ(load(TND_PH_ROLE_RANK, EV_POST_CONFIG()), TND_PH_OK) << why_;
+  const uint32_t adm = TND_EV_MAKE(TND_EV_ADMIN, TND_EV_CODE_PROVIDER);
+  tnd::plugin_host::EventBus::get().set_share_capacity(TND_EV_ADMIN, 1);
+  EXPECT_EQ(f.post(adm, 0, 0, nullptr, 0), TND_OK);      // seq 0
+  EXPECT_EQ(f.post(adm, 0, 0, nullptr, 0), TND_E_DENIED); // seq 1, refused
+  const unsigned long before = f.ev.count();
+  EXPECT_EQ(f.ev.pump(0), 1u);
+  EXPECT_EQ(f.post(adm, 0, 0, nullptr, 0), TND_OK);      // seq 2
+  EXPECT_EQ(f.ev.pump(0), 1u);
+  ASSERT_EQ(f.ev.count(), before + 2);
+  EXPECT_EQ(f.ev.seq(before), 0u);
+  EXPECT_EQ(f.ev.seq(before + 1), 2u) << "the refused record used seq 1: a gap of one";
+  EXPECT_EQ(f.ev.dropped(TND_EV_ADMIN), 1u);
+}
+
+TEST_F(PluginHost, APluginPostWithNoSubscriberWritesNothing) {
+  PostFixture f(fx("ev_post"));
+  ASSERT_NE(f.post, nullptr);
+  ASSERT_EQ(load(TND_PH_ROLE_RANK, EV_POST_CONFIG()), TND_PH_OK) << why_;
+  tnd::plugin_host::EventBus::get().attach(nullptr, nullptr);  // the provider is gone
+  const uint64_t written = tnd_ph_events_written();
+  EXPECT_EQ(f.subscribed(TND_EV_ADMIN), 0u);
+  EXPECT_EQ(f.post(TND_EV_MAKE(TND_EV_ADMIN, TND_EV_CODE_PROVIDER), 0, 0, nullptr, 0), TND_OK)
+      << "no subscriber: nothing to refuse";
+  EXPECT_EQ(tnd_ph_events_written(), written);
+}
+
+// Every model open leaves an admin record, also when the builtin reader opens
+// it (no MODEL_SOURCE configured). Before this, only a provider's open did.
+TEST_F(PluginHost, ABuiltinModelOpenPostsOneAdminRecord) {
+  PostFixture f(fx("ev_post"));
+  ASSERT_NE(f.post, nullptr);
+  ASSERT_EQ(load(TND_PH_ROLE_RANK, EV_POST_CONFIG()), TND_PH_OK) << why_;
+  char root[256] = {0};
+  ASSERT_EQ(tnd_ph_model_open("org/model", "main", root, sizeof root, why_, sizeof why_), TND_PH_OK)
+      << why_;
+  const unsigned long before = f.ev.count();
+  EXPECT_EQ(f.ev.pump(0), 1u);
+  ASSERT_EQ(f.ev.count(), before + 1);
+  EXPECT_EQ(f.ev.kind(before), static_cast<uint32_t>(TND_EV_ADMIN_MODEL_OPEN));
+  EXPECT_EQ(f.byte0(before), static_cast<uint8_t>('o')) << "the payload is the URI";
+  // A full fail-closed ADMIN share stops the builtin open too.
+  tnd::plugin_host::EventBus::get().set_share_capacity(TND_EV_ADMIN, 0);
+  EXPECT_EQ(tnd_ph_model_open("org/model", "main", root, sizeof root, why_, sizeof why_),
+            TND_PH_FATAL);
+  EXPECT_NE(std::string(why_).find("admin event was refused"), std::string::npos) << why_;
+}
+
+TEST_F(PluginHost, ABuiltinModelOpenWithNoSubscriberWritesNothing) {
+  ASSERT_EQ(load(TND_PH_ROLE_RANK,
+                 "{\"version\":1,\"plugins\":[" + entry("fx", fx("kernels"), "\"kernels\"", "") + "]}"),
+            TND_PH_OK)
+      << why_;
+  const uint64_t written = tnd_ph_events_written();
+  char root[256] = {0};
+  EXPECT_EQ(tnd_ph_model_open("org/model", "main", root, sizeof root, why_, sizeof why_), TND_PH_OK);
+  EXPECT_EQ(tnd_ph_events_written(), written);
+}
+
 // A provider that subscribes to every class, collecting what drain hands it.
 struct Collect {
   std::vector<tnd_event> got;
@@ -1284,3 +1599,57 @@ TEST(EventBus, SharesHaveRoomFromAttachAZeroShareNeverWaitsAndFaultNeverBlocks) 
 }
 
 }  // namespace
+
+// Review of #1395/#1396: a record refused by a full share and followed by no
+// other record. The pump still calls drain, with no records, when a drop count
+// moved since the last call, so the provider sees the loss (events.h,
+// TND_EV_DRAIN_ON_DROP). With nothing new, an empty pump still makes no call.
+TEST(EventBus, ALossWithNothingQueuedStillReachesDrainWithNoRecords) {
+  using tnd::plugin_host::EventBus;
+  Collect c(TND_EV_OVERFLOW_FAIL_CLOSED);
+  EventBus bus;
+  bus.attach(&c.table, &c);
+  bus.size(small_sizing());
+  bus.set_share_capacity(TND_EV_SECURITY, 0);
+  EXPECT_FALSE(bus.post(TND_EV_SEC_ADMIT_REJECT, 0, 0, nullptr, 0));
+  EXPECT_EQ(bus.pump(0), 0u);
+  ASSERT_EQ(c.strides.size(), 1u) << "the moved drop count is handed over";
+  EXPECT_TRUE(c.got.empty());
+  EXPECT_EQ(c.dropped[TND_EV_SECURITY], 1u);
+  EXPECT_EQ(bus.pump(0), 0u);
+  EXPECT_EQ(c.strides.size(), 1u) << "no new loss, nothing queued: no call";
+}
+
+// "required": true makes a refusal of any kind stop start-up:
+// an audit plug-in that fails init must not leave the engine serving with no
+// record. Without the key, the same refusal only falls back to the builtin.
+TEST_F(PluginHost, ARequiredPluginThatIsRefusedStopsStartup) {
+  EXPECT_EQ(load(TND_PH_ROLE_RANK,
+                 "{\"version\":1,\"plugins\":[" + entry("fx", fx("abi2"), "\"kernels\"") + "]}"),
+            TND_PH_OK)
+      << why_;
+  tnd_ph_reset_for_test();
+  EXPECT_EQ(load(TND_PH_ROLE_RANK, "{\"version\":1,\"plugins\":[" +
+                                           entry("fx", fx("abi2"), "\"kernels\"", ",\"required\":true") +
+                                           "]}"),
+            TND_PH_FATAL);
+  EXPECT_NE(std::string(why_).find("required plugin fx"), std::string::npos) << why_;
+  tnd_ph_reset_for_test();
+  EXPECT_EQ(load(TND_PH_ROLE_RANK, "{\"version\":1,\"plugins\":[" +
+                                           entry("fx", dir_ + "/missing.so", "\"kernels\"",
+                                                 ",\"required\":true") +
+                                           "]}"),
+            TND_PH_FATAL);
+  tnd_ph_reset_for_test();
+  EXPECT_EQ(load(TND_PH_ROLE_RANK, "{\"version\":1,\"plugins\":[" +
+                                           entry("fx", fx("kernels"), "\"kernels\"", ",\"required\":true") +
+                                           "]}"),
+            TND_PH_OK)
+      << "a required plugin that loads is fine: " << why_;
+  tnd_ph_reset_for_test();
+  EXPECT_EQ(load(TND_PH_ROLE_RANK, "{\"version\":1,\"plugins\":[" +
+                                           entry("fx", fx("kernels"), "\"kernels\"", ",\"required\":1") +
+                                           "]}"),
+            TND_PH_FATAL)
+      << "required must be a boolean";
+}

@@ -20,6 +20,7 @@ Part of the V4.1-Flash 8x B300 placement work, Phase 1.
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 from dataclasses import dataclass
 
@@ -27,7 +28,8 @@ import torch
 
 from tnd.models.deepseek_v41 import V41Config, layer_roles
 
-__all__ = ["RankBudget", "kv_bytes_per_token", "v41_cache_spec", "rank_budget", "rank_weight_bytes",
+__all__ = ["RankBudget", "decode_graph_pool_bytes", "graph_budget_bytes",
+           "kv_bytes_per_token", "v41_cache_spec", "rank_budget", "rank_weight_bytes",
            "runtime_reserve_bytes", "window_plane_pool_bytes"]
 
 # What the engine's start-up memory measurement (`model_runner._measure_memory`) holds back
@@ -49,6 +51,33 @@ DECODE_GRAPH_BYTES_PER_ROW_TOKEN = 1178 * 10**6 / (128 * 32768)
 RUNTIME_BYTES = int(1.47e9)
 
 
+def decode_graph_pool_bytes(max_batch: int, max_ctx: int) -> int:
+    """Estimated VRAM bytes for a V4.1 decode-graph bank covering up to ``max_batch`` rows
+    and ``max_ctx`` tokens of context (sized by its largest graph, matching
+    ``runtime_reserve_bytes``)."""
+    rows = max(0, int(max_batch))
+    ctx = max(0, int(max_ctx))
+    return int(DECODE_GRAPH_BYTES_PER_ROW_TOKEN * rows * ctx)
+
+
+def graph_budget_bytes(kv_pool_bytes: int | None, *, frac: float | None = None) -> int | None:
+    """VRAM byte budget available to the auto-derived decode-graph context ladder, or ``None``
+    when ``kv_pool_bytes`` is unavailable or non-positive. ``frac`` defaults to the
+    auto-config share (`tnd.config.v41_graph_budget_frac_decision`)."""
+    if kv_pool_bytes is None:
+        return None
+    kv = int(kv_pool_bytes)
+    if kv <= 0:
+        return None
+    if frac is None:
+        from tnd.config import v41_graph_budget_frac_decision
+        frac = v41_graph_budget_frac_decision()[0]
+    f = float(frac)
+    if not math.isfinite(f) or f <= 0.0 or f > 1.0:
+        raise ValueError(f"graph budget frac={f!r}; expected a float in (0, 1]")
+    return int(kv * f)
+
+
 def runtime_reserve_bytes(prefill_rows: int, *, decode_rows: int = 0, decode_ctx: int = 0,
                           chunk_rows: int = 0, chunk_decode_rows: int = 0,
                           chunk_ctx: int = 0) -> dict:
@@ -64,7 +93,7 @@ def runtime_reserve_bytes(prefill_rows: int, *, decode_rows: int = 0, decode_ctx
     On 4x B200 the budget without these lines predicted 960,943 KV slots per rank; the engine
     measured 677,120 (-30%). With them it predicts within 0.5% of the measurement."""
     prefill = PREFILL_LINE_BYTES + PREFILL_ROW_BYTES * int(prefill_rows) + PREFILL_MISS_BYTES
-    decode = DECODE_GRAPH_BYTES_PER_ROW_TOKEN * int(decode_rows) * int(decode_ctx)
+    decode = decode_graph_pool_bytes(decode_rows, decode_ctx)
     chunk = 0
     if chunk_rows > 0:
         chunk = (PREFILL_LINE_BYTES + PREFILL_ROW_BYTES * int(chunk_rows)
@@ -76,6 +105,7 @@ def runtime_reserve_bytes(prefill_rows: int, *, decode_rows: int = 0, decode_ctx
 
 # Parameter-name fragments -> the budget line they belong to, first match wins.
 _GROUPS = (
+    ("mtp.", "dspark_draft"),
     ("ffn.experts_stacked", "routed_experts"),
     ("ffn.experts.", "routed_experts"),
     ("ffn.shared_experts", "shared_experts"),
@@ -107,12 +137,14 @@ def _ep_env(world: int, rank: int):
 
 
 def rank_weight_bytes(cfg: V41Config, world: int = 1, rank: int = 0,
-                      dense_fp8: bool = False) -> dict:
+                      dense_fp8: bool = False, dspark: bool = False) -> dict:
     """Bytes of one EP rank's weights, by budget line, plus ``"total"``.
 
     ``world > 1`` shards the routed experts (``world`` must divide the expert
     count) and the Engram tables' rows ``world`` ways, as an EP rank holds them.
-    The DSpark draft stages are not in TND's tree yet and are not counted.
+    When ``dspark=True``, the replicated DSpark draft stages (``mtp.*``) are
+    built on meta and counted under ``"dspark_draft"``; default ``False`` keeps
+    the backbone-only budget unchanged.
     """
     from tnd.models.deepseek_v41_engram import EngramLayout, NgramHasher
     from tnd.models.deepseek_v41_model import V41Model
@@ -126,7 +158,7 @@ def rank_weight_bytes(cfg: V41Config, world: int = 1, rank: int = 0,
     with _ep_env(world, rank), torch.device("meta"):
         tree = V41Model(cfg, hasher, max_batch_size=1, max_seq_len=cfg.window_size * 2,
                         stacked_experts=world > 1, engram_shard=(rank, world),
-                        dense_fp8=dense_fp8)
+                        dense_fp8=dense_fp8, load_dspark=dspark)
     out: dict = {}
     named = list(tree.named_parameters()) + [
         (n, b) for n, b in tree.named_buffers() if not n.startswith("freqs_")]
@@ -137,21 +169,21 @@ def rank_weight_bytes(cfg: V41Config, world: int = 1, rank: int = 0,
     return out
 
 
-def v41_cache_spec(cfg: V41Config, *, window_planes: int = 0):
-    """DeepSeek-V4.1's cache spec (`tnd.kv_spec`), as `V41PagedRunner` allocates
-    it today:
+def v41_cache_spec(cfg: V41Config, *, window_planes: int = 0, kv_fp4: bool = False):
+    """DeepSeek-V4.1's cache spec (`tnd.kv_spec`), as `V41PagedRunner` allocates it:
 
     - ``window``: every layer's window K/V for every token slot, e4m3 values with
       one UE8M0 scale per 32 (`tnd.kv_spec.FP8_B32`, `V41WindowStore`); in the
       plane store, outside the blocks, under window planes;
-    - ``entries_r{r}``: the compressed KV of the layers at ratio r, bf16. The
-      reference stores it as FP4 with an e4m3 scale per 16 values
-      (``fp4_act_quant(latent, 16, True, scale_dtype=float8_e4m3fn)``,
-      `deepseek_v4_quant.fp4_act_quant_e4m3`); that format is plan-2026-11-17 S4;
+    - ``entries_r{r}``: the compressed KV of the layers at ratio r. Default bf16;
+      with ``kv_fp4=True`` (``TND_V41_KV_FP4=1``), packed `FP4_E4M3` (E2M1 nibbles +
+      one e4m3 scale per 16 values, 288 B/entry at D=512);
     - ``pending_r{r}``: the open group's two fp32 rows of ``ratio - 1`` tokens;
-    - ``index_keys_r{r}``: the indexer keys of the layers that own them, bf16;
+    - ``index_keys_r{r}``: the indexer keys of the layers that own them. Default
+      bf16; with ``kv_fp4=True``, packed `MXFP4` (E2M1 nibbles + one UE8M0 scale
+      per 32 values, 68 B/entry at D_idx=128);
     - ``token_ids``: one int64 per token slot."""
-    from tnd.kv_spec import FP8_B32, FP32, INT64, CacheSpec, LaneSpec
+    from tnd.kv_spec import FP4_E4M3, FP8_B32, FP32, INT64, MXFP4, CacheSpec, LaneSpec
     roles = [r for r in layer_roles(cfg) if not r.is_draft]
     lanes = [LaneSpec("window", len(roles), cfg.head_dim, format=FP8_B32,
                       space="planes" if window_planes else "blocks")]
@@ -166,27 +198,36 @@ def v41_cache_spec(cfg: V41Config, *, window_planes: int = 0):
         if r.index_source and r.index_keys_from == r.layer:
             keys[r.ratio] = keys.get(r.ratio, 0) + 1
     for ratio, n in sorted(comp.items()):
-        lanes.append(LaneSpec(f"entries_r{ratio}", n, cfg.head_dim, ratio=ratio,
-                              dtype=torch.bfloat16,
-                              note="reference: fp4 e2m1, e4m3 scale per 16 (S4)"))
+        if kv_fp4:
+            lanes.append(LaneSpec(f"entries_r{ratio}", n, cfg.head_dim, format=FP4_E4M3,
+                                  ratio=ratio))
+        else:
+            lanes.append(LaneSpec(f"entries_r{ratio}", n, cfg.head_dim, ratio=ratio,
+                                  dtype=torch.bfloat16,
+                                  note="packed FP4_E4M3 available behind TND_V41_KV_FP4=1"))
     for ratio, n in sorted(pend.items()):
         lanes.append(LaneSpec(f"pending_r{ratio}", n, cfg.head_dim, format=FP32, ratio=0,
                               fixed_entries=2 * (ratio - 1)))
     for ratio, n in sorted(keys.items()):
-        lanes.append(LaneSpec(f"index_keys_r{ratio}", n, cfg.index_head_dim, ratio=ratio,
-                              dtype=torch.bfloat16))
+        if kv_fp4:
+            lanes.append(LaneSpec(f"index_keys_r{ratio}", n, cfg.index_head_dim, format=MXFP4,
+                                  ratio=ratio))
+        else:
+            lanes.append(LaneSpec(f"index_keys_r{ratio}", n, cfg.index_head_dim, ratio=ratio,
+                                  dtype=torch.bfloat16,
+                                  note="packed MXFP4 available behind TND_V41_KV_FP4=1"))
     lanes.append(LaneSpec("token_ids", 1, 1, format=INT64))
     return CacheSpec("v41", tuple(lanes), model_owned=True)
 
 
-def kv_bytes_per_token(cfg: V41Config, block_size: int = 128) -> dict:
-    """Bytes the paged runner's arenas hold per token slot, by arena, as allocated
-    today (``V41PagedRunner``), plus ``"total"``.
+def kv_bytes_per_token(cfg: V41Config, block_size: int = 128, kv_fp4: bool = False) -> dict:
+    """Bytes the paged runner's arenas hold per token slot, by arena
+    (``V41PagedRunner``), plus ``"total"``.
 
-    The window arena keeps every layer's window K/V for EVERY slot, although
-    only a sequence's last ``sliding_window`` positions are ever read. That is
-    the inherited V4 layout. It is most of the total. It is stored as FP8 with a
-    scale byte per 32 values (``deepseek_v41_window.V41WindowStore``, lossless).
+    With ``kv_fp4=True`` (``TND_V41_KV_FP4=1``), compressed entries use packed
+    ``FP4_E4M3`` (``D/2 + D/16`` B/entry) and index keys use packed ``MXFP4``
+    (``D_idx/2 + D_idx/32`` B/entry): on V4.1-Flash that is 720 + 170 = 890 B/tok
+    (994 B/tok with pending groups and token ids, vs 3,304 B/tok bf16).
     """
     from tnd.models.deepseek_v41_window import V41WindowStore
     roles = [r for r in layer_roles(cfg) if not r.is_draft]
@@ -194,11 +235,13 @@ def kv_bytes_per_token(cfg: V41Config, block_size: int = 128) -> dict:
     comp = keys = pend = 0.0
     for r in roles:
         if r.kv_source:
-            comp += cfg.head_dim * 2 / r.ratio
+            entry_b = (cfg.head_dim // 2 + cfg.head_dim // 16) if kv_fp4 else cfg.head_dim * 2
+            comp += entry_b / r.ratio
             if r.ratio > 1:
                 pend += 2 * (r.ratio - 1) * cfg.head_dim * 4 / block_size
         if r.index_source and r.index_keys_from == r.layer:
-            keys += cfg.index_head_dim * 2 / r.ratio
+            key_b = (cfg.index_head_dim // 2 + cfg.index_head_dim // 32) if kv_fp4 else cfg.index_head_dim * 2
+            keys += key_b / r.ratio
     out = {"window": window, "compressed": comp, "index_keys": keys,
            "pending_groups": pend, "token_ids": 8}
     out["total"] = sum(out.values())
@@ -232,7 +275,8 @@ def window_plane_pool_bytes(cfg: V41Config, window_planes: int) -> int:
 def rank_budget(cfg: V41Config, world: int, usable_bytes: int, *, rank: int = 0,
                 max_tokens: int = 8192, reserve_bytes: int = 20 * 10**9,
                 block_size: int = 128, window_planes: int = 0,
-                engram_offload: bool = False, dense_fp8: bool = False) -> RankBudget:
+                engram_offload: bool = False, dense_fp8: bool = False,
+                kv_fp4: bool = False, dspark: bool = False) -> RankBudget:
     """This rank's budget. ``max_tokens`` bounds the tokens of one step (it sizes
     the EP buffers). ``reserve_bytes`` covers activations, CUDA graphs and the
     runtime's own memory (serve passes `runtime_reserve_bytes`).
@@ -245,12 +289,14 @@ def rank_budget(cfg: V41Config, world: int, usable_bytes: int, *, rank: int = 0,
     (``EngramTable(offload=True)``): their bytes move from the GPU's weights to ``host``.
     At EP2 that is 101 GB of a rank's 263.8 GB.
 
+    ``dspark=True`` includes the replicated DSpark draft stages (``mtp.*``).
+
     Raises ``ValueError`` when the weights, buffers, reserve and plane pool leave
     no room for the KV arenas, before anything is loaded.
     """
     from tnd._ep_runner import ep_dispatcher_slab_bytes
 
-    w = rank_weight_bytes(cfg, world, rank, dense_fp8=dense_fp8)
+    w = rank_weight_bytes(cfg, world, rank, dense_fp8=dense_fp8, dspark=dspark)
     host = w.get("engram_tables", 0) if engram_offload else 0
     gpu_weights = w["total"] - host
     ep = ep_dispatcher_slab_bytes(world, cfg.n_activated_experts, cfg.dim,
@@ -263,7 +309,7 @@ def rank_budget(cfg: V41Config, world: int, usable_bytes: int, *, rank: int = 0,
             f"{gpu_weights / 1e9:.1f} GB{' (Engram in host memory)' if host else ''} + EP buffers {ep / 1e9:.1f} GB + reserve "
             f"{reserve_bytes / 1e9:.1f} GB + window planes {pool / 1e9:.1f} GB "
             f"> usable {usable_bytes / 1e9:.1f} GB per GPU")
-    parts = kv_bytes_per_token(cfg, block_size)
+    parts = kv_bytes_per_token(cfg, block_size, kv_fp4=kv_fp4)
     per_tok = parts["total"] - (parts["window"] if window_planes else 0)
     return RankBudget(int(usable_bytes), gpu_weights, ep, int(reserve_bytes), kv,
                       int(kv // per_tok), w, pool, host)

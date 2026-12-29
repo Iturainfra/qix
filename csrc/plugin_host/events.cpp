@@ -79,6 +79,7 @@ void EventBus::attach(const tnd_events_v1 *prov, void *ctx) {
       seq_[c].store(0, std::memory_order_relaxed);
       dropped_[c].store(0, std::memory_order_relaxed);
       collected_ns_[c].store(now, std::memory_order_relaxed);
+      handed_dropped_[c] = 0;
     }
     for (uint32_t c : {static_cast<uint32_t>(TND_EV_SECURITY), static_cast<uint32_t>(TND_EV_ADMIN)})
       if ((mask & TND_EV_SUBSCRIBE(c)) != 0) shares_[c].resize(load_time_share());
@@ -312,12 +313,19 @@ size_t EventBus::pump(size_t max_events) {
     for (uint32_t c = 0; c < TND_EV_N_CLASSES; ++c)
       if (collected[c]) collected_ns_[c].store(now, std::memory_order_relaxed);
   };
-  if (batch_.empty()) {
+  uint64_t dropped[TND_EV_N_CLASSES];
+  bool moved = false;
+  for (size_t c = 0; c < TND_EV_N_CLASSES; ++c) {
+    dropped[c] = dropped_[c].load(std::memory_order_relaxed);
+    moved = moved || dropped[c] != handed_dropped_[c];
+  }
+  // Nothing queued and no new loss: no call. A loss with nothing queued after
+  // it still reaches the provider (n == 0), so a record refused by a full
+  // share and followed by no other record is not lost without a trace.
+  if (batch_.empty() && !moved) {
     stamp();
     return 0;
   }
-  uint64_t dropped[TND_EV_N_CLASSES];
-  for (size_t c = 0; c < TND_EV_N_CLASSES; ++c) dropped[c] = dropped_[c].load(std::memory_order_relaxed);
   // Plan P14 of the plugin host: count the provider call before making it. This
   // runs on the provider's own thread and only with a provider attached.
   tnd_ph_count_call(TND_KIND_EVENTS);
@@ -325,6 +333,7 @@ size_t EventBus::pump(size_t max_events) {
   // (tnd_event_at), so a later, wider record still reads.
   prov_->drain(ctx_, batch_.data(), batch_.size(), static_cast<uint32_t>(sizeof(tnd_event)), dropped,
                TND_EV_N_CLASSES);
+  for (size_t c = 0; c < TND_EV_N_CLASSES; ++c) handed_dropped_[c] = dropped[c];
   {
     // A place is free once drain has returned with its record.
     std::lock_guard<std::mutex> lk(mu_);

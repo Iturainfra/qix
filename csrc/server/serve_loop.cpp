@@ -33,6 +33,41 @@ std::atomic<int64_t> g_served_steps{0};
 
 int64_t served_step_count() { return g_served_steps.load(std::memory_order_relaxed); }
 
+#ifdef TND_TESTING
+namespace {
+
+// The rank-failure fault seam. Test builds only: the hook is set by
+// tests/fault/, which owns every fault action. ServeLoop only names the point.
+std::mutex g_fault_mu;
+FaultHookFn g_fault_hook;
+
+void maybe_fire_fault_point(const char *point, int32_t rank, int64_t step) {
+  FaultHookFn cb;
+  {
+    std::lock_guard<std::mutex> lk(g_fault_mu);
+    cb = g_fault_hook;
+  }
+  if (cb) cb(point, rank, step);
+}
+
+}  // namespace
+
+void set_fault_hook_for_test(FaultHookFn fn) {
+  std::lock_guard<std::mutex> lk(g_fault_mu);
+  g_fault_hook = std::move(fn);
+}
+
+void reset_fault_hook_for_test() {
+  std::lock_guard<std::mutex> lk(g_fault_mu);
+  g_fault_hook = nullptr;
+}
+
+#define TND_FAULT_POINT(point_name, rank_val, step_val) \
+  ::tnd::server::maybe_fire_fault_point((point_name), (rank_val), (step_val))
+#else
+#define TND_FAULT_POINT(point_name, rank_val, step_val) ((void)0)
+#endif
+
 // ---------------------------------------------------------------------------
 // TND_SERVE_PROFILE step-decomposition profiler.
 //
@@ -873,8 +908,10 @@ ServeLoop::ServeLoop(ServeConfig cfg, ForwardSampleFn forward, DecodeFn decode,
     const long age = env_int("TND_LPM_AGE_STEPS");
     const char *hold = std::getenv("TND_LPM_HOLD");
     const bool want_hold = hold && hold[0] == '1';
-    if ((age > 0 || want_hold) && !engine_.lpm_scheduling_enabled()) {
-      std::fprintf(stderr, TND_TAG_SCHED_ADMIT "[tnd] TND_LPM_AGE_STEPS / TND_LPM_HOLD IGNORED: LPM scheduling is off\n");
+    const char *la = std::getenv("TND_LPM_LINEAR_AGING");
+    const bool want_linear_aging = la && la[0] == '1';
+    if ((age > 0 || want_hold || want_linear_aging) && !engine_.lpm_scheduling_enabled()) {
+      std::fprintf(stderr, TND_TAG_SCHED_ADMIT "[tnd] TND_LPM_AGE_STEPS / TND_LPM_HOLD / TND_LPM_LINEAR_AGING IGNORED: LPM scheduling is off\n");
     } else {
       if (age > 0) {
         engine_.set_lpm_age_steps(static_cast<int32_t>(std::min<long>(age, 1L << 30)));
@@ -883,6 +920,29 @@ ServeLoop::ServeLoop(ServeConfig cfg, ForwardSampleFn forward, DecodeFn decode,
       if (want_hold) {
         engine_.set_lpm_hold(true);
         std::fprintf(stderr, TND_TAG_SCHED_ADMIT "[tnd] LPM hold ENABLED\n");
+      }
+      if (want_linear_aging) {
+        engine_.set_lpm_linear_aging(true);
+        std::fprintf(stderr, TND_TAG_SCHED_ADMIT "[tnd] LPM linear aging ENABLED (TND_LPM_LINEAR_AGING=1; stationary keys)\n");
+      }
+    }
+    // Opt-in GPU-fit row-bound arrival order and row-bound fair-share aging
+    // (default off; require fit cap, prefix caching, and LPM/stay set).
+    if (const char *gf = std::getenv("TND_KV_GPU_FIT_ARRIVAL_ORDER"); gf && gf[0] == '1') {
+      if (engine_.fit_cap() && cfg_.enable_caching &&
+          (engine_.lpm_scheduling_enabled() || engine_.kv_stay_set())) {
+        engine_.set_kv_gpu_fit_arrival_order(true);
+        std::fprintf(stderr, TND_TAG_SCHED_ADMIT "[tnd] GPU-fit row-bound arrival order ENABLED (TND_KV_GPU_FIT_ARRIVAL_ORDER=1)\n");
+      } else {
+        std::fprintf(stderr, TND_TAG_SCHED_ADMIT "[tnd] TND_KV_GPU_FIT_ARRIVAL_ORDER=1 IGNORED: needs fit cap, prefix caching, and LPM or stay set\n");
+      }
+    }
+    if (const char *rb = std::getenv("TND_KV_ROW_BOUND_AGING"); rb && rb[0] == '1') {
+      if (engine_.fit_cap() && cfg_.enable_caching && engine_.lpm_scheduling_enabled()) {
+        engine_.set_kv_row_bound_aging(true);
+        std::fprintf(stderr, TND_TAG_SCHED_ADMIT "[tnd] KV row-bound aging ENABLED (TND_KV_ROW_BOUND_AGING=1; m_eff = min(m_kv, max_num_seqs))\n");
+      } else {
+        std::fprintf(stderr, TND_TAG_SCHED_ADMIT "[tnd] TND_KV_ROW_BOUND_AGING=1 IGNORED: needs fit cap, prefix caching, and LPM scheduling\n");
       }
     }
     // Opt-in bounded prefix-cohort co-admission. Default OFF
@@ -968,20 +1028,38 @@ ServeLoop::ServeLoop(ServeConfig cfg, ForwardSampleFn forward, DecodeFn decode,
   {
     const char *ev = std::getenv("TND_KV_EVICTION");
     if (ev && std::strcmp(ev, "lrfu") == 0) {
+      // TND_KV_EVICTION_HALF_LIFE: a number pins H in steps; the word
+      // "adaptive" derives H online from KvDemand (opt-in, unmeasured on a
+      // GPU; serve.py publishes it from tnd.config's
+      // eviction_adaptive_half_life_decision); unset keeps the fixed H of
+      // develop (BlockManager's half_life_ default).
       if (const char *hl = std::getenv("TND_KV_EVICTION_HALF_LIFE"); hl && hl[0] != '\0') {
-        char *end = nullptr;
-        const double v = std::strtod(hl, &end);
-        if (end != hl && *end == '\0' && std::isfinite(v) && v > 0.0)
-          engine_.set_eviction_half_life(v);
-        else
-          std::fprintf(stderr, TND_TAG_SCHED_KV "[tnd] TND_KV_EVICTION_HALF_LIFE='%s' IGNORED: need a number of steps > 0\n", hl);
+        if (std::strcmp(hl, "adaptive") == 0) {
+          engine_.set_eviction_adaptive_half_life(true);
+        } else {
+          char *end = nullptr;
+          const double v = std::strtod(hl, &end);
+          if (end != hl && *end == '\0' && std::isfinite(v) && v > 0.0)
+            engine_.set_eviction_half_life(v);
+          else
+            std::fprintf(stderr, TND_TAG_SCHED_KV "[tnd] TND_KV_EVICTION_HALF_LIFE='%s' IGNORED: need a number of steps > 0 or 'adaptive'\n", hl);
+        }
       }
       if (const char *dp = std::getenv("TND_KV_EVICTION_DEPTH"); dp && dp[0] == '0')
         engine_.set_eviction_depth(false);
       engine_.set_eviction_policy("lrfu");
-      std::fprintf(stderr,
-                   TND_TAG_SCHED_KV "[tnd] KV eviction: LRFU, half-life %g steps, depth term %s\n",
-                   engine_.eviction_half_life(), engine_.eviction_depth() ? "on" : "off");
+      if (engine_.eviction_adaptive_half_life())
+        std::fprintf(stderr,
+                     TND_TAG_SCHED_KV "[tnd] KV eviction: LRFU, half-life adaptive (%g steps until the first "
+                     "multi-turn arrival, then %g steps (KvDemand::kMinHorizon) until %lld returning turns "
+                     "are counted), depth term %s\n",
+                     engine_.eviction_half_life(), BlockManager::kAdaptiveColdHalfLife,
+                     static_cast<long long>(BlockManager::kAdaptiveMinGaps),
+                     engine_.eviction_depth() ? "on" : "off");
+      else
+        std::fprintf(stderr,
+                     TND_TAG_SCHED_KV "[tnd] KV eviction: LRFU, half-life %g steps (fixed), depth term %s\n",
+                     engine_.eviction_half_life(), engine_.eviction_depth() ? "on" : "off");
     } else if (ev && ev[0] != '\0' && std::strcmp(ev, "lru") != 0) {
       std::fprintf(stderr, TND_TAG_SCHED_KV "[tnd] TND_KV_EVICTION='%s' IGNORED: need lru or lrfu; LRU stays\n", ev);
     }
@@ -1645,7 +1723,16 @@ void ServeLoop::admit_one(Pending &p) {
                           // finishes on EOS, so it has none.
                           p.sp.ignore_eos ? 0 : p.sp.min_tokens, deadline_ms,
                           p.ctx ? p.ctx->priority : 0, // request priority; 0 = FCFS
-                          grammar_late_mask);
+                          grammar_late_mask,
+                          // The identity stage's tenant; a null
+                          // context is the zero context: no tenant.
+                          p.ctx ? p.ctx->tenant_id : 0);
+  // KV events: hand the engine this request's session tag before any step can
+  // register one of its blocks. One pointer test with events off.
+  if (kv_sessions_ != nullptr) [[unlikely]] {
+    if (const uint32_t tag = kv_sessions_->take(p.req_id))
+      engine_.set_request_kv_session(p.req_id, tag);
+  }
   ReqState st;
   DecodeStreamFns stream;
   if (decode_stream_factory_)
@@ -2215,6 +2302,7 @@ tnd::ConvoyState ServeLoop::convoy_edge(const ScheduleResult &sched,
   const int32_t prompt_rows = engine_.prompt_rows_bound();
   // Wire v7: this rank's context forwards (ep_row_shape.h); rank 0 prices the
   // step's lockstep route from the group's largest.
+  TND_FAULT_POINT("before_exchange", convoy_->rank(), convoy_step_);
   const tnd::ConvoyState cs = convoy_->rendezvous(
       convoy_step_++, T_r, n_prefill_rows, n_multi_rows,
       has_single, leaving, wants_admit, continues, max_ctx, prompt_rows,
@@ -2401,6 +2489,9 @@ int32_t ServeLoop::step_once() {
   const uint64_t t_step0 = prof_on ? now_ns() : 0;
   TtftProfiler &tprof = ttft_profiler();
   const int32_t this_step = ++tprof.step_idx;
+  TND_FAULT_POINT("between_steps", convoy_ != nullptr ? convoy_->rank() : 0,
+                  convoy_ != nullptr ? convoy_step_
+                                     : static_cast<int64_t>(this_step));
 
   // 1. Fold the previous step's outputs, schedule + assemble the next batch.
   const ScheduleResult *sched = nullptr;
@@ -2586,6 +2677,19 @@ int32_t ServeLoop::step_once() {
         route_ != tnd::kLockstepRouteNone &&
         route_timing_.load(std::memory_order_relaxed))
       t_route0 = now_ns();
+#ifdef TND_TESTING
+    if (sched != nullptr) {
+      for (int32_t k = 0; k < sched->num_scheduled; ++k) {
+        if (sched->is_prefill[k]) {
+          TND_FAULT_POINT("in_prefill",
+                          convoy_ != nullptr ? convoy_->rank() : 0,
+                          convoy_ != nullptr ? (convoy_step_ - 1)
+                                             : static_cast<int64_t>(this_step));
+          break;
+        }
+      }
+    }
+#endif
     g_served_steps.fetch_add(1, std::memory_order_relaxed);
     // Penalties travel per row in `rows`, never as output_token_ids.
     n = forward_(batch_, step_sp_, /*output_token_ids=*/nullptr,
@@ -2631,8 +2735,7 @@ int32_t ServeLoop::step_once() {
     return 0;
   }
 
-  if (oom_cap_steps_left_ > 0 && --oom_cap_steps_left_ == 0)
-    engine_.set_oom_prefill_cap(0); // the steps after an out-of-memory are over
+  oom_caps_step_(sched->num_scheduled);
   oom_chain_step_();
   dispatch_pending_restores_();
   // The step-time sample reads `sched` against the full batch_, so it is taken
@@ -3352,6 +3455,18 @@ void ServeLoop::fail_forward(const std::exception &e) {
 namespace {
 // Steps the halved prompt-row cap stays in force after an out-of-memory.
 constexpr int32_t kOomCapSteps = 256;
+// The row cap's climb: full steps with no out-of-memory before the first climb,
+// and the longest wait between climbs. Both UNMEASURED (never run on a
+// GPU). The measurement that sets them: scripts/bench-manual/burst_oom.py on
+// 1x A100-40 with Qwen3-0.6B, counting the [TND-OOM] lines that follow a climb
+// (a re-failure means the wait was too short) and the steps the cap took to lift.
+constexpr int32_t kOomCapClimbSteps = 16;
+constexpr int32_t kOomCapClimbLongest = 4096;
+// The range of a measured fit fraction. A protocol bound shared with tnd.serve:
+// `oom_fit_fraction` (python/tnd/serve.py) clamps its measurement to it, and a
+// value outside it means nothing was measured.
+constexpr double kFitFractionLowest = 0.5;
+constexpr double kFitFractionHighest = 0.9;
 // The finish_reason a failed request's client receives; the HTTP layer answers
 // a non-streaming request with 503 for it (http_server.cpp).
 constexpr const char *kOomFinishReason = "error";
@@ -3361,7 +3476,8 @@ constexpr const char *kOomFinishReason = "error";
 double depth_cap_fit(double measured) {
   // tnd.serve clamps its measurement to [0.5, 0.9]; 0 or anything outside
   // that range means it measured nothing usable.
-  return (measured >= 0.5 && measured <= 0.9) ? measured : 0.5;
+  return (measured >= kFitFractionLowest && measured <= kFitFractionHighest) ? measured
+                                                                             : kFitFractionLowest;
 }
 
 int32_t depth_cap_bucket(int32_t start) {
@@ -3382,6 +3498,55 @@ int32_t depth_cap_rows(int64_t prompt_rows, double measured_fit, int32_t block_s
   rows -= rows % bs;
   rows = std::max<int64_t>(rows, floor_rows);
   return static_cast<int32_t>(std::min<int64_t>(rows, std::numeric_limits<int32_t>::max()));
+}
+
+// Row-cap arithmetic.
+int32_t oom_row_cap_rows(int32_t rows, double measured_fit) {
+  const int64_t cut =
+      static_cast<int64_t>(static_cast<double>(std::max(0, rows)) * depth_cap_fit(measured_fit));
+  return static_cast<int32_t>(std::max<int64_t>(1, cut));
+}
+
+int32_t oom_retry_limit(int32_t max_rows, int32_t max_prompt_rows, int32_t block_size) {
+  // The largest fit fraction tnd.serve reports (depth_cap_fit) is the slowest a
+  // step shrinks, so it gives the most cuts.
+  const double slowest = kFitFractionHighest;
+  int32_t cuts = 1;
+  for (int32_t rows = max_rows; rows > 1; ++cuts)
+    rows = oom_row_cap_rows(rows, slowest);
+  const int32_t bs = std::max(1, block_size);
+  for (int32_t rows = max_prompt_rows; rows > bs; ++cuts) {
+    const int32_t next = depth_cap_rows(rows, slowest, bs, bs);
+    if (next >= rows)
+      break;
+    rows = next;
+  }
+  return cuts;
+}
+
+int32_t oom_row_cap_span_next(int32_t span, bool cap_in_force, bool run_undone, int32_t first) {
+  if (span <= 0)
+    return first;
+  if (cap_in_force || run_undone)
+    return span;
+  return span <= std::numeric_limits<int32_t>::max() / 2 ? span * 2 : span;
+}
+
+int32_t oom_row_cap_climb(int32_t cap, int32_t max_rows) {
+  if (cap <= 0)
+    return 0;
+  // One eighth more per climb: UNMEASURED, set by the same burst_oom.py
+  // run as kOomCapClimbSteps.
+  const int64_t next = static_cast<int64_t>(cap) + std::max(1, cap / 8);
+  return next >= max_rows ? 0 : static_cast<int32_t>(next);
+}
+
+int32_t oom_row_cap_climb_every_next(int32_t every, bool climbed, int32_t first, int32_t longest) {
+  if (every <= 0)
+    return first;
+  if (!climbed)
+    return every;
+  return every >= longest / 2 ? longest : every * 2;
 }
 
 void ServeLoop::undo_failed_rows(const uint64_t *req_ids, const int32_t *num_tokens,
@@ -3430,6 +3595,28 @@ void ServeLoop::apply_pending_undos_() {
     if (it != states_.end())
       release_penalty_slot_(it->second);
   }
+}
+
+void ServeLoop::oom_chain_begin_() {
+  if (!oom_chain_open_) {
+    oom_chain_caps_ = engine_.prefill_depth_caps();
+    oom_chain_row_cap_ = engine_.oom_row_cap();
+    oom_chain_row_left_ = oom_row_cap_steps_left_;
+    oom_chain_row_span_ = oom_row_cap_span_;
+    oom_chain_row_idle_ = oom_row_cap_idle_left_;
+    oom_chain_open_ = true;
+  }
+  oom_chain_quiet_left_ = kOomCapSteps;
+}
+
+void ServeLoop::oom_chain_undo_() {
+  engine_.set_prefill_depth_caps(oom_chain_caps_);
+  engine_.set_oom_row_cap(oom_chain_row_cap_);
+  oom_row_cap_steps_left_ = oom_chain_row_cap_ > 0 ? oom_chain_row_left_ : 0;
+  oom_row_cap_span_ = oom_chain_row_span_;
+  oom_row_cap_idle_left_ = oom_chain_row_idle_;
+  oom_chain_open_ = false;
+  oom_chain_caps_.clear();
 }
 
 bool ServeLoop::recover_forward_oom_(const ScheduleResult &s, const ForwardOutOfMemory &e) {
@@ -3489,12 +3676,31 @@ bool ServeLoop::recover_forward_oom_(const ScheduleResult &s, const ForwardOutOf
   // request never finished (review 2026-11-22 of 6facdf7ad).
   const bool can_shrink = prompt_tokens > static_cast<int64_t>(oom_cap_floor_()) &&
                           !(atomic_prefill_ && prefill_rows <= 1);
+  // Fewer prompt rows do not help every step. The sampler holds several
+  // [rows, vocabulary] tensors, for decode rows as for prompt rows, and a
+  // decode row that is put back stays running: the retried step had the same
+  // decode rows and failed again, and the second failure failed every request
+  // in it. (1x A100-40, Qwen3-0.6B, 2026-12-26, 128 requests at
+  // once; 15 steps of 70 to 87 rows were retried with fewer prompt rows, each
+  // ran out in the sampler again with 49 to 69 decode rows, and the 16th
+  // failed 70 requests.) Such a step is retried with fewer ROWS: when tnd.serve
+  // saw the sampler run out (e.in_sampling), or when the prompt rows cannot
+  // shrink. Off the EP convoy only: the ranks of a group pad to shared row
+  // counts, and a row cap on one rank is UNMEASURED there.
+  const bool cut_rows = convoy_ == nullptr && n > 1 && (e.in_sampling || !can_shrink);
+  const bool cut_prompt = can_shrink && !cut_rows;
+  const int32_t retry_limit =
+      oom_retry_limit(cfg_.max_num_seqs, cfg_.max_num_tokens, cfg_.block_size);
   std::vector<uint8_t> requeue(n, 0);
   int32_t n_requeue = 0, n_fail = 0;
   for (int32_t k = 0; k < n; ++k) {
     if (states_.find(ids[k]) == states_.end())
       continue;
-    if (can_shrink || oom_retried_.insert(ids[k]).second) {
+    // A step that is retried smaller puts its rows back, a bounded number of
+    // times per request. One that cannot shrink gives each request one retry.
+    const bool retry = (cut_rows || cut_prompt) ? ++oom_requeues_[ids[k]] <= retry_limit
+                                                : oom_retried_.insert(ids[k]).second;
+    if (retry) {
       requeue[k] = std::find(missed_ids.begin(), missed_ids.end(), ids[k]) != missed_ids.end()
                        ? SchedulerCore::kUndoRestoreMiss
                        : 1;
@@ -3532,18 +3738,55 @@ bool ServeLoop::recover_forward_oom_(const ScheduleResult &s, const ForwardOutOf
   // A request failed at the end of a run of failures: prompt rows were not
   // what it lacked, so the caps that run learned go (see oom_chain_caps_).
   bool dropped = false;
+  // run_undone: this failure took the run's caps away, the row cap included.
+  bool run_undone = false;
   if (n_fail > 0 && oom_chain_open_) {
-    engine_.set_prefill_depth_caps(oom_chain_caps_);
-    oom_chain_open_ = false;
-    oom_chain_caps_.clear();
+    oom_chain_undo_();
     dropped = true;
+    run_undone = true;
   }
-  if (oom_depth_cap_ && can_shrink) {
-    if (!oom_chain_open_) {
-      oom_chain_caps_ = engine_.prefill_depth_caps();
-      oom_chain_open_ = true;
+  oom_quiet_left_ = kOomCapSteps;
+  if (cut_rows && n_requeue == 0) {
+    // Every row of the step used up its retries: nothing is put back, so there
+    // is no step to make smaller, and the caps dropped above stay dropped.
+    std::snprintf(what_now, sizeof(what_now),
+                  "no row is retried: the row cap is left as it was before this run (%d)",
+                  engine_.oom_row_cap());
+  } else if (cut_rows) {
+    // The run came to the rows because its prompt rows could shrink no
+    // further: prompt rows were not what it lacked, so the depth caps it
+    // learned on the way go. A sampler failure says nothing about depth caps
+    // learned earlier, and those stay.
+    if (oom_chain_open_ && !e.in_sampling) {
+      engine_.set_prefill_depth_caps(oom_chain_caps_);
+      dropped = true;
     }
-    oom_chain_quiet_left_ = kOomCapSteps;
+    oom_chain_begin_();
+    // The rows put back still need a smaller step. A cap that had lifted before
+    // this step ran out stays twice as long; one this failure itself just
+    // dropped (run_undone) comes back for the span it had.
+    oom_row_cap_span_ = oom_row_cap_span_next(oom_row_cap_span_, engine_.oom_row_cap() > 0,
+                                              run_undone, kOomCapSteps);
+    const int32_t rows = oom_row_cap_rows(n, e.fit_fraction);
+    engine_.set_oom_row_cap(rows);
+    oom_row_cap_steps_left_ = oom_row_cap_span_;
+    oom_row_cap_idle_left_ = 0;
+    // The cap climbs back while steps that fill it succeed. If it had climbed
+    // since it was last cut, the climb is what ran out: the next one waits
+    // twice as long, so a load that sits at its limit is not probed every few
+    // steps. kOomCapClimbSteps and the eighth per climb are UNMEASURED.
+    oom_row_cap_climb_every_ = oom_row_cap_climb_every_next(
+        oom_row_cap_climb_every_, oom_row_cap_climbed_, kOomCapClimbSteps, kOomCapClimbLongest);
+    oom_row_cap_climb_left_ = oom_row_cap_climb_every_;
+    oom_row_cap_climbed_ = false;
+    std::snprintf(what_now, sizeof(what_now),
+                  "rows per step capped at %d for %d steps, one eighth more after every %d "
+                  "full steps (%s; fit fraction %.2f)", rows,
+                  oom_row_cap_span_, oom_row_cap_climb_every_,
+                  e.in_sampling ? "the sampler ran out" : "the prompt rows cannot shrink",
+                  depth_cap_fit(e.fit_fraction));
+  } else if (oom_depth_cap_ && can_shrink) {
+    oom_chain_begin_();
     const int32_t from = depth_cap_bucket(deepest_start);
     const int32_t rows = depth_cap_rows(prompt_tokens, e.fit_fraction, cfg_.block_size,
                                         oom_cap_floor_());
@@ -3590,7 +3833,7 @@ bool ServeLoop::recover_forward_oom_(const ScheduleResult &s, const ForwardOutOf
                "the server keeps serving. %s\n",
                n, static_cast<long long>(prompt_tokens), decode_rows, deepest_start,
                n_requeue, n_fail, what_now,
-               dropped ? "; the depth caps learned on the way to this failure were dropped" : "",
+               dropped ? "; the caps learned on the way to this failure were dropped" : "",
                ep_note, static_cast<unsigned long long>(total), why.c_str());
   std::fflush(stderr);
   return true;
@@ -3607,6 +3850,10 @@ std::string ServeLoop::oom_prometheus() const {
   out += "# HELP tnd_forward_oom_failed_rows_total Rows of those steps failed with "
          "error_code=\"oom\".\n# TYPE tnd_forward_oom_failed_rows_total counter\n";
   out += "tnd_forward_oom_failed_rows_total " + std::to_string(forward_oom_failed_rows()) + "\n";
+  out += "# HELP tnd_forward_oom_row_cap Rows a step may carry while the cap set by an "
+         "out-of-memory is in force; 0 when there is none.\n"
+         "# TYPE tnd_forward_oom_row_cap gauge\n";
+  out += "tnd_forward_oom_row_cap " + std::to_string(oom_row_cap()) + "\n";
   return out;
 }
 
@@ -3990,6 +4237,8 @@ int32_t ServeLoop::step_once_async() {
     hold_for_resubmission(); // the convoy's ranks must reach the edge together
   poll_completed_restores_();
   const uint64_t t_begin = now_ns();
+  TND_FAULT_POINT("between_steps", convoy_ != nullptr ? convoy_->rank() : 0,
+                  convoy_ != nullptr ? convoy_step_ : 0);
   // 1. Schedule + assemble step k into the free buffer set and launch it. The
   //    schedule runs BEFORE step k-1 is folded: that is the overlap.
   //
@@ -4203,6 +4452,13 @@ int32_t ServeLoop::step_once_async() {
     early_failed_ = false;
     try {
       const bool have_rows = (batch_.num_reqs > 0 && batch_.req_ids != nullptr);
+#ifdef TND_TESTING
+      if (step_prompt_rows_(sched) > 0) {
+        TND_FAULT_POINT("in_prefill",
+                        convoy_ != nullptr ? convoy_->rank() : 0,
+                        convoy_ != nullptr ? (convoy_step_ - 1) : 0);
+      }
+#endif
       g_served_steps.fetch_add(1, std::memory_order_relaxed);
       async_.launch(batch_, step_sp_, have_rows ? &rows : nullptr, slot);
       early_ok_ = false;
@@ -4226,8 +4482,7 @@ int32_t ServeLoop::step_once_async() {
     }
     if (early_failed_)
       return 0; // collect_early's collect failed; fail_forward already ran
-    if (oom_cap_steps_left_ > 0 && --oom_cap_steps_left_ == 0)
-      engine_.set_oom_prefill_cap(0);
+    oom_caps_step_(batch_.num_reqs);
     oom_chain_step_();
     if (a.decode)
       async_launch_ns_ = now_ns() - t_begin;
@@ -4599,6 +4854,42 @@ void ServeLoop::check_seq_capacity() const {
       "drop it and let auto-config derive the cap.");
 }
 
+void ServeLoop::enable_kv_events(const KvEventsConfig &cfg, const std::string &model_name) {
+  if (!cfg.enabled || kv_publisher_ != nullptr)
+    return;
+  if (running_.load(std::memory_order_acquire))
+    throw std::runtime_error("kv events must be enabled before the serve loop starts");
+  if (!cfg_.enable_caching)
+    throw std::invalid_argument(
+        "kv events need prefix caching: with caching off no block is ever stored under a hash");
+  // Steps that can pass during one publisher sleep (KvEventPublisher::kPollMs).
+  // Two covers one sleep that straddles a step edge when a step lasts at least
+  // one sleep. UNMEASURED: no run recorded the step time against the sleep, and
+  // a model whose step is under kPollMs needs more. A full ring is counted
+  // (tnd_kv_events_ring_dropped_total) and repaired with AllBlocksCleared.
+  const int steps_per_sleep = 2;
+  kv_ring_.reset(new tnd::KvEventRing(
+      kv_event_ring_capacity(cfg_.max_num_tokens, cfg_.block_size, cfg_.max_num_seqs, steps_per_sleep),
+      cfg_.block_size));
+  // Session ids: one slot per request the engine can hold, times the requests
+  // that may be admitted while one request still stores blocks. The factor 8 is
+  // UNMEASURED; a record whose slot was reused is published without a session
+  // id and counted (tnd_kv_events_session_expired_total).
+  const int session_turnover = 8;
+  kv_sessions_.reset(new KvSessionTable(
+      kv_session_slots(cfg_.max_num_seqs, queue_cap(), session_turnover)));
+  kv_publisher_.reset(new KvEventPublisher(cfg, model_name, kv_ring_.get(),
+                                           kv_sessions_.get())); // throws on a taken port
+  engine_.set_kv_event_ring(kv_ring_.get());
+  std::fprintf(stderr,
+               "[tnd] kv events: ON, publishing on tcp://%s:%d, topic \"%s\", block size %d tokens, "
+               "ring %zu records (%d tokens and %d rows per step, %d steps per publisher sleep). "
+               "Events are plain: they carry token ids. A request with a cache key or a cache_salt "
+               "is not announced.\n",
+               cfg.host.c_str(), kv_publisher_->port(), kv_publisher_->topic().c_str(), cfg_.block_size,
+               kv_ring_->capacity(), cfg_.max_num_tokens, cfg_.max_num_seqs, steps_per_sleep);
+}
+
 void ServeLoop::start() {
   check_seq_capacity();
   bool expected = false;
@@ -4821,6 +5112,8 @@ void ServeLoop::finish_request(uint64_t rid, ReqState &st, TerminalSlot slot,
   }
   if (!oom_retried_.empty())
     oom_retried_.erase(rid);
+  if (!oom_requeues_.empty())
+    oom_requeues_.erase(rid);
 
   // Token counters for the autotune window. A successful terminal adds its tokens; any
   // other terminal adds one failure and no tokens. Independent of the metrics page.
@@ -5207,6 +5500,12 @@ void ServeLoop::stop() {
     // The driver is gone: the watchdog writes a failure it reported last, then
     // its thread is joined.
     fault_watch_.reset();
+    // KV events: no step runs any more. Detach the ring from the engine, then
+    // stop the publisher (it sends what the ring still holds on its last pass).
+    if (kv_publisher_ != nullptr) {
+      engine_.set_kv_event_ring(nullptr);
+      kv_publisher_.reset();
+    }
     if (profiler().enabled) {
       profiler().print();
       print_detok_profile_on_stop();
