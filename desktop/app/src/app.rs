@@ -25,6 +25,7 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 use crate::args::Args;
 use crate::demo::{self, DemoState};
 use crate::popup::{self, Model, Popup};
+use crate::view::Page;
 use crate::{icon, mac, view};
 
 /// The popup and the chart change at most this often.
@@ -32,6 +33,13 @@ const REPAINT: Duration = Duration::from_millis(100);
 /// One step of the moving arc.
 const TICK: Duration = Duration::from_millis(125);
 const NOTE: Duration = Duration::from_secs(2);
+
+/// What a copy button puts on the clipboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Copied {
+    Address,
+    Key,
+}
 
 #[derive(Clone, Debug)]
 pub enum Msg {
@@ -47,7 +55,9 @@ pub enum Msg {
     /// A button of the list of models to download.
     Download(String),
     CancelDownload(String),
-    Copy,
+    Copy(Copied),
+    /// The settings' switch for the API key.
+    RequireKey(bool),
     NoteExpired(u32),
     OutsideClick,
     /// Another program came to the front.
@@ -55,8 +65,7 @@ pub enum Msg {
     SpaceChanged,
     /// Close the popup, for this reason.
     Close(&'static str),
-    /// Open or close the model list.
-    Choose(bool),
+    Show(Page),
     Open,
     Tick,
     Repaint,
@@ -122,7 +131,7 @@ pub fn run(args: Args) -> Result<(), String> {
                 demo,
                 model_folder,
                 note: None,
-                choosing: false,
+                page: Page::Engine,
                 phase: 0,
                 access: mac::accessibility(),
             });
@@ -222,6 +231,8 @@ struct MenuItems {
     state: MenuItem,
     action: MenuItem,
     copy: MenuItem,
+    key: MenuItem,
+    settings: MenuItem,
     quit: MenuItem,
 }
 
@@ -270,6 +281,8 @@ impl Controller {
             state: MenuItem::new("qix", false, None),
             action: MenuItem::new("Start engine", false, None),
             copy: MenuItem::new("Copy API address", false, None),
+            key: MenuItem::new("No API key needed", false, None),
+            settings: MenuItem::new("Settings…", true, None),
             quit: MenuItem::new("Quit qix", true, None),
         };
         // GPUI does not report the popup's focus to assistive tools.
@@ -280,7 +293,9 @@ impl Controller {
             &PredefinedMenuItem::separator(),
             &items.action,
             &items.copy,
+            &items.key,
             &PredefinedMenuItem::separator(),
+            &items.settings,
             &voice_over,
             &items.quit,
         ])
@@ -387,7 +402,12 @@ impl Controller {
                 if id == *self.items.action.id() {
                     self.send(Msg::Toggle);
                 } else if id == *self.items.copy.id() {
-                    self.send(Msg::Copy);
+                    self.send(Msg::Copy(Copied::Address));
+                } else if id == *self.items.key.id() {
+                    self.send(Msg::Copy(Copied::Key));
+                } else if id == *self.items.settings.id() {
+                    self.open(cx).await;
+                    self.send(Msg::Show(Page::Settings));
                 } else if id == *self.items.quit.id() {
                     self.send(Msg::Quit);
                 }
@@ -397,13 +417,13 @@ impl Controller {
                     self.ask(intent, cx);
                 }
             }
-            Msg::Choose(open) => {
-                cx.update(|cx| self.model.update(cx, |model, _| model.choosing = open));
+            Msg::Show(page) => {
+                cx.update(|cx| self.model.update(cx, |model, _| model.page = page));
                 // A click is answered at once, outside the ten a second.
                 self.paint(cx);
             }
             Msg::Select(path) => {
-                cx.update(|cx| self.model.update(cx, |model, _| model.choosing = false));
+                cx.update(|cx| self.model.update(cx, |model, _| model.page = Page::Engine));
                 self.paint(cx);
                 let current = self.snapshot(cx);
                 if current.selected.as_ref().is_none_or(|m| m.path != path) {
@@ -412,7 +432,8 @@ impl Controller {
             }
             Msg::Download(name) => self.ask(Intent::Download(name), cx),
             Msg::CancelDownload(name) => self.ask(Intent::CancelDownload(name), cx),
-            Msg::Copy => self.copy(cx),
+            Msg::Copy(what) => self.copy(what, cx),
+            Msg::RequireKey(on) => self.ask(Intent::RequireKey(on), cx),
             Msg::NoteExpired(note) => {
                 if note == self.note {
                     cx.update(|cx| self.model.update(cx, |model, _| model.note = None));
@@ -472,6 +493,10 @@ impl Controller {
                     // Sample progress, so the list can be looked at without a download.
                     Intent::Download(name) => demo::downloading(&current, &name),
                     Intent::CancelDownload(name) => demo::cancelled(&current, &name),
+                    Intent::RequireKey(on) => Snapshot {
+                        key_required: on,
+                        ..(*current).clone()
+                    },
                     Intent::PopupVisible(_) | Intent::RescanModels => return,
                 };
                 self.apply(Arc::new(next), cx);
@@ -494,6 +519,8 @@ impl Controller {
             self.items.action.set_text(menu.action);
             self.items.action.set_enabled(menu.action_enabled);
             self.items.copy.set_enabled(menu.copy_enabled);
+            self.items.key.set_text(menu.key);
+            self.items.key.set_enabled(menu.key_enabled);
             mac::set_label(&self.status_item, &menu.state);
             self.menu = Some(menu);
         }
@@ -594,25 +621,26 @@ impl Controller {
         cx.update(|cx| self.model.update(cx, |_, cx| cx.notify()));
     }
 
-    fn copy(&mut self, cx: &mut AsyncApp) {
-        let Some(address) = self.snapshot(cx).api_address.clone() else {
-            return;
+    fn copy(&mut self, what: Copied, cx: &mut AsyncApp) {
+        let copied = match (what, &self.source) {
+            (Copied::Address, _) => {
+                let Some(address) = self.snapshot(cx).api_address.clone() else {
+                    return;
+                };
+                mac::copy(&address)
+            }
+            // Demo mode never reads a key.
+            (Copied::Key, Source::Demo) => mac::copy("sample-key"),
+            (Copied::Key, Source::Live(client)) => client
+                .api_key()
+                .is_some_and(|key| mac::copy_concealed(key.expose())),
         };
-        // Demo mode never reads a key.
-        let (text, done) = match &self.source {
-            Source::Demo => (address, "Copied"),
-            Source::Live(client) => match client.api_key() {
-                Some(key) => (format!("{address}\n{}", key.expose()), "Copied"),
-                None => (address, "Copied without a key"),
-            },
-        };
-        let note = if mac::copy_concealed(&text) {
-            done
-        } else {
-            "Copy failed"
-        };
+        let note = if copied { "Copied" } else { "Copy failed" };
         self.note = self.note.wrapping_add(1);
-        cx.update(|cx| self.model.update(cx, |model, _| model.note = Some(note)));
+        cx.update(|cx| {
+            self.model
+                .update(cx, |model, _| model.note = Some((what, note)))
+        });
         self.repaint(cx);
         self.later(NOTE, Msg::NoteExpired(self.note), cx);
     }
@@ -631,7 +659,7 @@ impl Controller {
         cx.update(|cx| {
             model.update(cx, |model, _| {
                 model.access = access;
-                model.choosing = false;
+                model.page = Page::Engine;
             })
         });
         let height = self.height(cx);

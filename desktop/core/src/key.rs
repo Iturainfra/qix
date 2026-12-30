@@ -1,10 +1,31 @@
-//! The one API key of the engine: how it is made, kept and hidden.
+//! The one API key of the engine: whether it is asked for, how it is made, kept and hidden.
 
 use std::fmt;
+use std::fs;
+use std::io;
+use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
 /// The longest key the engine accepts (csrc/server/static_key_rules.h).
 const MAX_KEY_BYTES: usize = 4096;
+
+const REQUIRED: &str = "required\n";
+const NOT_REQUIRED: &str = "not required\n";
+
+/// Whether the user asked for a key. No file is the default, no key; a file that says neither or
+/// cannot be read counts as asked for.
+pub(crate) fn required(file: Option<&Path>) -> bool {
+    match file.map(fs::read_to_string) {
+        None => false,
+        Some(Ok(text)) => text != NOT_REQUIRED,
+        Some(Err(e)) => e.kind() != io::ErrorKind::NotFound,
+    }
+}
+
+pub(crate) fn remember_required(file: Option<&Path>, on: bool) -> io::Result<()> {
+    let text = if on { REQUIRED } else { NOT_REQUIRED };
+    file.map_or(Ok(()), |file| fs::write(file, text))
+}
 
 /// Where the key lives between runs.
 pub trait KeyStore: Send + 'static {

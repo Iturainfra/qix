@@ -13,7 +13,7 @@ use crate::CoreConfig;
 use crate::download::Downloads;
 use crate::engine::Engine;
 use crate::http::{self, Reading};
-use crate::key::{ApiKey, KeyStore};
+use crate::key::{self, ApiKey, KeyStore};
 use crate::log::Log;
 use crate::machine;
 use crate::meter::Meter;
@@ -148,7 +148,8 @@ enum Run {
 /// A running engine.
 struct Up {
     engine: Engine,
-    key: ApiKey,
+    /// `None`: it asks for none.
+    key: Option<ApiKey>,
     /// `/health` answered 200 at least once.
     ready: bool,
     meter: Meter,
@@ -175,6 +176,7 @@ pub(crate) struct Control {
     shared: Arc<Shared>,
     port: Port,
     log: Option<Arc<Mutex<Log>>>,
+    key_required: bool,
     key_notice: Option<String>,
     /// Models chosen by their folder, outside the searched ones.
     named: Vec<LocalModel>,
@@ -205,6 +207,7 @@ impl Control {
         Control {
             port: Port::new(config.port, config.port_file.clone(), config.engine.clone()),
             log,
+            key_required: key::required(config.key_setting.as_deref()),
             key_notice: None,
             named: Vec::new(),
             downloads: Downloads::new(&config.catalog, config.download_dir.clone()),
@@ -312,6 +315,30 @@ impl Control {
                 Err(why) => self.downloads.reject(&name, why),
             },
             Intent::CancelDownload(name) => self.downloads.cancel(&name),
+            Intent::RequireKey(on) => self.require_key(on),
+        }
+    }
+
+    fn require_key(&mut self, on: bool) {
+        if self.key_required == on {
+            return;
+        }
+        // Not changed unless it can be remembered: a key that is gone after a restart would leave
+        // the engine open without a word.
+        if let Err(why) = key::remember_required(self.config.key_setting.as_deref(), on) {
+            self.key_notice = Some(format!("The API key setting could not be saved: {why}."));
+            return;
+        }
+        self.key_required = on;
+        self.key_notice = None;
+        match &self.run {
+            // A stop the user asked for stays a stop.
+            Run::Up(up) if up.stopping.is_none() => self.stop(true),
+            Run::Up(_) => {}
+            Run::Idle(_) => {
+                self.run = Run::Idle(None);
+                self.keep_key(None);
+            }
         }
     }
 
@@ -425,34 +452,14 @@ impl Control {
             state: EngineState::Loading { progress: None },
             ..self.snapshot()
         });
-        let key = if self.port.needs_new_key() {
-            match self.keys.replace() {
-                Ok(key) => {
-                    self.keep_key(&key);
-                    self.port.key_replaced();
-                    key
-                }
-                Err(why) => {
-                    self.run = attention(format!("The API key could not be replaced: {why}."));
-                    return;
-                }
-            }
-        } else {
-            match self.shared.key() {
-                Some(key) => key,
-                None => match self.keys.load_or_create() {
-                    Ok(key) => {
-                        self.key_notice = self.keys.notice();
-                        self.keep_key(&key);
-                        key
-                    }
-                    Err(why) => {
-                        self.run = attention(format!("The API key could not be read: {why}."));
-                        return;
-                    }
-                },
+        let key = match self.key() {
+            Ok(key) => key,
+            Err(why) => {
+                self.run = attention(why);
+                return;
             }
         };
+        self.keep_key(key.clone());
         if self.quitting() {
             return;
         }
@@ -462,7 +469,7 @@ impl Control {
             &self.config.engine,
             &model.path,
             self.port.release(),
-            &key,
+            key.as_ref(),
             self.log.clone(),
         );
         self.run = match spawned {
@@ -484,12 +491,36 @@ impl Control {
         };
     }
 
-    fn keep_key(&self, key: &ApiKey) {
+    /// The key for the next engine. The key store is not touched unless a key is required.
+    fn key(&mut self) -> Result<Option<ApiKey>, String> {
+        if !self.key_required {
+            return Ok(None);
+        }
+        if self.port.needs_new_key() {
+            let key = self
+                .keys
+                .replace()
+                .map_err(|why| format!("The API key could not be replaced: {why}."))?;
+            self.port.key_replaced();
+            return Ok(Some(key));
+        }
+        if let Some(key) = self.shared.key() {
+            return Ok(Some(key));
+        }
+        let key = self
+            .keys
+            .load_or_create()
+            .map_err(|why| format!("The API key could not be read: {why}."))?;
+        self.key_notice = self.keys.notice();
+        Ok(Some(key))
+    }
+
+    fn keep_key(&self, key: Option<ApiKey>) {
         *self
             .shared
             .key
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(key.clone());
+            .unwrap_or_else(PoisonError::into_inner) = key;
     }
 
     fn stop(&mut self, start_after: bool) {
@@ -534,7 +565,7 @@ impl Control {
             return;
         }
         let engine = &mut up.engine;
-        match http::read_engine(port, &up.key, &mut || engine.alive()) {
+        match http::read_engine(port, up.key.as_ref(), &mut || engine.alive()) {
             Some(reading) => up.apply(reading),
             None if up.ready => {
                 up.silent = true;
@@ -590,6 +621,7 @@ impl Control {
             models: self.models.clone(),
             selected: self.selected.clone(),
             note: self.note(),
+            key_required: self.key_required,
             offers: self.offers.clone(),
             downloads: self.download_list.clone(),
             ..Snapshot::default()
@@ -648,10 +680,10 @@ impl Control {
                 self.left_out
             )
         });
-        let notes: Vec<&str> = [
-            self.key_notice.as_deref(),
-            self.port.note(),
-            left_out.as_deref(),
+        let notes: Vec<String> = [
+            self.key_notice.clone(),
+            self.port.note(self.key_required),
+            left_out,
         ]
         .into_iter()
         .flatten()

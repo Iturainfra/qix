@@ -6,6 +6,7 @@ use qix_core::{EngineState, Memory, Snapshot, text};
 
 use crate::demo::{self, DemoState};
 use crate::theme::{self, DARK, LIGHT};
+use crate::view::Page;
 use crate::{icon, view};
 
 #[test]
@@ -17,9 +18,11 @@ fn every_state_says_what_it_is_and_missing_values_say_unavailable() {
             text.action,
             text.action_enabled,
             text.copy_enabled,
+            text.key_enabled,
         )
     };
-    let row = |s: &str, a, enabled, copy| (s.to_string(), a, enabled, copy);
+    // No key is asked for unless the user turns it on.
+    let row = |s: &str, a, enabled, copy| (s.to_string(), a, enabled, copy, false);
     // The window and `qix-cli status` take a state's words from the same functions.
     let states = [
         DemoState::Stopped,
@@ -53,6 +56,13 @@ fn every_state_says_what_it_is_and_missing_values_say_unavailable() {
         menu(DemoState::Attention),
         row("qix: Needs attention", "Start engine", true, false)
     );
+    let keyed = |state| Snapshot {
+        key_required: true,
+        ..demo::snapshot(state)
+    };
+    let text = view::menu_text(&keyed(DemoState::Ready));
+    assert_eq!((text.key, text.key_enabled), ("Copy API key", true));
+    assert!(!view::menu_text(&keyed(DemoState::Stopped)).key_enabled);
     let stopping = Snapshot {
         state: EngineState::Stopping,
         ..demo::snapshot(DemoState::Serving)
@@ -70,7 +80,7 @@ fn every_state_says_what_it_is_and_missing_values_say_unavailable() {
     let empty = demo::snapshot(DemoState::NoModels);
     assert_eq!(view::notice(&empty, "~/models"), None);
     assert_eq!(
-        view::cards(&empty, "~/models", false),
+        view::cards(&empty, "~/models", Page::Engine),
         [view::Card::Available(2)]
     );
     let nothing_offered = Snapshot::default();
@@ -118,17 +128,18 @@ fn every_state_says_what_it_is_and_missing_values_say_unavailable() {
     assert_eq!(over.model + over.cache, 1.0);
 
     // The window is as tall as its cards.
-    let height = |state, lines, choosing| {
+    let height = |state, lines, page| {
         let snapshot = demo::snapshot(state);
-        let cards = view::cards(&snapshot, "~/models", choosing);
+        let cards = view::cards(&snapshot, "~/models", page);
         view::popup_height(&cards, lines, snapshot.api_address.is_some())
     };
-    assert_eq!(height(DemoState::Serving, 0, false), 510.0);
-    assert_eq!(height(DemoState::Loading, 0, false), 280.0);
-    assert_eq!(height(DemoState::Stopped, 2, false), 254.0);
-    assert_eq!(height(DemoState::NoModels, 2, false), 249.0);
-    assert_eq!(height(DemoState::Attention, 2, false), 254.0);
-    assert_eq!(height(DemoState::Serving, 0, true), 410.0);
+    assert_eq!(height(DemoState::Serving, 0, Page::Engine), 510.0);
+    assert_eq!(height(DemoState::Loading, 0, Page::Engine), 280.0);
+    assert_eq!(height(DemoState::Stopped, 2, Page::Engine), 254.0);
+    assert_eq!(height(DemoState::NoModels, 2, Page::Engine), 249.0);
+    assert_eq!(height(DemoState::Attention, 2, Page::Engine), 254.0);
+    assert_eq!(height(DemoState::Serving, 0, Page::Models), 410.0);
+    assert_eq!(height(DemoState::Serving, 0, Page::Settings), 278.0);
     assert_eq!(
         view::popup_height(&[view::Card::ModelList(40)], 0, true),
         view::MAX_HEIGHT

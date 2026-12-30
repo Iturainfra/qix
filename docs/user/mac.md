@@ -17,7 +17,7 @@ download yet**: a signed app is planned.
 <img alt="The qix menu bar window: ready, with a model loaded, and a bar for the memory the model and the cache use" src="images/mac-menu.png" width="260">
 
 One background service per user owns the engine. `qix-cli` and the menu bar app both ask that service. So they show the
-same model, the same address and the same key, and a model is never loaded twice.
+same model, the same address and the same settings, and a model is never loaded twice.
 
 ```mermaid
 flowchart LR
@@ -42,8 +42,16 @@ qix-cli doctor
 ```
 
 Homebrew builds the newest source, with the CMake and Rust it needs. On an M4 Max the build took 2 min 21 s, after Homebrew's own
-downloads. It installs `qix-cli`, `qix-engine` and the menu bar app, `qix-desktop`. To update, run `brew upgrade --fetch-HEAD
+downloads. It installs `qix-cli`, `qix-engine` and the menu bar app. To update, run `brew upgrade --fetch-HEAD
 iturainfra/qix/qix`.
+
+Homebrew does not write to your Applications folder. This command puts qix there, with its icon, and it stays right after an update:
+
+```bash
+ln -sfn "$(brew --prefix)/opt/qix/qix.app" /Applications/qix.app
+```
+
+qix lives in the menu bar, so it has no icon in the Dock. `qix-desktop` in a terminal opens it too.
 
 ## Build it
 
@@ -85,12 +93,23 @@ Now point a tool at it:
 ```bash
 eval "$(qix-cli env)"             # sets OPENAI_BASE_URL and OPENAI_API_KEY in this shell
 curl "$OPENAI_BASE_URL/chat/completions" \
-  -H "Authorization: Bearer $OPENAI_API_KEY" -H "Content-Type: application/json" \
+  -H "Content-Type: application/json" \
   -d '{"model": "qwen2.5-coder-7b", "messages": [{"role": "user", "content": "Write a haiku about a scheduler."}]}'
 ```
 
-The menu bar app copies the same address and key with a click. The address stays the same after a restart, unless another
-program took the port. Then qix picks a new address and a new key, and says so. The old key may have reached that program.
+The menu bar app copies the same address with a click. Paste it into your tool as the base URL. It is not a web page, so a browser
+shows an error for it. The address stays the same after a restart, unless another program took the port. Then qix picks a new address
+and says so.
+
+### The API key is off, and you can turn it on
+
+Out of the box the engine needs no API key. Some tools want something in that field: write any word. `qix-cli env` writes `qix`.
+
+To ask for a key, open **Settings** in the menu bar app and turn on **Require an API key**, or type `qix-cli key on`. A running engine
+restarts. qix makes a random key and keeps it in your Keychain. **Copy API key** then stands beside **Copy API address**, and `qix-cli
+env` prints the key.
+
+Turn it on when other people use the same Mac, or when you do not trust every program on it.
 
 ## Models
 
@@ -124,7 +143,8 @@ A folder the engine cannot run is refused with a sentence that names the field o
 | `qix-cli run <name or folder>` | start the engine and stop it on Ctrl-C |
 | `qix-cli stop` | stop the engine. Running requests finish first |
 | `qix-cli status [--json]` | the model, address, speed, requests and memory |
-| `qix-cli env` | the two lines for your shell, with the address and the key |
+| `qix-cli env` | the two lines for your shell, with the address and the key, if one is needed |
+| `qix-cli key [on\|off]` | say whether requests need an API key, or change it. The app's settings show the same choice |
 | `qix-cli logs` | the engine's log |
 | `qix-cli doctor` | check this Mac |
 
@@ -150,10 +170,12 @@ its work buffers.
 ## What it trusts
 
 - The engine listens on `127.0.0.1` only. `qix-engine` refuses an address other machines can reach, unless it has a key.
-- Every request needs the API key. qix makes a random one and keeps it in your Keychain. Programs you run yourself can still ask qix
-  for it, as `qix-cli env` does. Without the key, `/health`
-  answers only whether the engine is up.
-- Web pages are kept out. A request with a foreign `Host` or `Origin` gets 403.
+- No API key is needed unless you [turn it on](#the-api-key-is-off-and-you-can-turn-it-on). Until then every program on this Mac can use
+  the engine, also one of another user of the Mac.
+- With the key on, every request needs it. Programs you run yourself can still ask qix for it, as `qix-cli env` does. Without the key,
+  `/health` answers only whether the engine is up. When another program took the port, qix also makes a new key, because the old one may
+  have reached that program.
+- Web pages are kept out, with the key on or off. A request with a foreign `Host` or `Origin` gets 403.
 - The service's socket is open to your user only.
 - The port is kept for qix only while the service runs. On a Mac that several people use, run `qix-cli start` before a tool that has
   the address.

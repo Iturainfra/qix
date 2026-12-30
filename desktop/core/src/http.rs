@@ -41,13 +41,13 @@ pub(crate) struct Metrics {
 /// key, after it is made and before the key is written.
 pub(crate) fn read_engine(
     port: u16,
-    key: &ApiKey,
+    key: Option<&ApiKey>,
     alive: &mut dyn FnMut() -> bool,
 ) -> Option<Reading> {
     let health = get(port, "/health", None, alive).ok()?;
-    let metrics = get(port, "/metrics", Some(key), alive).ok()?;
+    let metrics = get(port, "/metrics", key, alive).ok()?;
     // Absent on an engine without the route, so a failure here is only a missing value.
-    let memory = get(port, "/tnd/engine_info", Some(key), alive)
+    let memory = get(port, "/tnd/engine_info", key, alive)
         .ok()
         .filter(|r| r.status == 200)
         .and_then(|r| memory(&r.body));

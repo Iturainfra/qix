@@ -54,6 +54,8 @@ pub struct CoreConfig {
     pub port: u16,
     /// Where the port is remembered between runs.
     pub port_file: Option<PathBuf>,
+    /// Where the choice to require an API key is remembered.
+    pub key_setting: Option<PathBuf>,
     /// Where the engine's stderr goes.
     pub log: Option<PathBuf>,
     /// The names and downloads; [`Catalog::compiled`] outside tests.
@@ -148,7 +150,7 @@ impl Core {
         self.shared.nudge();
     }
 
-    /// The engine's key, once an engine has been started.
+    /// The engine's key, once an engine that asks for one has been started.
     pub fn api_key(&self) -> Option<ApiKey> {
         self.shared.key()
     }

@@ -71,11 +71,14 @@ impl Scratch {
             model_dirs: vec![self.root.clone(), self.root.join("missing")],
             port: 0,
             port_file: None,
+            key_setting: None,
             log: None,
             catalog: Catalog::compiled().clone(),
             download_dir: None,
         };
-        Core::start(config, Box::new(MemoryKeys(key.clone())))
+        let core = Core::start(config, Box::new(MemoryKeys(key.clone())));
+        core.request(Intent::RequireKey(true));
+        core
     }
 
     fn record(&self, name: &str) -> String {
@@ -195,6 +198,7 @@ fn start_serve_and_stop_with_the_key_on_stdin_only() {
         model_dirs: vec![many.clone()],
         port: 0,
         port_file: None,
+        key_setting: None,
         log: None,
         catalog: Catalog::compiled().clone(),
         download_dir: None,
@@ -359,12 +363,35 @@ fn two_clients_share_one_service_and_one_engine() {
     let a = wait_status(&mut first, EngineState::Ready);
     let b = wait_status(&mut second, EngineState::Ready);
     assert_eq!((&a.selected, &a.api_address), (&b.selected, &b.api_address));
+    // Out of the box no key is asked for, none is made, and the engine answers without one.
+    let key = |session: &mut Session| session.call(&Request::Key).unwrap();
+    assert!(!a.key_required && a.memory.is_some());
+    assert_eq!(key(&mut first), Reply::Key(None));
+    assert_eq!(scratch.record("stdin_key"), "");
+    assert!(!scratch.record("argv").contains("--api-key-stdin"));
+    // Turning it on restarts the engine with a key, for both clients; off again takes it away.
+    assert_eq!(
+        second.call(&Request::RequireKey(true)).unwrap(),
+        done(false)
+    );
+    until("the engine with a key", || {
+        let (now, _) = status(&mut first);
+        now.key_required && now.state == EngineState::Ready && scratch.pids().len() == 2
+    });
     assert_eq!(key_of(&mut first), key_of(&mut second));
+    assert!(service::key_required(&launch.run_dir));
+    first.call(&Request::RequireKey(false)).unwrap();
+    until("the engine without a key", || {
+        let (now, _) = status(&mut second);
+        !now.key_required && now.state == EngineState::Ready && scratch.pids().len() == 3
+    });
+    assert_eq!(key(&mut second), Reply::Key(None));
+    assert!(!service::key_required(&launch.run_dir));
     let other = Some(scratch.root.join("Other-4bit"));
     let busy = start(&mut second, other, false);
     assert!(matches!(busy, Reply::Busy(ref name) if name == "Fake"));
-    assert_eq!(scratch.pids().len(), 1);
-    let engine = scratch.pids()[0];
+    assert_eq!(scratch.pids().len(), 3);
+    let engine = scratch.pids()[2];
 
     // Only the client that started the engine takes it along when it leaves.
     drop(second);
@@ -374,11 +401,11 @@ fn two_clients_share_one_service_and_one_engine() {
     until("the engine to stop", || !alive(engine));
     let socket = launch.run_dir.join("service.sock");
     until("the service to end", || !socket.exists());
-    assert_eq!(scratch.pids().len(), 1);
+    assert_eq!(scratch.pids().len(), 3);
 
     // A service of another build that nothing uses is told to quit, and counts as none.
     for (name, hello) in [
-        ("same-protocol", r#"{"hello":{"protocol":2,"pid":1}}"#),
+        ("same-protocol", r#"{"hello":{"protocol":3,"pid":1}}"#),
         (
             "other",
             r#"{"hello":{"protocol":9,"version":"9","pid":1,"engine":false}}"#,
@@ -395,7 +422,7 @@ fn two_clients_share_one_service_and_one_engine() {
     }
     // One in use stays, and the sentence says how to end it. An answer of an unknown shape too.
     for (name, hello, state) in [
-        ("busy", r#"{"hello":{"protocol":2,"pid":1}}"#, "ready"),
+        ("busy", r#"{"hello":{"protocol":3,"pid":1}}"#, "ready"),
         ("strange", r#"{"welcome":true}"#, "stopped"),
     ] {
         let run = scratch.root.join(name);
@@ -460,6 +487,8 @@ fn a_kept_engine_outlives_the_window_and_dies_with_a_killed_service() {
     let scratch = Scratch::new("life");
     let launch = scratch.launch("a_kept_engine_outlives_the_window_and_dies_with_a_killed_service");
     let ready = |s: &Snapshot| s.state == EngineState::Ready;
+    fs::create_dir_all(&launch.run_dir).unwrap();
+    fs::write(launch.run_dir.join("api-key"), "required\n").unwrap();
 
     let window = Client::connect(Ok(launch.clone()));
     assert_eq!(window.latest().state, EngineState::Stopped);
@@ -538,6 +567,7 @@ fn the_port_stays_ours_and_no_key_follows_a_stopping_engine() {
     assert!(TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_err());
 
     // Our own engine on the remembered port, or on the one the user set: another port, same key.
+    fs::write(scratch.root.join("api-key"), "required\n").unwrap();
     core.send(Intent::Start);
     wait_for(&core, "ready again", |s| s.state == EngineState::Ready);
     for (wanted, name) in [(0, "port-remembered"), (port, "port-set")] {
@@ -578,6 +608,14 @@ fn the_port_stays_ours_and_no_key_follows_a_stopping_engine() {
     assert_ne!(chosen, number.to_string());
     // Kept in the file, so a service that ends before an engine started does not forget it.
     assert_eq!(words.next(), Some("new-key"));
+    // Without a key there is none to replace, only an address to tell.
+    core.request(Intent::RequireKey(false));
+    let note = core.latest().note.clone().unwrap();
+    assert!(
+        note.contains("new address") && !note.contains("API key"),
+        "{note}"
+    );
+    core.request(Intent::RequireKey(true));
     core.shutdown();
     let core = Core::start(port_config(&scratch, 0, &file), keys());
     assert!(
@@ -605,6 +643,7 @@ fn port_config(scratch: &Scratch, port: u16, file: &Path) -> CoreConfig {
         model_dirs: vec![scratch.root.clone()],
         port,
         port_file: Some(file.to_path_buf()),
+        key_setting: Some(scratch.root.join("api-key")),
         log: None,
         catalog: Catalog::compiled().clone(),
         download_dir: None,
@@ -976,6 +1015,7 @@ fn a_wrong_hash_is_deleted_and_a_strange_host_or_a_path_name_is_refused() {
         model_dirs: vec![models.clone()],
         port: 0,
         port_file: None,
+        key_setting: None,
         log: None,
         catalog: test_catalog(&fake.hub, &fake.cdn),
         download_dir: Some(models.clone()),
@@ -1154,6 +1194,7 @@ fn a_large_file_comes_in_four_parts_that_resume_and_join() {
         model_dirs: vec![models.clone()],
         port: 0,
         port_file: None,
+        key_setting: None,
         log: None,
         catalog,
         download_dir: Some(models.clone()),

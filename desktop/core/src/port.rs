@@ -1,7 +1,7 @@
 //! The one port the engine listens on. A coding tool keeps sending its key to the address it was
 //! given, so the port is remembered, and while the service runs and no engine does, it is kept
-//! bound here. Nothing holds it when no service runs: a remembered port found taken then brings a
-//! new key, so the program that took it learns nothing that still works.
+//! bound here. Nothing holds it when no service runs: where a key is required, a remembered port
+//! found taken then brings a new key, so the program that took it learns nothing that still works.
 
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -15,6 +15,17 @@ use crate::sys;
 /// Behind the number in the file: the key is still to be replaced.
 const NEW_KEY: &str = "new-key";
 
+/// What the user should know about the port.
+enum Note {
+    /// An earlier service lost the port to a stranger, and the key was not replaced yet.
+    KeyDue,
+    Moved {
+        from: u16,
+        to: u16,
+        stranger: bool,
+    },
+}
+
 pub(crate) struct Port {
     /// 0 until one is chosen.
     number: u16,
@@ -23,7 +34,7 @@ pub(crate) struct Port {
     holder: Option<OwnedFd>,
     file: Option<PathBuf>,
     engine: PathBuf,
-    note: Option<String>,
+    note: Option<Note>,
     new_key: bool,
 }
 
@@ -41,11 +52,7 @@ impl Port {
             holder: None,
             file,
             engine,
-            note: new_key.then(|| {
-                "qix took a new API key, because another program had taken its port. Give your \
-                 tools the new address and key."
-                    .to_string()
-            }),
+            note: new_key.then_some(Note::KeyDue),
             new_key,
         }
     }
@@ -66,16 +73,10 @@ impl Port {
                 // Tools send their key to a remembered address. Our own engine may have it.
                 let stranger = wanted == self.remembered && !ours(wanted, &self.engine);
                 self.new_key |= stranger;
-                self.note = Some(if stranger {
-                    format!(
-                        "Port {wanted} was taken, so qix now uses {number} and a new API key. Give \
-                         your tools the new address and key."
-                    )
-                } else {
-                    format!(
-                        "Port {wanted} was taken, so qix now uses {number}. Point your tools at the \
-                         new address."
-                    )
+                self.note = Some(Note::Moved {
+                    from: wanted,
+                    to: number,
+                    stranger,
                 });
             }
             self.number = number;
@@ -95,7 +96,7 @@ impl Port {
         }
     }
 
-    /// Whether the key must be replaced before an engine starts.
+    /// Whether the key must be replaced before an engine starts with one.
     pub fn needs_new_key(&self) -> bool {
         self.new_key
     }
@@ -111,8 +112,26 @@ impl Port {
         self.number
     }
 
-    pub fn note(&self) -> Option<&str> {
-        self.note.as_deref()
+    /// `keyed`: the engine asks for the API key.
+    pub fn note(&self, keyed: bool) -> Option<String> {
+        match self.note.as_ref()? {
+            Note::KeyDue => keyed.then(|| {
+                "qix took a new API key, because another program had taken its port. Give your \
+                 tools the new address and key."
+                    .to_string()
+            }),
+            Note::Moved {
+                from,
+                to,
+                stranger: true,
+            } if keyed => Some(format!(
+                "Port {from} was taken, so qix now uses {to} and a new API key. Give your tools \
+                 the new address and key."
+            )),
+            Note::Moved { from, to, .. } => Some(format!(
+                "Port {from} was taken, so qix now uses {to}. Point your tools at the new address."
+            )),
+        }
     }
 }
 

@@ -70,6 +70,8 @@ pub struct MenuText {
     pub action: &'static str,
     pub action_enabled: bool,
     pub copy_enabled: bool,
+    pub key: &'static str,
+    pub key_enabled: bool,
 }
 
 pub fn menu_text(snapshot: &Snapshot) -> MenuText {
@@ -84,6 +86,26 @@ pub fn menu_text(snapshot: &Snapshot) -> MenuText {
         },
         action_enabled: switch.enabled,
         copy_enabled: snapshot.api_address.is_some(),
+        key: if snapshot.key_required {
+            "Copy API key"
+        } else {
+            "No API key needed"
+        },
+        key_enabled: shows_key(snapshot),
+    }
+}
+
+/// Whether there is a key to copy.
+pub fn shows_key(snapshot: &Snapshot) -> bool {
+    snapshot.key_required && snapshot.api_address.is_some()
+}
+
+/// What the settings say under the switch for the API key.
+pub fn key_words(required: bool) -> &'static str {
+    if required {
+        "Your tools must send the key. A change restarts the engine."
+    } else {
+        "Any program on this Mac can use the engine; web pages cannot. A change restarts the engine."
     }
 }
 
@@ -181,10 +203,21 @@ pub const GENERATION_HEIGHT: f32 = 174.0;
 pub const MEMORY_HEIGHT: f32 = 88.0;
 /// The memory card when the engine reports no memory.
 pub const MEMORY_UNKNOWN_HEIGHT: f32 = 66.0;
+/// A title, the switch for the API key and two lines about it.
+pub const SETTINGS_HEIGHT: f32 = 118.0;
 pub const NOTICE_LINE_HEIGHT: f32 = 16.0;
 pub const LIST_ROW_HEIGHT: f32 = 34.0;
 /// A name over its size and fit.
 pub const OFFER_ROW_HEIGHT: f32 = 44.0;
+
+/// What the popup's middle part is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
+    Engine,
+    /// The list to choose a model from.
+    Models,
+    Settings,
+}
 
 /// One card of the popup's middle part.
 #[derive(Clone, Debug, PartialEq)]
@@ -195,6 +228,7 @@ pub enum Card {
     ModelList(usize),
     /// The models that can be downloaded, this many.
     Available(usize),
+    Settings,
     Loading(Option<f32>),
     Generation,
     Memory {
@@ -202,11 +236,14 @@ pub enum Card {
     },
 }
 
-/// The cards to draw, top to bottom. `choosing` is the open model list.
-pub fn cards(snapshot: &Snapshot, model_folder: &str, choosing: bool) -> Vec<Card> {
+/// The cards to draw, top to bottom.
+pub fn cards(snapshot: &Snapshot, model_folder: &str, page: Page) -> Vec<Card> {
+    if page == Page::Settings {
+        return vec![Card::Settings];
+    }
     let offered = snapshot.offers.len();
     let available = (offered > 0).then_some(Card::Available(offered));
-    if choosing && !snapshot.models.is_empty() {
+    if page == Page::Models && !snapshot.models.is_empty() {
         let failed = failures(snapshot).collect::<Vec<_>>().join(" ");
         let mut cards: Vec<Card> = (!failed.is_empty())
             .then_some(Card::Notice(failed))
@@ -249,6 +286,7 @@ pub fn popup_height(cards: &[Card], notice_lines: usize, copy_button: bool) -> f
             Card::Model => MODEL_HEIGHT,
             Card::ModelList(rows) => 41.0 + LIST_ROW_HEIGHT * *rows as f32,
             Card::Available(rows) => 41.0 + OFFER_ROW_HEIGHT * *rows as f32,
+            Card::Settings => SETTINGS_HEIGHT,
             Card::Loading(_) => LOADING_HEIGHT,
             Card::Generation => GENERATION_HEIGHT,
             Card::Memory { known: true } => MEMORY_HEIGHT,
