@@ -26,14 +26,13 @@ pattern as `tests/test_sglang_tnd_moe.py`.
 """
 
 import contextlib
-import importlib.util
 import io
 import sys
 import types
 import unittest
 
 sys.path.insert(0, str(__import__('pathlib').Path(__file__).resolve().parent))
-from _module_stub_hygiene import refresh_pristine, stub_module  # noqa: E402
+from _module_stub_hygiene import load_plugin_file, refresh_pristine, stub_module  # noqa: E402
 from collections import namedtuple
 from pathlib import Path
 
@@ -240,9 +239,7 @@ def _load(fused_experts=None):
     std.StandardCombineInput = StandardCombineInput
     sys.modules["sglang.srt.layers.moe.token_dispatcher.standard"] = std
 
-    spec = importlib.util.spec_from_file_location("_sgl_ep_probe", MOE_PY)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    mod = load_plugin_file("_sgl_ep_probe", MOE_PY)
     return mod
 
 

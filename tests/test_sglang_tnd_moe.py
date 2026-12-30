@@ -16,13 +16,12 @@ its kernel and SGLang's CombineInput type lazily, which is exactly what makes
 it testable with stubs.
 """
 
-import importlib.util
 import sys
 import types
 import unittest
 
 sys.path.insert(0, str(__import__('pathlib').Path(__file__).resolve().parent))
-from _module_stub_hygiene import refresh_pristine, stub_module  # noqa: E402
+from _module_stub_hygiene import load_plugin_file, refresh_pristine, stub_module  # noqa: E402
 from collections import namedtuple
 from pathlib import Path
 
@@ -176,9 +175,7 @@ def _load(fused_experts=None, have_combine=True, torch_dtypes=True):
     else:
         sys.modules.pop("sglang.srt.layers.moe.token_dispatcher.standard", None)
 
-    spec = importlib.util.spec_from_file_location("_sgl_moe_probe", MOE_PY)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    mod = load_plugin_file("_sgl_moe_probe", MOE_PY)
     mod._restore = saved
     return mod
 

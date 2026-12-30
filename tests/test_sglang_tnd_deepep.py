@@ -39,7 +39,6 @@ identities, arithmetic of the mask — not throughput.
 """
 
 import contextlib
-import importlib.util
 import io
 import os
 import sys
@@ -47,7 +46,7 @@ import types
 import unittest
 
 sys.path.insert(0, str(__import__('pathlib').Path(__file__).resolve().parent))
-from _module_stub_hygiene import refresh_pristine, stub_module  # noqa: E402
+from _module_stub_hygiene import load_plugin_file, refresh_pristine, stub_module  # noqa: E402
 from collections import namedtuple
 from pathlib import Path
 
@@ -411,10 +410,7 @@ def _load(slots=None, fused_experts=None, deepep_ll_env=None,
     else:
         os.environ["TND_SGLANG_MOE_DEEPEP_LL"] = deepep_ll_env
     try:
-        spec = importlib.util.spec_from_file_location("_sgl_deepep_probe",
-                                                      MOE_PY)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
+        mod = load_plugin_file("_sgl_deepep_probe", MOE_PY)
     finally:
         if saved_env is None:
             os.environ.pop("TND_SGLANG_MOE_DEEPEP_LL", None)

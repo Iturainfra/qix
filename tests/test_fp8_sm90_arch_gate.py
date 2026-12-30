@@ -14,8 +14,12 @@ pin the corrected bound so a future edit cannot quietly restore `>= 90`.
 """
 
 import re
+import sys
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _module_stub_hygiene import load_plugin_file  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
 BINDINGS = REPO / "csrc" / "torch_bindings.cpp"
@@ -67,28 +71,35 @@ class CxxGateTest(unittest.TestCase):
 
 
 class PluginGateTest(unittest.TestCase):
-    """Both plugins must bound the same way -- one op, one arch rule."""
+    """Both plugins must bound the same way -- one op, one arch rule.
+
+    The bound is in the file both plugins carry (`_host_common.py`).
+    """
 
     CASES = (("sglang", SGLANG_OPS), ("vllm", VLLM_OPS))
 
-    def test_upper_bound_present(self):
+    def test_both_gates_ask_the_shared_rule(self):
         for name, path in self.CASES:
             with self.subTest(plugin=name):
                 src = path.read_text(encoding="utf-8")
                 body = src.split("def fp8_sm90_available", 1)[1]
                 body = body.split("\ndef ", 1)[0]
-                self.assertIn("< 100", body,
-                              "no sm_100 upper bound: Blackwell would be "
-                              "admitted into an sm_90a-only cubin")
+                self.assertIn("_host_common.fp8_op_available(", body)
+                self.assertIn('"fp8_w8a8_linear_sm90"', body)
 
-    def test_no_bare_ge_90_return(self):
+    def test_only_hopper_is_admitted(self):
+        import types
+        ops = types.SimpleNamespace(fp8_w8a8_linear_sm90=object())
         for name, path in self.CASES:
+            common = load_plugin_file(
+                f"_{name}_common_probe", path.with_name("_host_common.py"))
+            admitted = [cap for cap in (0, 80, 86, 89, 90, 99, 100, 103, 110)
+                        if common.fp8_op_available(
+                            ops, "fp8_w8a8_linear_sm90", lambda: cap)]
             with self.subTest(plugin=name):
-                src = path.read_text(encoding="utf-8")
-                body = src.split("def fp8_sm90_available", 1)[1]
-                body = body.split("\ndef ", 1)[0]
-                self.assertNotIn("return gpu_cap() >= 90", body)
-                self.assertNotIn("return major * 10 + minor >= 90", body)
+                self.assertEqual([90, 99], admitted,
+                                 "Blackwell (100, 103) must not be admitted "
+                                 "into an sm_90a-only cubin")
 
 
 class SglangGateBehaviourTest(unittest.TestCase):
@@ -99,8 +110,6 @@ class SglangGateBehaviourTest(unittest.TestCase):
     """
 
     def _available(self, cap):
-        import importlib.util
-        import sys
         import types
         # Minimal torch stub: _ops imports torch at module scope.
         stub = types.ModuleType("torch")
@@ -112,10 +121,7 @@ class SglangGateBehaviourTest(unittest.TestCase):
         saved = sys.modules.get("torch")
         sys.modules["torch"] = stub
         try:
-            spec = importlib.util.spec_from_file_location(
-                "_sgl_ops_probe", SGLANG_OPS)
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
+            mod = load_plugin_file("_sgl_ops_probe", SGLANG_OPS)
             mod.tnd_ops = lambda: stub.ops.tnd_paged
             mod.gpu_cap = lambda: cap
             return mod.fp8_sm90_available()

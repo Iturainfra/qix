@@ -2,13 +2,16 @@
 # run. A manual run builds and uploads the artifacts but publishes nothing.
 #
 #   wheels ──> publish ──┬──> packages   (packages.yml, called)
-#                        └──> container  (container.yml, called)
+#                        ├──> container  (container.yml, called)
+#                        └──> mac        (environment `macos-signing`)
 #
 # - wheels: refuses a tag whose Helm chart or Kubernetes manifest names another version, then builds the CUDA wheels
 #   and the sdist and uploads them as this run's `dist` artifact.
 # - publish (environment `pypi`): attests the files, publishes them to PyPI and attaches them to a GitHub release.
 # - packages: the .deb and .rpm packages, from the cp312 wheel of this run's `dist` artifact, attached to the release.
 # - container: ghcr.io/<owner>/qix:<version>-cu12 and `latest`, installed from PyPI, with a provenance attestation.
+# - mac: the signed and notarized Mac app (.dmg) and its Homebrew cask, attached to the release. Without a signing
+#   identity it says so and attaches nothing; the other channels still ship.
 # packages.yml and container.yml also have a manual entry point, to re-run a past tag by hand. They used to start on
 # this workflow's completion (`workflow_run`), which never fired; each is now a job of this run.
 #
@@ -275,3 +278,96 @@ jobs:
       version: ${{ needs.wheels.outputs.version }}
       push: true
       latest: true
+
+  # The Mac app: qix-<version>-macos-arm64.dmg with the menu bar app, qix-cli and the engine, and the Homebrew
+  # cask for that file. It needs the six values below in the `macos-signing` environment. Without them it
+  # attaches nothing, because an unsigned app does not open on a user's Mac.
+  mac:
+    name: Mac app
+    needs: publish
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: macos-15
+    timeout-minutes: 90
+    environment: macos-signing
+    permissions:
+      contents: write      # attach the image to the GitHub release
+      id-token: write      # sign the attestation
+      attestations: write
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.0"   # CMake, clang and cargo all read this
+    steps:
+      - name: Look for the signing identity
+        id: signing
+        env:
+          CERTIFICATE: ${{ secrets.MAC_CERTIFICATE_P12 }}       # base64 of the Developer ID Application .p12
+          PASSWORD: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
+          IDENTITY: ${{ vars.MAC_SIGN_IDENTITY }}               # Developer ID Application: <name> (<team>)
+          NOTARY_KEY: ${{ secrets.MAC_NOTARY_KEY }}             # the App Store Connect API key, the .p8 text
+          NOTARY_KEY_ID: ${{ vars.MAC_NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ vars.MAC_NOTARY_ISSUER }}
+        run: |
+          set -euo pipefail
+          missing=""
+          for name in CERTIFICATE PASSWORD IDENTITY NOTARY_KEY NOTARY_KEY_ID NOTARY_ISSUER; do
+            [ -n "${!name}" ] || missing="$missing $name"
+          done
+          if [ -n "$missing" ]; then
+            echo "::warning::No Mac app in this release. The macos-signing environment lacks:$missing"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        if: steps.signing.outputs.ready == 'true'
+
+      - name: Build
+        if: steps.signing.outputs.ready == 'true'
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-mac -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DTND_DISABLE_CUDA=ON -DTND_ENABLE_METAL=ON -DTND_HTTP_TLS=OFF -DTND_BUILD_TESTS=OFF
+          cmake --build build-mac --target qix-engine -j "$(sysctl -n hw.ncpu)"
+          cargo build --locked --release --manifest-path desktop/Cargo.toml
+
+      - name: Pack, sign and notarize
+        if: steps.signing.outputs.ready == 'true'
+        env:
+          CERTIFICATE: ${{ secrets.MAC_CERTIFICATE_P12 }}
+          PASSWORD: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
+          NOTARY_KEY: ${{ secrets.MAC_NOTARY_KEY }}
+          MAC_SIGN_IDENTITY: ${{ vars.MAC_SIGN_IDENTITY }}
+          MAC_NOTARY_KEY_ID: ${{ vars.MAC_NOTARY_KEY_ID }}
+          MAC_NOTARY_ISSUER: ${{ vars.MAC_NOTARY_ISSUER }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          umask 077
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          certificate="$RUNNER_TEMP/certificate.p12"
+          export MAC_NOTARY_KEY="$RUNNER_TEMP/notary.p8"
+          trap 'security delete-keychain "$keychain" || true; rm -f "$certificate" "$MAC_NOTARY_KEY"' EXIT
+          base64 --decode <<< "$CERTIFICATE" > "$certificate"
+          printf '%s\n' "$NOTARY_KEY" > "$MAC_NOTARY_KEY"
+          lock="$(uuidgen)"
+          security create-keychain -p "$lock" "$keychain"
+          security set-keychain-settings -lut 7200 "$keychain"
+          security unlock-keychain -p "$lock" "$keychain"
+          security import "$certificate" -k "$keychain" -P "$PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -k "$lock" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          scripts/package_mac_engine.sh build-mac desktop/target/release/qix-cli "$version" "$RUNNER_TEMP/engine"
+          scripts/package_mac_app.sh "$RUNNER_TEMP/engine/qix-engine-$version-macos-arm64.tar.gz" \
+            desktop/target/release/qix-desktop "$version" dist-mac
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        if: steps.signing.outputs.ready == 'true'
+        with:
+          subject-path: dist-mac/*.dmg
+
+      - name: Attach to the GitHub release
+        if: steps.signing.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" dist-mac/* --repo "$GITHUB_REPOSITORY"
