@@ -1,0 +1,17 @@
+cask "qix-app" do
+  version "@VERSION@"
+  sha256 "@SHA256@"
+
+  url "https://github.com/Iturainfra/qix/releases/download/v#{version}/qix-#{version}-macos-arm64.dmg"
+  name "qix"
+  desc "Run open models on your own GPU, behind an OpenAI-compatible API"
+  homepage "https://github.com/Iturainfra/qix"
+
+  depends_on arch: :arm64
+  depends_on macos: :sonoma
+
+  app "qix.app"
+  binary "#{appdir}/qix.app/Contents/MacOS/qix-cli"
+
+  uninstall quit: "ai.itur.qix"
+end

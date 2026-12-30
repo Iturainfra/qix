@@ -26,6 +26,8 @@ Two functions close it:
 
 from __future__ import annotations
 
+import importlib.util
+import os
 import sys
 import types
 
@@ -50,3 +52,22 @@ def refresh_pristine(pristine: dict, names) -> None:
         cur = sys.modules.get(name)
         if cur is not None and not getattr(cur, "_tnd_test_stub", False):
             pristine[name] = cur
+
+
+def load_plugin_file(name: str, path) -> types.ModuleType:
+    """Load one plugin file on its own, without running its package.
+
+    The file may do ``from . import _host_common`` (both host plugins carry that
+    copy), so it needs a parent package. This one is empty and only knows the
+    folder; the real ``__init__`` would load the ops library.
+    """
+    path = os.fspath(path)
+    parent = f"{name}_pkg"
+    pkg = stub_module(parent)
+    pkg.__path__ = [os.path.dirname(path)]
+    sys.modules[parent] = pkg
+    sys.modules.pop(f"{parent}._host_common", None)
+    spec = importlib.util.spec_from_file_location(f"{parent}.{name}", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod

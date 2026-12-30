@@ -16,9 +16,14 @@ repeat that exactly one architecture later, with sm_103 as the victim.
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _module_stub_hygiene import load_plugin_file  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
 BINDINGS = REPO / "csrc" / "torch_bindings.cpp"
@@ -287,25 +292,20 @@ class PluginGateTest(unittest.TestCase):
         body = src.split("def fp8_sm100_available", 1)[1]
         return body.split("\ndef ", 1)[0]
 
-    def test_gate_includes_sm103(self):
-        """B300 is the card this kernel now exists for; excluding it was the old
-        bound, correct for an sm_100a cubin and wrong for the sm_100f one."""
+    def test_gate_is_the_blackwell_family_and_not_open_ended(self):
+        """B300 (103) is a card this kernel exists for: the cubin is sm_100f.
+        A future major (110) is a different family. The bound is in the file
+        both plugins carry (`_host_common.py`)."""
+        ops = types.SimpleNamespace(fp8_w8a8_linear_sm100=object())
         for name, path in self.CASES:
+            common = load_plugin_file(
+                f"_{name}_common_probe", path.with_name("_host_common.py"))
+            admitted = [cap for cap in (0, 89, 90, 99, 100, 103, 110, 120)
+                        if common.fp8_op_available(
+                            ops, "fp8_w8a8_linear_sm100", lambda: cap)]
             with self.subTest(plugin=name):
-                body = self._gate_body(path)
-                self.assertNotIn("minor == 0", body)
-                self.assertNotIn("== 100\n", body)
-
-    def test_gate_is_the_family_and_not_open_ended(self):
-        for name, path in self.CASES:
-            with self.subTest(plugin=name):
-                body = self._gate_body(path)
-                # sglang bounds the packed cap; vllm compares major alone.
-                self.assertTrue(
-                    "100 <= gpu_cap() < 110" in body or "major == 10" in body,
-                    f"{name}: gate is not the Blackwell family:\n{body}")
-                # A future major is a different family.
-                self.assertNotIn("major >= 10", body)
+                self.assertIn("_host_common.fp8_op_available(", self._gate_body(path))
+                self.assertEqual([100, 103], admitted)
 
     def test_presence_is_paired_with_a_numerics_check(self):
         """Availability alone must never select the kernel.

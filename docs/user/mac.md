@@ -3,8 +3,8 @@
 qix runs open models on a Mac with Apple silicon, on the Mac's own GPU. Coding tools reach it over the same
 OpenAI-compatible HTTP API as the Linux server.
 
-**There is no Mac download yet.** Today you build it from source ([Build it](#build-it)). A signed app and a Homebrew
-package are planned.
+Install it with [Homebrew](#install-it), which builds it on your Mac, or [build it yourself](#build-it). **There is no ready-made
+download yet**: a signed app is planned.
 
 ## The parts
 
@@ -32,6 +32,18 @@ flowchart LR
 - A Mac with Apple silicon. An Intel Mac is not supported.
 - macOS 14 or later. qix has run on macOS 27 only; older ones are untested.
 - Enough memory for the model you choose. `qix-cli models` says whether each one fits this Mac.
+
+## Install it
+
+```bash
+brew tap iturainfra/qix https://github.com/Iturainfra/qix
+brew install --HEAD iturainfra/qix/qix
+qix-cli doctor
+```
+
+Homebrew builds the newest source, with the CMake and Rust it needs. On an M4 Max the build took 2 min 21 s, after Homebrew's own
+downloads. It installs `qix-cli`, `qix-engine` and the menu bar app, `qix-desktop`. To update, run `brew upgrade --fetch-HEAD
+iturainfra/qix/qix`.
 
 ## Build it
 

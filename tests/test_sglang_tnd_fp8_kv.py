@@ -16,7 +16,6 @@ contract -- refuse by name, engage once, latch on failure, never re-wrap.
 from __future__ import annotations
 
 import contextlib
-import importlib.util
 import io
 import sys
 import types
@@ -24,7 +23,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _module_stub_hygiene import refresh_pristine, stub_module  # noqa: E402
+from _module_stub_hygiene import load_plugin_file, refresh_pristine, stub_module  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
 KV_PY = REPO / "integrations" / "sglang-tnd" / "sglang_tnd" / "kv.py"
@@ -49,9 +48,7 @@ def _load_kv():
     """Import kv.py fresh under its own module name."""
     for name in _STUBBED_MODULES:
         sys.modules.pop(name, None)
-    spec = importlib.util.spec_from_file_location("_sgl_kv_probe", KV_PY)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    mod = load_plugin_file("_sgl_kv_probe", KV_PY)
     return mod
 
 

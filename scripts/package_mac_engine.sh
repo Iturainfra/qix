@@ -25,19 +25,7 @@ if grep -q QIX_TEST_KEY_FILE "$cli"; then fail "$cli was built with the test-key
 install -m 755 "$cli" "$work/$name/bin/qix-cli"
 cp "$root/NOTICE" "$work/$name/NOTICE"
 cp "$root/csrc/metal/shaders/mlx/LICENSE" "$work/$name/LICENSE.mlx"
-# The packages built into qix-cli, as cargo resolved them; each must have shipped a licence text.
-(cd "$root/desktop" && cargo tree --locked -p qix-cli -e normal --target aarch64-apple-darwin --prefix none --format '{p}') |
-  sort -u | awk '$1 !~ /^qix-/ {print $1 "-" substr($2, 2)}' > "$work/packages"
-[ -s "$work/packages" ] || fail "cargo named no packages for qix-cli"
-sources=$(cd "$root/desktop" && cargo metadata --locked --format-version 1 --filter-platform aarch64-apple-darwin |
-  python3 -I -c 'import json,os,sys; [print(p["name"]+"-"+p["version"], os.path.dirname(p["manifest_path"]), sep="\t") for p in json.load(sys.stdin)["packages"]]')
-while read -r package; do
-  source=$(awk -F '\t' -v p="$package" '$1 == p {print $2}' <<< "$sources")
-  mkdir -p "$work/$name/licenses/$package"
-  find "$source" -maxdepth 1 -type f \( -iname 'licen[sc]e*' -o -iname 'copying*' -o -iname 'notice*' -o -iname 'unlicense*' \) \
-    -exec cp {} "$work/$name/licenses/$package/" \;
-  [ -n "$(ls "$work/$name/licenses/$package")" ] || fail "$package has no licence text to ship"
-done < "$work/packages"
+python3 -I "$root/scripts/collect_rust_licenses.py" qix-cli "$work/$name/licenses"
 
 for file in "$work/$name"/bin/* "$work/$name"/lib/*.dylib; do
   [ "$(lipo -archs "$file")" = arm64 ] || fail "$file is not arm64 only"

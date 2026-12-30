@@ -11,7 +11,7 @@ a CUDA toolkit with nvcc, or FlashInfer's prebuilt kernels (the "Machine" row un
 | Container image | `docker run` | qix in an image, caches in `/cache/qix`. `ghcr.io/iturainfra/qix:<version>-cu12`, linux/amd64 only | [container.md](container.md) |
 | Kubernetes | a Helm chart, or one manifest | qix pods on one GPU node, caches on a volume at `/cache`. Runs the container image. The Helm chart is not in a chart repository: install it from a copy of the repository | [kubernetes.md](kubernetes.md) |
 | Cloud images and recipes | a VM image, or a recipe per cloud | a GPU VM with qix installed. Both run the container image. One Google Cloud image is public; no AWS or Azure image is built. Of the recipes, only Vast.ai's has run on a GPU (2026-12-16) | [cloud-images.md](cloud-images.md), [cloud-recipes.md](cloud-recipes.md) |
-| Mac | CMake and Cargo, from source | `qix-engine`, `qix-cli` and a menu bar app, on the Mac's own GPU. Nothing is published yet | [mac.md](mac.md) |
+| Mac | Homebrew, or CMake and Cargo; both build from source | `qix-engine`, `qix-cli` and a menu bar app, on the Mac's own GPU. No ready-made download yet | [mac.md](mac.md) |
 | Build from source | CMake, or `pip install .` | a build you can change, or one against another `torch` | [build-from-source.md](build-from-source.md) |
 
 What is published today, checked 2026-12-25:
