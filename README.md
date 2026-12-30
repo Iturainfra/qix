@@ -334,8 +334,20 @@ needs no Python and no MLX runtime. Your coding tools reach it over the same Ope
 - **One engine for both.** They share one background service, so a model is loaded once and has one address and one key.
 - **You choose every download.** qix never fetches a model by itself. The list shows each model's size and whether it fits your Mac.
 
-**Needs:** a Mac with Apple silicon, Xcode's command line tools, CMake 3.24 or later, and Rust. qix has run on macOS 27 only.
-**There is no ready-made Mac download yet**, so you build it:
+**Needs:** a Mac with Apple silicon, macOS 14 or later, and [Homebrew](https://brew.sh). qix has run on macOS 27 only.
+
+```bash
+brew tap iturainfra/qix https://github.com/Iturainfra/qix
+brew install --HEAD iturainfra/qix/qix
+```
+
+Homebrew builds the newest source on your Mac, with the CMake and Rust it needs. The build took 2 min 21 s on an M4 Max.
+**There is no ready-made Mac download yet.**
+
+<details>
+<summary><b>Build it without Homebrew</b></summary>
+
+**Needs:** Xcode's command line tools, CMake 3.24 or later, and Rust.
 
 ```bash
 git clone https://github.com/Iturainfra/qix.git && cd qix
@@ -345,6 +357,7 @@ cmake --build build-mac --target qix-engine -j "$(sysctl -n hw.ncpu)"
 cargo build --release --manifest-path desktop/Cargo.toml
 export QIX_ENGINE="$PWD/build-mac/csrc/engine/qix-engine" PATH="$PWD/desktop/target/release:$PATH"
 ```
+</details>
 
 Then choose a model and start it:
 
