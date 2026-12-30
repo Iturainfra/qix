@@ -46,12 +46,13 @@ pub(crate) struct Engine {
 }
 
 impl Engine {
-    /// Starts the engine and gives it the key on stdin, never in an argument or a variable.
+    /// Starts the engine. A key goes to it on stdin, never in an argument or a variable; with
+    /// `None` it asks for none.
     pub fn spawn(
         program: &Path,
         model: &Path,
         port: u16,
-        key: &ApiKey,
+        key: Option<&ApiKey>,
         log: Option<Arc<Mutex<Log>>>,
     ) -> io::Result<Self> {
         // A bare name would be looked up on PATH and handed the key.
@@ -66,7 +67,8 @@ impl Engine {
             .arg("--model")
             .arg(model)
             .args(["--host", "127.0.0.1", "--port", &port.to_string()])
-            .args(["--api-key-stdin", "--exit-with-parent"])
+            .arg("--exit-with-parent")
+            .args(key.map(|_| "--api-key-stdin"))
             .env_remove("QIX_API_KEY")
             .env_remove("OPENAI_API_KEY")
             .stdin(Stdio::piped())
@@ -77,7 +79,7 @@ impl Engine {
             lock_log(log).line(&format!("--- qix-engine started with {}", model.display()));
         }
         let output = Arc::new(Mutex::new(Output {
-            secret: key.expose().to_string(),
+            secret: key.map(ApiKey::expose).unwrap_or_default().to_string(),
             log,
             ..Output::default()
         }));
@@ -97,7 +99,7 @@ impl Engine {
         if let Some(stream) = stderr {
             read_lines(stream, &engine.output, on_stderr)?;
         }
-        if let Some(pipe) = stdin.as_mut() {
+        if let (Some(pipe), Some(key)) = (stdin.as_mut(), key) {
             // A child that already ended gives EPIPE; its exit is what gets reported.
             let _ = pipe.write_all(format!("{}\n", key.expose()).as_bytes());
         }

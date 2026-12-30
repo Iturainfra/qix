@@ -13,10 +13,10 @@ use gpui_kit::{
 };
 use qix_core::{Intent, Snapshot};
 
-use crate::app::Msg;
+use crate::app::{Copied, Msg};
 use crate::mac::Accessibility;
 use crate::theme::{self, DARK, LIGHT, Palette};
-use crate::view::{self, Card};
+use crate::view::{self, Card, Page};
 
 pub const WIDTH: f32 = 360.0;
 pub const RADIUS: f32 = 26.0;
@@ -31,10 +31,9 @@ pub struct Model {
     pub demo: bool,
     /// The model folder, written the way the user knows it.
     pub model_folder: String,
-    /// Replaces the copy button's words for a moment.
-    pub note: Option<&'static str>,
-    /// The model list is open.
-    pub choosing: bool,
+    /// Replaces a copy button's words for a moment.
+    pub note: Option<(Copied, &'static str)>,
+    pub page: Page,
     /// Moves the indeterminate bar.
     pub phase: u32,
     pub access: Accessibility,
@@ -96,41 +95,74 @@ impl Popup {
             .on_click(move |_, window, cx| click(window, cx))
     }
 
-    fn header(&self, data: &Model, p: &Palette) -> Div {
-        let snapshot = &data.snapshot;
-        let (word, tone) = view::state_word(&snapshot.state);
-        let switch = view::switch(snapshot);
-        let track = if switch.on { p.good } else { p.switch_off };
+    /// A switch; with no message it cannot be moved.
+    fn toggle(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        on: bool,
+        message: Option<Msg>,
+        p: &Palette,
+    ) -> gpui_kit::Stateful<Div> {
         let knob = div()
             .absolute()
             .top(px(2.5))
-            .left(px(if switch.on { 22.5 } else { 2.5 }))
+            .left(px(if on { 22.5 } else { 2.5 }))
             .size(px(19.))
             .rounded_full()
             .bg(rgb(p.knob));
-        let click = self.sender(Msg::Toggle);
         let toggle = div()
-            .id("switch")
+            .id(id)
             .role(Role::Switch)
-            .aria_label("Engine")
-            .aria_toggled(if switch.on {
-                Toggled::True
-            } else {
-                Toggled::False
-            })
+            .aria_label(label)
+            .aria_toggled(if on { Toggled::True } else { Toggled::False })
+            .flex_shrink_0()
             .relative()
             .w(px(44.))
             .h(px(24.))
             .rounded_full()
-            .bg(rgb(track))
+            .bg(rgb(if on { p.good } else { p.switch_off }))
             .child(knob);
-        let toggle = if switch.enabled {
-            toggle
-                .cursor_pointer()
-                .on_click(move |_, window, cx| click(window, cx))
-        } else {
-            toggle.opacity(0.4)
-        };
+        match message {
+            Some(message) => {
+                let click = self.sender(message);
+                toggle
+                    .cursor_pointer()
+                    .on_click(move |_, window, cx| click(window, cx))
+            }
+            None => toggle.opacity(0.4),
+        }
+    }
+
+    fn settings_card(&self, data: &Model, p: &Palette, border: u32) -> Div {
+        let on = data.snapshot.key_required;
+        let label = "Require an API key";
+        card(p, border)
+            .h(px(view::SETTINGS_HEIGHT))
+            .child(title(p, "SETTINGS"))
+            .child(
+                div()
+                    .mt(px(8.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(text(14., label).font_weight(FontWeight::MEDIUM))
+                    .child(self.toggle("require-key", label, on, Some(Msg::RequireKey(!on)), p)),
+            )
+            .child(
+                text(11., view::key_words(on))
+                    .mt(px(8.))
+                    .line_height(px(15.))
+                    .text_color(rgb(p.muted)),
+            )
+    }
+
+    fn header(&self, data: &Model, p: &Palette) -> Div {
+        let snapshot = &data.snapshot;
+        let (word, tone) = view::state_word(&snapshot.state);
+        let switch = view::switch(snapshot);
+        let click = switch.enabled.then_some(Msg::Toggle);
+        let toggle = self.toggle("switch", "Engine", switch.on, click, p);
         div()
             .flex_shrink_0()
             .h(px(64.))
@@ -188,7 +220,7 @@ impl Popup {
             )
             .id("model");
         if can_choose {
-            let click = self.sender(Msg::Choose(true));
+            let click = self.sender(Msg::Show(Page::Models));
             card.role(Role::Button)
                 .aria_label(SharedString::from(format!("Model {name}. Choose another")))
                 .cursor_pointer()
@@ -284,9 +316,13 @@ impl Popup {
     }
 
     fn footer(&self, data: &Model, p: &Palette, border: u32) -> Div {
-        let copy = data.snapshot.api_address.is_some().then(|| {
-            let words = data.note.unwrap_or("Copy API address");
-            self.button("copy", words, Msg::Copy)
+        let copy = |id, what, words| {
+            let words = match data.note {
+                Some((copied, note)) if copied == what => note,
+                _ => words,
+            };
+            self.button(id, words, Msg::Copy(what))
+                .flex_1()
                 .h(px(30.))
                 .rounded(px(9.))
                 .border_1()
@@ -296,7 +332,21 @@ impl Popup {
                 .items_center()
                 .justify_center()
                 .child(text(13., words).font_weight(FontWeight::MEDIUM))
+        };
+        let buttons = data.snapshot.api_address.is_some().then(|| {
+            let key = view::shows_key(&data.snapshot)
+                .then(|| copy("copy-key", Copied::Key, "Copy API key"));
+            div()
+                .flex()
+                .gap(px(8.))
+                .child(copy("copy", Copied::Address, "Copy API address"))
+                .children(key)
         });
+        let (settings, next) = if data.page == Page::Settings {
+            ("Done", Page::Engine)
+        } else {
+            ("Settings", Page::Settings)
+        };
         div()
             .flex_shrink_0()
             .px(px(16.))
@@ -305,7 +355,7 @@ impl Popup {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .children(copy)
+            .children(buttons)
             .child(
                 div()
                     .h(px(24.))
@@ -313,6 +363,11 @@ impl Popup {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .child(
+                        self.button("settings", settings, Msg::Show(next))
+                            .py(px(4.))
+                            .child(text(13., settings)),
+                    )
                     .child(
                         text(11., if data.demo { "Sample data" } else { "" })
                             .text_color(rgb(p.muted)),
@@ -343,7 +398,7 @@ impl Render for Popup {
         let solid = data.access.reduce_transparency;
         let shell = if solid { 1.0 } else { theme::SHELL_OPACITY };
 
-        let choosing = data.choosing;
+        let page = data.page;
         let body = div()
             .id("body")
             .flex_1()
@@ -354,7 +409,7 @@ impl Render for Popup {
             .flex_col()
             .gap(px(view::CARD_GAP))
             .children(
-                view::cards(&data.snapshot, &data.model_folder, data.choosing)
+                view::cards(&data.snapshot, &data.model_folder, page)
                     .into_iter()
                     .map(|kind| match kind {
                         Card::Notice(sentence) => card(&p, border)
@@ -366,6 +421,7 @@ impl Render for Popup {
                         Card::Model => self.model_card(data, &p, border),
                         Card::ModelList(_) => self.model_list(data, &p, border).into_any_element(),
                         Card::Available(_) => self.available(data, &p, border).into_any_element(),
+                        Card::Settings => self.settings_card(data, &p, border).into_any_element(),
                         Card::Loading(progress) => {
                             loading_card(&p, border, progress, data.phase).into_any_element()
                         }
@@ -400,10 +456,10 @@ impl Render for Popup {
                 if event.keystroke.key != "escape" {
                     return;
                 }
-                this.send(if choosing {
-                    Msg::Choose(false)
-                } else {
+                this.send(if page == Page::Engine {
                     Msg::Close("Escape")
+                } else {
+                    Msg::Show(Page::Engine)
                 });
             }))
             .child(self.header(data, &p))
@@ -635,7 +691,7 @@ fn logo() -> impl IntoElement {
 
 /// How tall the window must be for what `data` shows now.
 pub fn height(data: &Model, cx: &App) -> f32 {
-    let cards = view::cards(&data.snapshot, &data.model_folder, data.choosing);
+    let cards = view::cards(&data.snapshot, &data.model_folder, data.page);
     let lines = cards
         .iter()
         .find_map(|card| match card {

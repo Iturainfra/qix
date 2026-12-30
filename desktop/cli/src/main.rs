@@ -37,6 +37,7 @@ commands:
   pull <name>                 download a model; Ctrl-C stops it and keeps what came
   rm <name> [--yes]           delete a model that qix downloaded
   env                         print the shell lines for `eval \"$({COMMAND} env)\"`
+  key [on|off]                say whether requests need an API key, or change it
   logs                        print the engine's log
   doctor                      check this Mac (chip, macOS, GPU memory, disk, engine, service)
 
@@ -132,6 +133,14 @@ fn dispatch(args: &[String]) -> Result<u8, Fail> {
             }
         }
         "env" => flags(&[]).and_then(|()| env()),
+        "key" => match rest {
+            [] => key(None),
+            [word] if word == "on" => key(Some(true)),
+            [word] if word == "off" => key(Some(false)),
+            _ => Err(wrong(format!(
+                "type `{COMMAND} key`, `{COMMAND} key on` or `{COMMAND} key off`."
+            ))),
+        },
         "logs" => flags(&[]).and_then(|()| logs()),
         "doctor" => flags(&[]).and_then(|()| doctor()),
         "serve" => Err(wrong(format!(
@@ -459,7 +468,13 @@ fn status(as_json: bool) -> Result<u8, Fail> {
             let status = ask_status(&mut session)?;
             (status.snapshot, status.kept)
         }
-        None => (Snapshot::default(), false),
+        None => {
+            let snapshot = Snapshot {
+                key_required: service::key_required(&run_dir()?),
+                ..Snapshot::default()
+            };
+            (snapshot, false)
+        }
     };
     if as_json {
         let mut value = snapshot_json(&snapshot);
@@ -508,6 +523,7 @@ fn status(as_json: bool) -> Result<u8, Fail> {
             .clone()
             .unwrap_or_else(|| text::UNAVAILABLE.into()),
     );
+    line("API key", key_word(snapshot.key_required).into());
     let (speed, unit) = text::speed(snapshot.generation_tps);
     line(
         "speed",
@@ -777,6 +793,9 @@ fn remove(name: &str, yes: bool) -> Result<u8, Fail> {
     }
 }
 
+/// Many tools refuse to start with an empty key. An engine that asks for none takes any.
+const NO_KEY: &str = "qix";
+
 /// One word of a POSIX shell, whatever it holds.
 fn quoted(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
@@ -801,11 +820,46 @@ fn env() -> Result<u8, Fail> {
             )));
         }
     };
-    let Reply::Key(Some(key)) = call(&mut session, &Request::Key)? else {
-        return Err(failed("The service gave no key."));
+    let key = match call(&mut session, &Request::Key)? {
+        Reply::Key(Some(key)) => key.expose().to_string(),
+        Reply::Key(None) if !snapshot.key_required => NO_KEY.into(),
+        _ => return Err(failed("The service gave no key.")),
     };
     println!("export OPENAI_BASE_URL={}", quoted(&address));
-    println!("export OPENAI_API_KEY={}", quoted(key.expose()));
+    println!("export OPENAI_API_KEY={}", quoted(&key));
+    Ok(OK)
+}
+
+fn key_word(required: bool) -> &'static str {
+    if required { "required" } else { "not needed" }
+}
+
+/// Says whether requests need the API key, or changes it.
+fn key(on: Option<bool>) -> Result<u8, Fail> {
+    let Some(on) = on else {
+        let required = match attached()? {
+            Some(mut session) => ask_status(&mut session)?.snapshot.key_required,
+            None => service::key_required(&run_dir()?),
+        };
+        println!("API key: {}", key_word(required));
+        return Ok(OK);
+    };
+    let mut session = open()?;
+    let before = ask_status(&mut session)?.snapshot;
+    match call(&mut session, &Request::RequireKey(on))? {
+        Reply::Done { .. } => println!("API key: {}", key_word(on)),
+        Reply::Refused(why) => return Err(failed(why)),
+        _ => return Err(failed("The qix service answered something else.")),
+    }
+    let runs = !matches!(
+        before.state,
+        EngineState::Stopped | EngineState::Attention { .. }
+    );
+    if runs && before.key_required != on {
+        println!(
+            "The engine restarts. When it is ready, run `{COMMAND} env` again in your shells."
+        );
+    }
     Ok(OK)
 }
 

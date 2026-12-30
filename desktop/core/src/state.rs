@@ -112,6 +112,8 @@ pub struct Snapshot {
     pub stale_for: Option<Duration>,
     /// One sentence the user should know, such as a port that changed.
     pub note: Option<String>,
+    /// The user's setting: requests need the API key. Off unless they turn it on.
+    pub key_required: bool,
     /// What can be downloaded.
     pub offers: Vec<Offer>,
     pub downloads: Vec<Download>,
@@ -132,6 +134,7 @@ impl Default for Snapshot {
             memory: None,
             stale_for: None,
             note: None,
+            key_required: false,
             offers: Vec::new(),
             downloads: Vec::new(),
         }
@@ -152,4 +155,6 @@ pub enum Intent {
     /// Fetch this catalogue model.
     Download(String),
     CancelDownload(String),
+    /// Ask every request for the API key, or for none; a running engine restarts.
+    RequireKey(bool),
 }

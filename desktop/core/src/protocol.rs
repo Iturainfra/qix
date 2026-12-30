@@ -12,7 +12,7 @@ use crate::machine::Fit;
 use crate::state::{Download, DownloadState, EngineState, LocalModel, Memory, Offer, Snapshot};
 
 /// Both sides send it first. It changes when a line changes its meaning.
-pub const PROTOCOL: u64 = 2;
+pub const PROTOCOL: u64 = 3;
 /// Sent beside it: a service of another build is replaced, or named when it is in use.
 pub(crate) const BUILD: &str = env!("CARGO_PKG_VERSION");
 /// The longest line a client may send: a model's path is the largest thing in one.
@@ -57,7 +57,10 @@ pub enum Request {
     Stop,
     /// Give up what this client started, as leaving would.
     Release,
+    /// The key of the running engine; none when it asks for none.
     Key,
+    /// Ask every request for the API key, or for none; a running engine restarts.
+    RequireKey(bool),
     Popup(bool),
     Rescan,
     /// Stop the engine and end the service.
@@ -123,6 +126,7 @@ impl Request {
             Request::Stop => json!({"do": "stop"}),
             Request::Release => json!({"do": "release"}),
             Request::Key => json!({"do": "key"}),
+            Request::RequireKey(on) => json!({"do": "require_key", "on": on}),
             Request::Popup(visible) => json!({"do": "popup", "visible": visible}),
             Request::Rescan => json!({"do": "rescan"}),
             Request::Quit => json!({"do": "quit"}),
@@ -153,6 +157,7 @@ impl Request {
             "stop" => Request::Stop,
             "release" => Request::Release,
             "key" => Request::Key,
+            "require_key" => Request::RequireKey(v.get("on")?.as_bool()?),
             "popup" => Request::Popup(flag("visible")),
             "rescan" => Request::Rescan,
             "quit" => Request::Quit,
@@ -305,6 +310,7 @@ pub fn snapshot_json(s: &Snapshot) -> Value {
         })),
         "stale_for_s": s.stale_for.map(|d| d.as_secs()),
         "note": s.note,
+        "key_required": s.key_required,
         "offers": s.offers.iter().map(|o| with_fit(
             json!({"name": o.name, "bytes": o.bytes}), o.fit,
         )).collect::<Vec<_>>(),
@@ -421,6 +427,10 @@ fn parse_snapshot(v: &Value) -> Option<Snapshot> {
         memory,
         stale_for: count("stale_for_s").map(Duration::from_secs),
         note: text(v, "note"),
+        key_required: v
+            .get("key_required")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         offers: list(v, "offers")
             .filter_map(|o| {
                 Some(Offer {

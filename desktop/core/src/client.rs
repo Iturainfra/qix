@@ -360,6 +360,7 @@ impl Ends {
             state: EngineState::Attention { reason },
             models: latest.models.clone(),
             selected: latest.selected.clone(),
+            key_required: latest.key_required,
             ..Snapshot::default()
         });
     }
@@ -525,7 +526,7 @@ fn carry(
             Order::Intent(intent) => {
                 let again = matches!(
                     intent,
-                    Intent::Start | Intent::Select(_) | Intent::Download(_)
+                    Intent::Start | Intent::Select(_) | Intent::Download(_) | Intent::RequireKey(_)
                 );
                 let mut requests = Vec::new();
                 if !alive {
@@ -558,6 +559,7 @@ fn carry(
                     Intent::RescanModels => Request::Rescan,
                     Intent::Download(name) => Request::Pull(name),
                     Intent::CancelDownload(name) => Request::Cancel(name),
+                    Intent::RequireKey(on) => Request::RequireKey(on),
                 });
                 requests
             }

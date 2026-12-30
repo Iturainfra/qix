@@ -23,10 +23,11 @@ def record(name, text):
 
 
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-KEY = sys.stdin.readline().rstrip("\n")
+KEY = sys.stdin.readline().rstrip("\n") if "--api-key-stdin" in ARGS else None
 record("argv", json.dumps(ARGS))
 record("env", json.dumps(dict(os.environ)))
-record("stdin_key", KEY)
+if KEY is not None:
+    record("stdin_key", KEY)
 record("pids", str(os.getpid()))
 # The key on stderr, to check that it does not reach the service's log.
 print(f"[fake-engine] my key is {KEY}", file=sys.stderr, flush=True)
@@ -82,7 +83,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.answer(403, "{}")
         if self.path == "/health":
             return self.answer(200, json.dumps({"status": "ok", "model": MODEL}))
-        if self.headers.get("Authorization") != f"Bearer {KEY}":
+        if KEY is not None and self.headers.get("Authorization") != f"Bearer {KEY}":
             return self.answer(401, "{}")
         if self.path == "/metrics":
             return self.answer(200, metrics())

@@ -38,6 +38,13 @@ pub fn accessibility() -> Accessibility {
     }
 }
 
+pub fn copy(text: &str) -> bool {
+    let board = NSPasteboard::generalPasteboard();
+    board.clearContents();
+    // SAFETY: a constant AppKit exports for the life of the process.
+    board.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString })
+}
+
 /// Puts `text` on the clipboard of this Mac only, so Universal Clipboard does not carry it to
 /// other devices, and marks it concealed, so clipboard history tools that follow nspasteboard.org
 /// do not keep it.

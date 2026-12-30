@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use crate::catalog::Catalog;
 use crate::download;
-use crate::key::KeyStore;
+use crate::key::{self, KeyStore};
 use crate::protocol::{
     BUILD, Lines, MAX_REQUEST_BYTES, PROTOCOL, Reply, Request, Role, write_line,
 };
@@ -49,6 +49,15 @@ pub fn run_dir() -> Result<PathBuf, String> {
 
 pub(crate) fn socket_path(run_dir: &Path) -> PathBuf {
     run_dir.join("service.sock")
+}
+
+fn key_setting(run_dir: &Path) -> PathBuf {
+    run_dir.join("api-key")
+}
+
+/// Whether the user asked for an API key, read from the state folder while no service runs.
+pub fn key_required(run_dir: &Path) -> bool {
+    key::required(Some(&key_setting(run_dir)))
 }
 
 /// The engine's log in the state folder.
@@ -124,6 +133,7 @@ impl ServiceConfig {
                 model_dirs,
                 port,
                 port_file: Some(run_dir.join("port")),
+                key_setting: Some(key_setting(&run_dir)),
                 log: Some(log_path(&run_dir)),
                 catalog: Catalog::compiled().clone(),
                 download_dir,
@@ -464,6 +474,17 @@ impl Service {
             }
             Request::Release => done(false, self.release(id)),
             Request::Key => Reply::Key(self.core.api_key()),
+            Request::RequireKey(on) => {
+                let _life = lock(&self.life);
+                self.core.request(Intent::RequireKey(on));
+                let latest = self.core.latest();
+                if latest.key_required == on {
+                    done(false, false)
+                } else {
+                    let why = latest.note.clone();
+                    Reply::Refused(why.unwrap_or_else(|| "The setting did not change.".into()))
+                }
+            }
             Request::Popup(visible) => {
                 self.core.send(Intent::PopupVisible(visible));
                 done(false, false)
